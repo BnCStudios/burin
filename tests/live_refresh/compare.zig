@@ -285,6 +285,13 @@ fn loadJson(alloc: Allocator, io: Io, path: []const u8) !json.Value {
     return try json.parseFromSliceLeaky(json.Value, alloc, bytes, .{});
 }
 
+/// Writes the JSON name of one group. A mode or scene can hold any character.
+fn writeGroupName(alloc: Allocator, field: []const u8, key: []const u8, out: *Io.Writer) !void {
+    const name = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ field, key });
+    defer alloc.free(name);
+    try json.Stringify.value(name, .{}, out);
+}
+
 fn compareDir(alloc: Allocator, io: Io, root: []const u8, out: *Io.Writer) !void {
     const manifest_path = try std.fs.path.join(alloc, &.{ root, "manifest.json" });
     const manifest = try getObject(try loadJson(alloc, io, manifest_path));
@@ -358,7 +365,9 @@ fn compareDir(alloc: Allocator, io: Io, root: []const u8, out: *Io.Writer) !void
                 const k = try formatValueKey(alloc, row.get(field) orelse return error.MissingField);
                 if (std.mem.eql(u8, k, key)) try group.append(alloc, row);
             }
-            try out.print(",\n  \"{s}:{s}\": ", .{ field, key });
+            try out.writeAll(",\n  ");
+            try writeGroupName(alloc, field, key, out);
+            try out.writeAll(": ");
             try writeCompare(alloc, group.items, out);
         }
     }
@@ -407,4 +416,21 @@ test "a GPU run needs a complete set of valid timer samples" {
     try expectError(error.IncompleteGpuTiming, validateTestPair(",\"invalid\":0", 255));
     try expectError(error.MissingField, validateTestPair("", 256));
     try expectError(error.InvalidShape, validateTestPair(",\"invalid\":null", 256));
+}
+
+test "a group name is valid JSON for any key" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "gpu", "hybrid\"test", "back\\slash", "line\nbreak\x01" }) |key| {
+        var text: Io.Writer.Allocating = .init(alloc);
+        defer text.deinit();
+        try text.writer.writeByte('{');
+        try writeGroupName(alloc, "mode", key, &text.writer);
+        try text.writer.writeAll(": 1}");
+        const parsed = try json.parseFromSlice(json.Value, alloc, text.written(), .{});
+        defer parsed.deinit();
+        const names = (try getObject(parsed.value)).keys();
+        try std.testing.expectEqual(1, names.len);
+        try std.testing.expectEqualStrings("mode:", names[0][0..5]);
+        try std.testing.expectEqualStrings(key, names[0][5..]);
+    }
 }

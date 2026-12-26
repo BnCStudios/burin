@@ -178,6 +178,14 @@ function clearSlotElement(el) {
   else el.value = "";
 }
 
+/** Whether this event itself lets a browser open a picker. A touch counts when it ends. */
+function isUserGesture(ev) {
+  if (!ev.isTrusted) return false;
+  if (ev.type === "pointerdown") return ev.pointerType === "mouse";
+  if (ev.type === "keydown") return ev.key !== "Escape";
+  return ev.type === "pointerup" || ev.type === "click";
+}
+
 export class BurinAppHost {
   #abort = new AbortController();
   #resize = null;
@@ -191,6 +199,10 @@ export class BurinAppHost {
   // Work that started before a lock must not hand its bytes to the companion after it.
   #epoch = 0;
   #pick = null;
+  // True only while effects run inside a user gesture that no picker has used yet.
+  #gesture = false;
+  // Counts the files chosen in each slot, so a slow read cannot replace a newer choice.
+  #choices = [];
   #downloads = new Map();
   #idleMs = 0;
   #idleTimer = null;
@@ -415,7 +427,15 @@ export class BurinAppHost {
     const on = (target, type, run, options = {}) =>
       target.addEventListener(type, (ev) => this.#guard(() => run(ev)), { signal, ...options });
     // Effects that need a user gesture must start inside its event.
-    const input = (target, type, run, options) => on(target, type, (ev) => { run(ev); this.pumpEffects(); }, options);
+    const input = (target, type, run, options) => on(target, type, (ev) => {
+      run(ev);
+      this.#gesture = isUserGesture(ev);
+      try {
+        this.pumpEffects();
+      } finally {
+        this.#gesture = false;
+      }
+    }, options);
 
     for (const type of ["pointerdown", "pointermove", "wheel", "keydown", "input"]) {
       on(window, type, () => this.#noteInput(), { capture: true, passive: true });
@@ -518,9 +538,12 @@ export class BurinAppHost {
     let bytes = null;
     try {
       if (!el.files?.[0]) return;
+      const choice = (this.#choices[index] ?? 0) + 1;
+      this.#choices[index] = choice;
       if (isCompanion && !canReceive(wasm)) throw new Error("A secret field needs a companion that receives it");
       bytes = await this.#readFile(el, el.files[0], inputOf(wasm, isCompanion).length);
       if (this.disposed || (isCompanion && epoch !== this.#epoch)) return;
+      if (choice !== this.#choices[index]) return;
       this.#guard(() => {
         inputOf(wasm, isCompanion).set(bytes);
         this.#announce(wasm, isCompanion, EffectOp.none, index, bytes.length);
@@ -684,7 +707,12 @@ export class BurinAppHost {
     // A click that the browser ignores raises no event, so it would leave the request pending.
     if (el.disabled) reject("The file slot is disabled");
     const hasShowPicker = typeof el.showPicker === "function";
-    if (!hasShowPicker && globalThis.navigator?.userActivation?.isActive === false) reject("A file picker needs a user gesture");
+    if (!hasShowPicker) {
+      const activation = globalThis.navigator?.userActivation;
+      if (!(activation ? activation.isActive : this.#gesture)) reject("A file picker needs a user gesture");
+      // One gesture opens one picker, and the browser ignores a second click.
+      this.#gesture = false;
+    }
     this.#settlePick(null);
     const file = await new Promise((resolve) => {
       this.#pick = { el, resolve, blurred: false };

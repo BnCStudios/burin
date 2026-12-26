@@ -154,6 +154,11 @@ function putOverlay(app, i, slot, visible, flags, rect) {
 
 const fire = (target, type, props = {}) => target.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), props));
 
+/** Node cannot construct a trusted event, so this calls the listeners with a plain object. */
+const fireTrusted = (target, type, props = {}) => {
+  for (const run of getEventListeners(target, type)) run({ type, target, isTrusted: true, preventDefault() {}, ...props });
+};
+
 const windowFake = new EventTarget();
 globalThis.window = windowFake;
 const dom = await import("../hosts/web/burin_dom.mjs");
@@ -579,6 +584,7 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   assert.deepEqual([links[0].download, links[0].href, links[0].clicked, blob.type, await blob.text()], ["notes.txt", "blob:1", 1, "text/plain", "saved"]);
   assert.equal((await effects(rig, { op: EffectOp.file_download, target: "../x", body: "x" })).outcome, EffectOutcome.rejected);
 
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userActivation: { isActive: true } } });
   let picked = doneCount(app);
   const pickDone = () => { picked += 1; return until(() => doneCount(app) === picked); };
   await effects(rig, { op: EffectOp.open_file_picker, slot: 2, id: 5, pending: true });
@@ -670,6 +676,96 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   fire(el, "change");
   await until(() => doneCount(app) === done + 1);
   assert.deepEqual([shown, el.clicked, app.last.outcome, text(app.last.bytes)], [1, 1, ok, "later"]);
+  page.dispose();
+}
+{
+  // Without `showPicker` and `userActivation`, only a trusted gesture shows that a click can work.
+  const rig = makeHost();
+  const { app, page, canvas, slots } = rig;
+  const el = slots[2];
+  assert.equal(el.showPicker, undefined);
+  assert.equal(globalThis.navigator?.userActivation, undefined);
+  assert.equal((await effects(rig, { op: EffectOp.open_file_picker, slot: 2 })).outcome, EffectOutcome.rejected);
+  assert.equal(el.clicked, 0);
+  el.files = [new Blob(["ordinary"])];
+  fire(el, "change");
+  await until(() => app.log.at(-1)[0] === "field");
+  assert.deepEqual(app.log.at(-1), ["field", 2, "ordinary"], "a refused picker does not claim the next file");
+
+  // The command is still in the table, so raising the count queues it again.
+  const pickDuring = (run, count = 1) => { app.queue = count; run(); };
+  for (const run of [
+    () => fire(canvas, "pointerup"),
+    () => fireTrusted(canvas, "pointerdown", { pointerType: "touch" }),
+    () => fireTrusted(windowFake, "keydown", { key: "Escape" }),
+    () => fireTrusted(windowFake, "keyup", { key: "a" }),
+  ]) {
+    const done = doneCount(app);
+    pickDuring(run);
+    await until(() => doneCount(app) === done + 1);
+    assert.deepEqual([app.last.outcome, el.clicked], [EffectOutcome.rejected, 0], String(run));
+  }
+  let clicks = 0;
+  for (const run of [
+    () => fireTrusted(canvas, "pointerdown", { pointerType: "mouse" }),
+    () => fireTrusted(canvas, "pointerup", { pointerType: "touch" }),
+    () => fireTrusted(windowFake, "keydown", { key: "a" }),
+  ]) {
+    const done = doneCount(app);
+    pickDuring(run);
+    assert.equal(el.clicked, clicks += 1, String(run));
+    fire(el, "cancel");
+    await until(() => doneCount(app) === done + 1);
+    assert.equal(app.last.outcome, EffectOutcome.cancelled);
+  }
+  // The gesture ends with its event.
+  assert.equal((await effects(rig, { op: EffectOp.open_file_picker, slot: 2 })).outcome, EffectOutcome.rejected);
+  // One gesture opens one picker. The refused second command leaves the first one pending.
+  const second = at(app, EFFECTS + host.EFFECT_COMMAND_SIZE, host.EFFECT_COMMAND_SIZE);
+  second.set(at(app, EFFECTS, host.EFFECT_COMMAND_SIZE));
+  second[4] = 2;
+  const done = doneCount(app);
+  pickDuring(() => fireTrusted(canvas, "pointerup"), 2);
+  await until(() => doneCount(app) === done + 1);
+  assert.deepEqual([app.last.id, app.last.outcome, el.clicked], [2, EffectOutcome.rejected, clicks + 1]);
+  fire(el, "change");
+  await until(() => doneCount(app) === done + 2);
+  assert.deepEqual([app.last.id, app.last.outcome, text(app.last.bytes)], [1, ok, "ordinary"]);
+  page.dispose();
+}
+{
+  // A slow read of an older file never replaces a newer choice in the same slot.
+  const rig = makeHost();
+  const { app, companion, page, slots, errors } = rig;
+  const slowFile = () => {
+    const file = { size: 3, buffer: new TextEncoder().encode("old").buffer };
+    file.arrayBuffer = () => new Promise((resolve) => { file.finish = () => resolve(file.buffer); });
+    return file;
+  };
+  const choose = (slot, file) => {
+    slots[slot].files = [file];
+    fire(slots[slot], "change");
+  };
+  for (const [slot, log, entry] of [[2, app.log, ["field", 2]], [4, companion.log, ["receive", EffectOp.none, 4]]]) {
+    log.length = 0;
+    const older = slowFile();
+    choose(slot, older);
+    choose(slot, new Blob(["new"]));
+    await until(() => log.length === 1);
+    older.finish();
+    await until(() => isZero(new Uint8Array(older.buffer)));
+    assert.deepEqual(log, [[...entry, "new"]], "only the newest file is announced");
+  }
+  // Slots are independent.
+  app.log.length = 0;
+  const other = slowFile();
+  choose(2, other);
+  choose(4, new Blob(["key"]));
+  await until(() => companion.log.length === 2);
+  other.finish();
+  await until(() => app.log.length === 1);
+  assert.deepEqual(app.log, [["field", 2, "old"]]);
+  assert.deepEqual(errors, []);
   page.dispose();
 }
 {
