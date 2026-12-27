@@ -87,7 +87,7 @@ test "every byte changed" {
     for (text, 0..) |original, at| {
         for ([_]u8{ original ^ 0x01, original ^ 0x80, '<', '"', '&', '9' }, 0..) |byte, i| {
             // Debug is slow, so it takes two of the six for each byte, in turn.
-            if (builtin.mode == .Debug and i % 3 != at % 3) continue;
+            if (builtin.mode == .debug and i % 3 != at % 3) continue;
             errdefer std.debug.print("byte {d} as {d}\n", .{ at, byte });
             text[at] = byte;
             try attempt(leaks.allocator(), text);
