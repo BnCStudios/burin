@@ -4,6 +4,7 @@
 //! pixels must be converted by the caller first.
 
 const std = @import("std");
+const surface = @import("surface.zig");
 
 /// A picture of a whole document can be larger than a viewport.
 pub const max_png_dim: u32 = 16384;
@@ -17,6 +18,8 @@ pub const EncodeError = error{
     BufferTooSmall,
     /// `out` is shorter than `encodedLen`.
     OutputBufferTooSmall,
+    /// The part of `out` to be written shares bytes with the pixels to be read.
+    BuffersOverlap,
     OutOfMemory,
 };
 
@@ -74,8 +77,9 @@ pub fn encodeRgba(
     return bytes;
 }
 
-/// `encodeRgba` into a caller's buffer, which must not overlap `pixels`.
-/// Returns the part of `out` that holds the file.
+/// `encodeRgba` into a caller's buffer. Returns the part of `out` that holds
+/// the file. That part must not overlap the `width * height * 4` bytes of
+/// `pixels`; nothing is written if it does.
 pub fn encodeRgbaInto(
     out: []u8,
     width: u32,
@@ -85,6 +89,7 @@ pub fn encodeRgbaInto(
     const layout = try Layout.of(width, height);
     if (pixels.len < layout.pixel_len) return error.BufferTooSmall;
     if (out.len < layout.file_len) return error.OutputBufferTooSmall;
+    if (surface.overlap(out[0..layout.file_len], pixels[0..layout.pixel_len])) return error.BuffersOverlap;
     write(out[0..layout.file_len], layout, width, height, pixels);
     return out[0..layout.file_len];
 }

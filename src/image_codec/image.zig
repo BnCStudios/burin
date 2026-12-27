@@ -97,15 +97,26 @@ pub fn decodeDataUriWithAlpha(
 
     // Count non-whitespace base64 characters and enforce bounded payload cap before allocating.
     var clean_len: usize = 0;
+    var last_two = [2]u8{ 0, 0 };
     for (b64_raw) |ch| {
         if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') continue;
         clean_len += 1;
+        last_two = .{ last_two[1], ch };
     }
     if (clean_len == 0) return error.TruncatedInput;
 
     // Upper bound on base64 input size for limits.max_compressed_bytes: ceil(max / 3) * 4.
     const max_b64_chars = ((limits.max_compressed_bytes / 3) +| 1) *| 4;
     if (clean_len > max_b64_chars) return error.InputTooLarge;
+
+    // The exact decoded length, padding taken off, so that a payload over the
+    // limit is refused before anything is allocated.
+    if (clean_len % 4 != 0) return error.InvalidBase64;
+    var decoded_len = clean_len / 4 * 3;
+    for (last_two) |ch| {
+        if (ch == '=') decoded_len -= 1;
+    }
+    if (decoded_len > limits.max_compressed_bytes) return error.InputTooLarge;
 
     const clean_b64 = try allocator.alloc(u8, clean_len);
     defer allocator.free(clean_b64);
@@ -116,9 +127,6 @@ pub fn decodeDataUriWithAlpha(
         clean_b64[ci] = ch;
         ci += 1;
     }
-
-    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(clean_b64) catch return error.InvalidBase64;
-    if (decoded_len > limits.max_compressed_bytes) return error.InputTooLarge;
 
     const decoded = try allocator.alloc(u8, decoded_len);
     defer allocator.free(decoded);

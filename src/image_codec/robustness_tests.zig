@@ -315,3 +315,106 @@ test "every failed allocation is reported and frees what came before it" {
     const pixels: [3 * 2 * 4]u8 = @splat(9);
     try t.checkAllAllocationFailures(t.allocator, encodeOnce, .{@as([]const u8, &pixels)});
 }
+
+/// The compressed checkerboard's buffer lengths for `decodePngInto`.
+const png_rgba_len = 8 * 8 * 4;
+const png_idat_len = 28;
+const png_raw_len = 8 * 33 + 1;
+
+test "decodePngInto refuses any two buffers that overlap" {
+    const file_len = support.checker_png.len;
+    var memory: [2048]u8 = @splat(0x5a);
+    @memcpy(memory[0..file_len], &support.checker_png);
+    const before = memory;
+
+    // Where each range starts when nothing overlaps.
+    const lens = [4]usize{ file_len, png_rgba_len, png_idat_len, png_raw_len };
+    const apart = [4]usize{ 0, 200, 600, 700 };
+    // Move one of the three output ranges onto the last and the first byte of
+    // each other range.
+    for (1..4) |moved| {
+        for (0..4) |still| {
+            if (moved == still) continue;
+            for ([_]usize{ apart[still] + lens[still] - 1, (apart[still] + 1) -| lens[moved] }) |at| {
+                var starts = apart;
+                starts[moved] = at;
+                // Keep the input where it is; it starts the memory.
+                const result = codec.decodePngInto(
+                    memory[0..file_len],
+                    .{},
+                    .straight,
+                    memory[starts[1]..][0..png_rgba_len],
+                    memory[starts[2]..][0..png_idat_len],
+                    memory[starts[3]..][0..png_raw_len],
+                );
+                try t.expectError(error.BuffersOverlap, result);
+                try t.expectEqualSlices(u8, &before, &memory);
+            }
+        }
+    }
+
+    // Ranges that only touch decode, and so do buffers whose unused tails
+    // reach into other ranges.
+    const rgba = file_len;
+    const idat = rgba + png_rgba_len;
+    const raw = idat + png_idat_len;
+    const surf = try codec.decodePngInto(memory[0..file_len], .{}, .straight, memory[rgba..idat], memory[idat..raw], memory[raw..][0..png_raw_len]);
+    try support.expectPixelHash(surf.pixels, support.checker_hash);
+    const tails = try codec.decodePngInto(memory[0..file_len], .{}, .straight, memory[rgba..], memory[idat..], memory[raw..]);
+    try support.expectPixelHash(tails.pixels, support.checker_hash);
+}
+
+test "decodeJpegInto refuses an output that overlaps the input" {
+    const jpg = fixtures.jpeg_444_13x9.jpeg;
+    const rgba_len = 13 * 9 * 4;
+    var memory: [4096]u8 = @splat(0x5a);
+    const at = 600;
+    @memcpy(memory[at..][0..jpg.len], jpg);
+    const before = memory;
+    const input = memory[at..][0..jpg.len];
+
+    for ([_]usize{ at, at + 1, at + jpg.len - 1, at - rgba_len + 1 }) |out| {
+        try t.expectError(error.BuffersOverlap, codec.decodeJpegInto(input, .{}, .straight, memory[out..]));
+        try t.expectEqualSlices(u8, &before, &memory);
+    }
+    // Ending where the input starts, or starting where it ends, is fine, and so
+    // is an unused tail that reaches the input.
+    var want = try codec.decodeJpeg(t.allocator, jpg, .{}, .straight);
+    defer want.deinit(t.allocator);
+    const below = try codec.decodeJpegInto(input, .{}, .straight, memory[at - rgba_len ..]);
+    try t.expectEqualSlices(u8, want.pixels, below.pixels);
+    const above = try codec.decodeJpegInto(input, .{}, .straight, memory[at + jpg.len ..]);
+    try t.expectEqualSlices(u8, want.pixels, above.pixels);
+}
+
+test "every byte value in a sampled JPEG never panics or leaks" {
+    const one: support.Sampling = .{ .h = 1, .v = 1 };
+    const file = try support.sampledJpeg(t.allocator, 33, 17, .{ .{ .h = 4, .v = 2 }, one, one });
+    defer t.allocator.free(file);
+    const work = try t.allocator.dupe(u8, file);
+    defer t.allocator.free(work);
+    // The frame and scan headers, where the sizes of everything come from.
+    const sof = std.mem.find(u8, file, &.{ 0xff, 0xc0 }).?;
+    for (sof..sof + 19) |i| {
+        for (0..256) |value| {
+            work[i] = @intCast(value);
+            drain(work);
+        }
+        work[i] = file[i];
+    }
+    // All three sampling bytes at once.
+    var prng: std.Random.DefaultPrng = .init(0x5a3b);
+    const random = prng.random();
+    for (0..4000) |_| {
+        for (0..3) |c| work[sof + 11 + c * 3] = @as(u8, random.intRangeAtMost(u8, 1, 4)) << 4 | random.intRangeAtMost(u8, 1, 4);
+        drain(work);
+    }
+    @memcpy(work, file);
+    for (0..4000) |_| {
+        @memcpy(work, file);
+        for (0..random.intRangeAtMost(usize, 1, 8)) |_| {
+            work[random.uintLessThan(usize, work.len)] = random.int(u8);
+        }
+        drain(work);
+    }
+}

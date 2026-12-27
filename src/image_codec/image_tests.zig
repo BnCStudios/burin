@@ -202,3 +202,30 @@ test "premultiplying rounds to nearest and leaves opaque pixels alone" {
         try t.expectEqual(@as(u8, @intCast((c * 128 + 127) / 255)), premul(channel, 128));
     }
 }
+
+test "decodeDataUri refuses an oversized payload before allocating, padding included" {
+    const no_memory = t.failing_allocator;
+    const three: codec.Limits = .{ .max_compressed_bytes = 3 };
+    // Four bytes in the space that six could fill.
+    for ([_][]const u8{
+        "data:image/png;base64,AQIDBA==",
+        "data:image/png;base64, AQID\r\nBA=\t= ",
+        "data:image/png;base64,AQIDBAU=",
+        "data:image/png;base64,AQIDBAUG",
+    }) |uri| {
+        try t.expectError(error.InputTooLarge, codec.decodeDataUri(no_memory, uri, three));
+    }
+    // A payload of exactly the limit gets as far as allocating.
+    for ([_]struct { []const u8, usize }{
+        .{ "data:image/png;base64,AQID", 3 },
+        .{ "data:image/png;base64,AQIDBA==", 4 },
+        .{ "data:image/png;base64,AQIDBAU=", 5 },
+    }) |case| {
+        const exact: codec.Limits = .{ .max_compressed_bytes = case[1] };
+        try t.expectError(error.OutOfMemory, codec.decodeDataUri(no_memory, case[0], exact));
+        const less: codec.Limits = .{ .max_compressed_bytes = case[1] - 1 };
+        try t.expectError(error.InputTooLarge, codec.decodeDataUri(no_memory, case[0], less));
+    }
+    // A length that is no multiple of four is refused without allocating too.
+    try t.expectError(error.InvalidBase64, codec.decodeDataUri(no_memory, "data:image/png;base64,ABC", .{}));
+}

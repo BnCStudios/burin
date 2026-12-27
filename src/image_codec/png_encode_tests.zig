@@ -148,3 +148,22 @@ test "the encoder checks sizes and buffers before it writes" {
     for (out) |byte| try testing.expectEqual(0xa5, byte);
     try testing.expectEqual(need, (try codec.encodePngInto(out[0..need], 2, 2, &pixels)).len);
 }
+
+test "encodePngInto refuses an output that overlaps the pixels" {
+    const len = try codec.encodedPngLen(4, 4);
+    var memory: [512]u8 = undefined;
+    for (&memory, 0..) |*byte, i| byte.* = @truncate(i *% 37);
+    const before = memory;
+    const pixel_len = 4 * 4 * 4;
+
+    // Pixels inside the output, across its start and across its end.
+    for ([_]usize{ 100, 101, 100 + len - pixel_len, 100 + len - 1, 100 - pixel_len + 1 }) |at| {
+        try testing.expectError(error.BuffersOverlap, codec.encodePngInto(memory[100..], 4, 4, memory[at..][0..pixel_len]));
+        try testing.expectEqualSlices(u8, &before, &memory);
+    }
+    // Touching on either side is not overlapping, and neither is a part of
+    // `out` or of `pixels` that is not used.
+    _ = try codec.encodePngInto(memory[pixel_len..], 4, 4, memory[0..pixel_len]);
+    _ = try codec.encodePngInto(memory[0..], 4, 4, memory[len..][0..pixel_len]);
+    _ = try codec.encodePngInto(memory[pixel_len..], 4, 4, memory[0 .. pixel_len + 9]);
+}

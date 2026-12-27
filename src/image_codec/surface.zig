@@ -56,6 +56,9 @@ pub const RgbaSurface = struct {
         std.debug.assert(self.pixels.len == self.byteLen());
     }
 
+    /// The pixel in column `x` of row `y`. `x` must be below `width` and `y`
+    /// below `height`. As with indexing a slice, anything else is a programmer
+    /// error that safety-checked builds trap, not an error to handle.
     pub fn pixelAt(self: RgbaSurface, x: u32, y: u32) [4]u8 {
         std.debug.assert(x < self.width and y < self.height);
         const offset = (@as(usize, y) * @as(usize, self.width) + @as(usize, x)) * 4;
@@ -80,6 +83,14 @@ pub const RgbaSurface = struct {
         self.* = undefined;
     }
 };
+
+/// Whether two byte ranges share a byte. An empty range shares none.
+pub fn overlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const x = @intFromPtr(a.ptr);
+    const y = @intFromPtr(b.ptr);
+    return if (x <= y) y - x < a.len else x - y < b.len;
+}
 
 pub fn premulChannel(channel: u8, alpha: u8) u8 {
     return @intCast((@as(u16, channel) * alpha + 127) / 255);

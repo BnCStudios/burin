@@ -35,6 +35,8 @@ pub const DecodeError = error{
     PaletteIndexOutOfBounds,
     OutputBufferTooSmall,
     ScratchBufferTooSmall,
+    /// Two of the buffers given to `decodeInto`, `input` included, share bytes.
+    BuffersOverlap,
     OutOfMemory,
 };
 
@@ -265,8 +267,8 @@ pub fn decode(
 }
 
 /// Decodes without allocating. `inspect` gives the three lengths needed:
-/// `rgba_len`, `idat_len` and `scratch_raw_len`. No buffer may overlap another
-/// or `input`.
+/// `rgba_len`, `idat_len` and `scratch_raw_len`. The parts of those lengths
+/// must not overlap each other or `input`; nothing is written if they do.
 pub fn decodeInto(
     input: []const u8,
     limits: Limits,
@@ -278,14 +280,16 @@ pub fn decodeInto(
     const info = try inspect(input, limits);
     if (rgba_out.len < info.rgba_len) return error.OutputBufferTooSmall;
     if (scratch_idat.len < info.idat_len or scratch_raw.len < info.scratch_raw_len) return error.ScratchBufferTooSmall;
-    return decodeWithHeader(
-        input,
-        info,
-        alpha_mode,
-        rgba_out[0..info.rgba_len],
-        scratch_idat[0..info.idat_len],
-        scratch_raw[0..info.scratch_raw_len],
-    );
+    const rgba = rgba_out[0..info.rgba_len];
+    const idat = scratch_idat[0..info.idat_len];
+    const raw = scratch_raw[0..info.scratch_raw_len];
+    const ranges = [_][]const u8{ input, rgba, idat, raw };
+    for (ranges, 0..) |a, i| {
+        for (ranges[i + 1 ..]) |b| {
+            if (surface.overlap(a, b)) return error.BuffersOverlap;
+        }
+    }
+    return decodeWithHeader(input, info, alpha_mode, rgba, idat, raw);
 }
 
 fn decodeWithHeader(

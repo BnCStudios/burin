@@ -200,14 +200,14 @@ test "jpeg one component ignores its sampling factors" {
     try t.expectEqual(1, file[sof + 9]);
     try t.expectEqual(0x11, file[sof + 11]);
 
-    for ([_]u8{ 0x12, 0x21, 0x22 }) |sampling| {
+    for ([_]u8{ 0x12, 0x21, 0x22, 0x13, 0x31, 0x33, 0x14, 0x41, 0x44 }) |sampling| {
         file[sof + 11] = sampling;
         var got = try codec.decodeJpeg(t.allocator, file, .{}, .straight);
         defer got.deinit(t.allocator);
         try t.expectEqualSlices(u8, want.pixels, got.pixels);
     }
-    // Factors outside 1 and 2 are still refused.
-    for ([_]u8{ 0x00, 0x13, 0x41 }) |sampling| {
+    // Factors outside 1 to 4 are refused.
+    for ([_]u8{ 0x00, 0x01, 0x10, 0x15, 0x51, 0xff }) |sampling| {
         file[sof + 11] = sampling;
         try t.expectError(error.UnsupportedFormat, codec.decodeJpeg(t.allocator, file, .{}, .straight));
     }
@@ -225,5 +225,223 @@ test "jpeg decoded pixels of every fixture match their hashes" {
         var surf = try codec.decodeJpeg(t.allocator, case.jpeg, .{}, .straight);
         defer surf.deinit(t.allocator);
         try support.expectPixelHash(surf.pixels, case.hash);
+    }
+}
+
+const Sampling = support.Sampling;
+
+/// Decodes a `sampledJpeg` and checks every pixel against the block that covers
+/// it: sample `x / (max_h / h)` of its component, and likewise down.
+fn expectLayout(width: u16, height: u16, layout: [3]Sampling) !void {
+    const file = try support.sampledJpeg(t.allocator, width, height, layout);
+    defer t.allocator.free(file);
+    var surf = try codec.decodeJpeg(t.allocator, file, .{}, .straight);
+    defer surf.deinit(t.allocator);
+
+    var max_h: usize = 1;
+    var max_v: usize = 1;
+    for (layout) |s| {
+        max_h = @max(max_h, s.h);
+        max_v = @max(max_v, s.v);
+    }
+    for (0..height) |y| {
+        for (0..width) |x| {
+            var want: [4]u8 = .{ 0, 0, 0, 255 };
+            for (layout, 0..) |s, ci| {
+                want[ci] = support.blockSample(ci, x / (max_h / s.h) / 8, y / (max_v / s.v) / 8);
+            }
+            try t.expectEqual(want, surf.pixelAt(@intCast(x), @intCast(y)));
+        }
+    }
+}
+
+test "jpeg decodes sampling factors up to four" {
+    const one: Sampling = .{ .h = 1, .v = 1 };
+    const layouts = [_][3]Sampling{
+        .{ .{ .h = 4, .v = 1 }, one, one }, // 4:1:1
+        .{ .{ .h = 1, .v = 4 }, one, one },
+        .{ .{ .h = 4, .v = 2 }, one, one }, // 4:1:0, ten blocks
+        .{ .{ .h = 2, .v = 4 }, one, one },
+        .{ .{ .h = 3, .v = 1 }, one, one },
+        .{ .{ .h = 1, .v = 3 }, one, one },
+        .{ .{ .h = 4, .v = 1 }, .{ .h = 2, .v = 1 }, .{ .h = 2, .v = 1 } },
+        .{ .{ .h = 2, .v = 2 }, .{ .h = 2, .v = 1 }, .{ .h = 1, .v = 2 } },
+        // The largest component need not be the first.
+        .{ one, .{ .h = 4, .v = 2 }, one },
+        .{ one, .{ .h = 4, .v = 1 }, .{ .h = 4, .v = 1 } },
+        .{ one, one, .{ .h = 2, .v = 4 } },
+    };
+    for (layouts) |layout| {
+        // Sizes that end inside an MCU and inside a block.
+        try expectLayout(67, 41, layout);
+        try expectLayout(1, 1, layout);
+    }
+}
+
+fn expectRefused(want: anyerror, layout: [3]Sampling) !void {
+    const file = try support.sampledJpeg(t.allocator, 16, 16, layout);
+    defer t.allocator.free(file);
+    try t.expectError(want, codec.decodeJpeg(t.failing_allocator, file, .{}, .straight));
+    var out: [16 * 16 * 4]u8 = @splat(0xa5);
+    try t.expectError(want, codec.decodeJpegInto(file, .{}, .straight, &out));
+    for (out) |byte| try t.expectEqual(0xa5, byte);
+}
+
+test "jpeg refuses an interleaved MCU of more than ten blocks" {
+    const one: Sampling = .{ .h = 1, .v = 1 };
+    try expectRefused(error.UnsupportedFormat, .{ .{ .h = 3, .v = 3 }, one, one });
+    try expectRefused(error.UnsupportedFormat, .{ .{ .h = 4, .v = 4 }, one, one });
+    try expectRefused(error.UnsupportedFormat, .{ .{ .h = 4, .v = 2 }, .{ .h = 2, .v = 1 }, one });
+    const two: Sampling = .{ .h = 2, .v = 2 };
+    try expectRefused(error.UnsupportedFormat, .{ two, two, two });
+}
+
+test "jpeg refuses sampling factors that do not divide the largest" {
+    const one: Sampling = .{ .h = 1, .v = 1 };
+    try expectRefused(error.UnsupportedSampling, .{ .{ .h = 3, .v = 1 }, .{ .h = 2, .v = 1 }, one });
+    try expectRefused(error.UnsupportedSampling, .{ .{ .h = 4, .v = 1 }, .{ .h = 3, .v = 1 }, one });
+    try expectRefused(error.UnsupportedSampling, .{ one, .{ .h = 1, .v = 3 }, .{ .h = 1, .v = 2 } });
+    try expectRefused(error.UnsupportedSampling, .{ .{ .h = 2, .v = 1 }, .{ .h = 3, .v = 1 }, one });
+}
+
+test "jpeg one component with large factors keeps its blocks in rows" {
+    var blocks: [9]support.JpegBlock = undefined;
+    for (&blocks, 0..) |*block, i| block.* = .flat(support.blockSample(0, i % 3, i / 3));
+    for ([_]u8{ 0x11, 0x41, 0x44 }) |sampling| {
+        const file = try support.buildJpeg(t.allocator, .{
+            .width = 20,
+            .height = 18,
+            .components = &.{.{ .id = 1, .sampling = sampling }},
+            .blocks = &blocks,
+        });
+        defer t.allocator.free(file);
+        var surf = try codec.decodeJpeg(t.allocator, file, .{}, .straight);
+        defer surf.deinit(t.allocator);
+        for (0..18) |y| {
+            for (0..20) |x| {
+                const v = support.blockSample(0, x / 8, y / 8);
+                try t.expectEqual([4]u8{ v, v, v, 255 }, surf.pixelAt(@intCast(x), @intCast(y)));
+            }
+        }
+    }
+}
+
+test "jpeg ZRL may end a block exactly at its last coefficient" {
+    // Two runs of 16 zeros, then 14 zeros and a coefficient at index 47. The
+    // next symbol starts at 48, so one ZRL reaches 64.
+    const zrl: support.JpegAc = .{ .rs = 0xf0 };
+    const to_47 = [_]support.JpegAc{ zrl, zrl, .{ .rs = 0xe6, .value = 40 } };
+    const with_zrl = to_47 ++ [_]support.JpegAc{zrl};
+    const with_eob = to_47 ++ support.end_of_block;
+    var files: [2][]u8 = undefined;
+    for (&files, [_][]const support.JpegAc{ &with_zrl, &with_eob }) |*file, ac| {
+        file.* = try support.buildJpeg(t.allocator, .{
+            .width = 16,
+            .height = 8,
+            .components = &.{.{ .id = 1 }},
+            // A second block shows that the reader stopped in the right place.
+            .blocks = &.{ .{ .dc = 80, .ac = ac }, .flat(33) },
+        });
+    }
+    defer for (files) |file| t.allocator.free(file);
+
+    var got = try codec.decodeJpeg(t.allocator, files[0], .{}, .straight);
+    defer got.deinit(t.allocator);
+    var want = try codec.decodeJpeg(t.allocator, files[1], .{}, .straight);
+    defer want.deinit(t.allocator);
+    try t.expectEqualSlices(u8, want.pixels, got.pixels);
+    try t.expectEqual([4]u8{ 33, 33, 33, 255 }, got.pixelAt(15, 7));
+}
+
+test "jpeg rejects a ZRL that passes the end of a block" {
+    const zrl: support.JpegAc = .{ .rs = 0xf0 };
+    // The coefficient is at index 48, so a ZRL would reach 65.
+    const ac = [_]support.JpegAc{ zrl, zrl, .{ .rs = 0xf6, .value = 40 }, zrl };
+    const file = try support.buildJpeg(t.allocator, .{
+        .width = 8,
+        .height = 8,
+        .components = &.{.{ .id = 1 }},
+        .blocks = &.{.{ .ac = &ac }},
+    });
+    defer t.allocator.free(file);
+    try t.expectError(error.InvalidEntropyData, codec.decodeJpeg(t.allocator, file, .{}, .straight));
+}
+
+const jfif_payload = "JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+
+fn adobePayload(comptime transform: u8) []const u8 {
+    return "Adobe\x00\x64\x00\x00\x00\x00" ++ [_]u8{transform};
+}
+
+/// One flat 4:4:4 block of samples 100, 90 and 200.
+fn expectColor(want: [3]u8, ids: *const [3]u8, segments: []const support.JpegSegment) !void {
+    const file = try support.buildJpeg(t.allocator, .{
+        .width = 8,
+        .height = 8,
+        .components = &.{ .{ .id = ids[0] }, .{ .id = ids[1] }, .{ .id = ids[2] } },
+        .segments = segments,
+        .blocks = &.{ .flat(100), .flat(90), .flat(200) },
+    });
+    defer t.allocator.free(file);
+    var surf = try codec.decodeJpeg(t.allocator, file, .{}, .straight);
+    defer surf.deinit(t.allocator);
+    for (0..64) |i| {
+        try t.expectEqualSlices(u8, &.{ want[0], want[1], want[2], 255 }, surf.pixels[i * 4 ..][0..4]);
+    }
+}
+
+const as_rgb = [3]u8{ 100, 90, 200 };
+const as_ycbcr = [3]u8{ 201, 62, 33 };
+
+test "jpeg reads three components as RGB when an Adobe marker says so" {
+    const rgb_marker: support.JpegSegment = .{ .marker = 0xee, .payload = adobePayload(0) };
+    try expectColor(as_rgb, "\x01\x02\x03", &.{rgb_marker});
+    try expectColor(as_rgb, "RGB", &.{rgb_marker});
+    for ([_][]const u8{ adobePayload(1), adobePayload(2) }) |payload| {
+        try expectColor(as_ycbcr, "\x01\x02\x03", &.{.{ .marker = 0xee, .payload = payload }});
+        // The marker outranks the component ids.
+        try expectColor(as_ycbcr, "RGB", &.{.{ .marker = 0xee, .payload = payload }});
+    }
+    // Too short, another name and another marker are all ignored.
+    for ([_]support.JpegSegment{
+        .{ .marker = 0xee, .payload = adobePayload(0)[0..11] },
+        .{ .marker = 0xee, .payload = "Adode\x00\x64\x00\x00\x00\x00\x00" },
+        .{ .marker = 0xed, .payload = adobePayload(0) },
+    }) |segment| {
+        try expectColor(as_ycbcr, "\x01\x02\x03", &.{segment});
+    }
+}
+
+test "jpeg reads component ids R, G and B as RGB without a JFIF marker" {
+    try expectColor(as_ycbcr, "\x01\x02\x03", &.{});
+    try expectColor(as_rgb, "RGB", &.{});
+    try expectColor(as_ycbcr, "BGR", &.{});
+    try expectColor(as_ycbcr, "\x00\x01\x02", &.{});
+
+    // A JFIF marker means YCbCr, whatever else the file says.
+    const jfif: support.JpegSegment = .{ .marker = 0xe0, .payload = jfif_payload };
+    const rgb_marker: support.JpegSegment = .{ .marker = 0xee, .payload = adobePayload(0) };
+    try expectColor(as_ycbcr, "RGB", &.{jfif});
+    try expectColor(as_ycbcr, "\x01\x02\x03", &.{ jfif, rgb_marker });
+    try expectColor(as_ycbcr, "\x01\x02\x03", &.{ rgb_marker, jfif });
+    // A short or different APP0 is not one.
+    try expectColor(as_rgb, "RGB", &.{.{ .marker = 0xe0, .payload = jfif_payload[0..13] }});
+    try expectColor(as_rgb, "RGB", &.{.{ .marker = 0xe0, .payload = "JFXX\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00" }});
+}
+
+test "jpeg refuses components in separate scans before writing a pixel" {
+    for ([_]u8{ 1, 2 }) |scan_components| {
+        const file = try support.buildJpeg(t.allocator, .{
+            .width = 8,
+            .height = 8,
+            .components = &.{ .{ .id = 1 }, .{ .id = 2 }, .{ .id = 3 } },
+            .scan_components = scan_components,
+            .blocks = &.{ .flat(100), .flat(90), .flat(200) },
+        });
+        defer t.allocator.free(file);
+        try t.expectError(error.UnsupportedFormat, codec.decodeJpeg(t.failing_allocator, file, .{}, .straight));
+        var out: [8 * 8 * 4]u8 = @splat(0xa5);
+        try t.expectError(error.UnsupportedFormat, codec.decodeJpegInto(file, .{}, .straight, &out));
+        for (out) |byte| try t.expectEqual(0xa5, byte);
     }
 }
