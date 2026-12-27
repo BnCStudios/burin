@@ -166,6 +166,90 @@ pub const ViewportMetrics = extern struct {
     }
 };
 
+/// How a renderer interprets the alpha channel of a `ViewportSurface`.
+pub const AlphaMode = enum(u8) {
+    /// Source alpha is ignored and covered pixels end at alpha 255, so
+    /// nothing underneath shows through.
+    opaque_rgb = 0,
+    /// Color is already multiplied by alpha.
+    premultiplied = 1,
+    /// Color is independent of alpha.
+    straight = 2,
+};
+
+/// Caller-owned description of an image another renderer produced: a 3D
+/// scene, a 2D canvas or a video frame. Burin never copies it into an atlas.
+/// GPU backends resolve `id` to their own texture. The CPU rasterizer reads
+/// `pixels`, which must stay alive until it returns and must not overlap the
+/// destination framebuffer.
+pub const ViewportSurface = struct {
+    /// Host-defined texture identity. Burin does not interpret it.
+    id: u64,
+    width: u32,
+    height: u32,
+    alpha_mode: AlphaMode = .opaque_rgb,
+    /// RGBA8 rows, top first. Null when the image exists only on the GPU.
+    pixels: ?[]const u8 = null,
+    /// Bytes between row starts. Zero means tightly packed.
+    row_pitch: u32 = 0,
+    /// Normalized [u0, v0, u1, v1]. Reverse a pair to flip that axis, as
+    /// bottom-up render targets need.
+    uv: [4]f32 = .{ 0, 0, 1, 1 },
+
+    pub const Error = error{ InvalidDimensions, InvalidRowPitch, ShortPixelBuffer, InvalidUv };
+
+    pub fn rowBytes(self: ViewportSurface) u64 {
+        return if (self.row_pitch == 0) @as(u64, self.width) * 4 else self.row_pitch;
+    }
+
+    pub fn validate(self: ViewportSurface) Error!void {
+        if (self.width == 0 or self.width > max_dimension or
+            self.height == 0 or self.height > max_dimension) return error.InvalidDimensions;
+        const packed_row = @as(u64, self.width) * 4;
+        if (self.rowBytes() < packed_row) return error.InvalidRowPitch;
+        for (self.uv) |v| if (!(v >= 0 and v <= 1)) return error.InvalidUv;
+        if (self.uv[0] == self.uv[2] or self.uv[1] == self.uv[3]) return error.InvalidUv;
+        if (self.pixels) |px| {
+            // The last row does not need its padding.
+            if (px.len < self.rowBytes() * (self.height - 1) + packed_row) return error.ShortPixelBuffer;
+        }
+    }
+};
+
+/// Where a `ViewportSurface` lands, in the same logical units as `Instance.rect`.
+/// Edges cover the pixels whose centers they contain, so a square-cornered
+/// surface never has translucent edge pixels.
+pub const ViewportPlacement = struct {
+    /// [x, y, width, height].
+    rect: Rect,
+    /// [x, y, width, height]. An empty clip hides the surface.
+    clip_rect: ?Rect = null,
+    corner_radius: f32 = 0,
+
+    pub const Error = error{InvalidPlacement};
+
+    pub fn validate(self: ViewportPlacement) Error!void {
+        for ([_]Rect{ self.rect, self.clip_rect orelse @splat(0) }) |r| {
+            for (r) |v| if (!std.math.isFinite(v)) return error.InvalidPlacement;
+            if (r[2] < 0 or r[3] < 0 or !std.math.isFinite(r[0] + r[2]) or
+                !std.math.isFinite(r[1] + r[3])) return error.InvalidPlacement;
+        }
+        if (!(std.math.isFinite(self.corner_radius) and self.corner_radius >= 0)) return error.InvalidPlacement;
+    }
+
+    /// Converts logical units to framebuffer pixels.
+    pub fn scaled(self: ViewportPlacement, scale: f32) Error!ViewportPlacement {
+        var out = self;
+        for (&out.rect) |*v| v.* *= scale;
+        if (out.clip_rect) |*clip| {
+            for (clip) |*v| v.* *= scale;
+        }
+        out.corner_radius *= scale;
+        try out.validate();
+        return out;
+    }
+};
+
 comptime {
     assert(@sizeOf(SafeAreaInsets) == 16);
     assert(@sizeOf(ViewportMetrics) == 64);
@@ -317,4 +401,58 @@ test "the second pane starts at the first representable coordinate beyond the hi
         try std.testing.expect(std.math.nextAfter(f32, second[axis], 0) < end);
         try std.testing.expectEqual(800, second[axis] + second[axis + 2]);
     }
+}
+
+test "viewport surfaces reject bad dimensions, pitch, uv and buffer lengths" {
+    var bytes: [44]u8 = @splat(0);
+    const good: ViewportSurface = .{ .id = 1, .width = 3, .height = 3, .pixels = bytes[0..36] };
+    try std.testing.expectEqual(AlphaMode.opaque_rgb, good.alpha_mode);
+    try good.validate();
+
+    var s = good;
+    s.pixels = bytes[0..35];
+    try std.testing.expectError(error.ShortPixelBuffer, s.validate());
+    s.row_pitch = 16;
+    s.pixels = bytes[0..43];
+    try std.testing.expectError(error.ShortPixelBuffer, s.validate());
+    s.pixels = &bytes;
+    try s.validate();
+    s.row_pitch = 11;
+    try std.testing.expectError(error.InvalidRowPitch, s.validate());
+    // A huge pitch must not wrap on 32-bit targets.
+    s.row_pitch = std.math.maxInt(u32);
+    try std.testing.expectError(error.ShortPixelBuffer, s.validate());
+
+    s = good;
+    s.pixels = null;
+    try s.validate();
+    for ([_]u32{ 0, max_dimension + 1, std.math.maxInt(u32) }) |bad| {
+        s.width = bad;
+        try std.testing.expectError(error.InvalidDimensions, s.validate());
+        s.width = 3;
+        s.height = bad;
+        try std.testing.expectError(error.InvalidDimensions, s.validate());
+        s.height = 3;
+    }
+    s.uv = .{ 0, 1, 1, 0 };
+    try s.validate();
+    for ([_]Rect{ .{ 0, 0, 0, 1 }, .{ 0, 0.5, 1, 0.5 }, .{ -0.1, 0, 1, 1 }, .{ 0, 0, 1, 1.1 }, .{ std.math.nan(f32), 0, 1, 1 } }) |uv| {
+        s.uv = uv;
+        try std.testing.expectError(error.InvalidUv, s.validate());
+    }
+}
+
+test "viewport placements scale to pixels and reject unusable geometry" {
+    const p: ViewportPlacement = .{ .rect = .{ 1, 2, 3, 4 }, .clip_rect = .{ 0, 0, 2, 2 }, .corner_radius = 1.5 };
+    const twice = try p.scaled(2);
+    try std.testing.expectEqual(Rect{ 2, 4, 6, 8 }, twice.rect);
+    try std.testing.expectEqual(Rect{ 0, 0, 4, 4 }, twice.clip_rect.?);
+    try std.testing.expectEqual(3, twice.corner_radius);
+    const huge = std.math.floatMax(f32);
+    for ([_]Rect{ .{ 0, 0, -1, 1 }, .{ 0, std.math.nan(f32), 1, 1 }, .{ huge, 0, huge, 1 } }) |bad| {
+        try std.testing.expectError(error.InvalidPlacement, (ViewportPlacement{ .rect = bad }).validate());
+        try std.testing.expectError(error.InvalidPlacement, (ViewportPlacement{ .rect = p.rect, .clip_rect = bad }).validate());
+    }
+    try std.testing.expectError(error.InvalidPlacement, (ViewportPlacement{ .rect = p.rect, .corner_radius = -1 }).validate());
+    try std.testing.expectError(error.InvalidPlacement, (ViewportPlacement{ .rect = .{ 0, 0, huge, 1 } }).scaled(2));
 }
