@@ -18,6 +18,7 @@ pub const Tokens = struct {
         return self.focus orelse self.accent;
     }
 };
+pub const DataAttr = struct { name: Text, value: Text };
 pub const Link = struct {
     id: u32,
     label: Text,
@@ -28,13 +29,14 @@ pub const Link = struct {
     external: bool = false,
     active: bool = false,
     style: Style = .{},
+    data_attrs: []const DataAttr = &.{},
 
     /// Consecutive parts of the destination, for writing without a buffer.
     pub fn target(self: Link) [3]Text {
         return .{ self.path, if (self.query.len == 0) "" else "?", self.query };
     }
 };
-pub const Field = struct { id: u32, name: Text, label: Text, value: Text = "", placeholder: Text = "", required: bool = false };
+pub const Field = struct { id: u32, name: Text, label: Text, value: Text = "", placeholder: Text = "", required: bool = false, data_attrs: []const DataAttr = &.{} };
 pub const Button = struct {
     id: u32,
     label: Text,
@@ -45,18 +47,19 @@ pub const Button = struct {
     variant: enum { primary, secondary, danger } = .primary,
     /// Always use ordinary host form handling, bypassing Interaction.update.
     delegate: bool = false,
+    data_attrs: []const DataAttr = &.{},
 };
 pub const Method = enum { post, get };
 pub const Hidden = struct { name: Text, value: Text };
-pub const Fragment = struct { id: Text, children: []const Node };
+pub const Fragment = struct { id: Text, children: []const Node, data_attrs: []const DataAttr = &.{} };
 pub const List = []const Node;
 pub const ListRow = []const Node;
-pub const Form = struct { action: Text, method: Method = .post, fragment: ?Text = null, children: []const Node };
+pub const Form = struct { action: Text, method: Method = .post, fragment: ?Text = null, children: []const Node, data_attrs: []const DataAttr = &.{} };
 pub const InputKind = enum { text, email, search, password };
-pub const Input = struct { id: u32, name: Text, label: Text, kind: InputKind = .text, value: Text = "", required: bool = false };
+pub const Input = struct { id: u32, name: Text, label: Text, kind: InputKind = .text, value: Text = "", required: bool = false, data_attrs: []const DataAttr = &.{} };
 pub const Option = struct { value: Text, label: Text, selected: bool = false };
-pub const Select = struct { id: u32, name: Text, label: Text, options: []const Option, required: bool = false };
-pub const Checkbox = struct { id: u32, name: Text, label: Text, value: Text = "on", checked: bool = false, required: bool = false };
+pub const Select = struct { id: u32, name: Text, label: Text, options: []const Option, required: bool = false, data_attrs: []const DataAttr = &.{} };
+pub const Checkbox = struct { id: u32, name: Text, label: Text, value: Text = "on", checked: bool = false, required: bool = false, data_attrs: []const DataAttr = &.{} };
 /// An anonymous disclosure (`id` zero) keeps the legacy projection: HTML uses
 /// browser-owned `<details>`, while canvas and native widgets always show its
 /// children because nothing can toggle it there. A nonzero `id` makes the

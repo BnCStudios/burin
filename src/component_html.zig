@@ -206,6 +206,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try out.writeAll("<section data-burin-region");
                 try attribute(out, "id", f.id);
                 try item.attributeStyle(out);
+                try writeDataAttrs(out, f.data_attrs);
                 try out.writeAll(">");
                 try nodes(out, f.children, state, cursor);
                 try out.writeAll("</section>");
@@ -301,7 +302,9 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try attribute(out, "action", form.action);
                 cursor.forms += 1;
                 if (cursor.navigation) try out.writeAll(" data-burin-nav");
-                try out.print(" data-burin-form=\"{d}-{d}\">", .{ cursor.scope, cursor.forms });
+                try out.print(" data-burin-form=\"{d}-{d}\"", .{ cursor.scope, cursor.forms });
+                try writeDataAttrs(out, form.data_attrs);
+                try out.writeAll(">");
                 try nodes(out, form.children, state, cursor);
                 try out.writeAll("</form>");
             },
@@ -313,6 +316,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try item.attributeStyle(out);
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
+                try writeDataAttrs(out, field.data_attrs);
                 if (field.required) try out.writeAll(" required");
                 try out.writeAll(">");
                 const value = if (state) |s| s.fieldValue(item.node) else field.value;
@@ -390,6 +394,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                     try attribute(out, "name", button.name);
                     try attribute(out, "value", button.value);
                 }
+                try writeDataAttrs(out, button.data_attrs);
                 if (!button.validate) try out.writeAll(" formnovalidate");
                 try out.writeAll(">");
                 try escape(out, button.label);
@@ -409,6 +414,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 } else if (cursor.session and edited != null) {
                     try out.writeAll(" data-burin-edited");
                 }
+                try writeDataAttrs(out, field.data_attrs);
                 if (field.required) try out.writeAll(" required");
                 try out.writeAll("></label>");
             },
@@ -419,6 +425,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try item.attributeStyle(out);
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
+                try writeDataAttrs(out, field.data_attrs);
                 if (field.required) try out.writeAll(" required");
                 // Native disabled would exempt a required select from validation.
                 if (field.options.len == 0) try out.writeAll(if (field.required) " aria-disabled=\"true\" tabindex=\"-1\"" else " disabled");
@@ -441,6 +448,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
                 try attribute(out, "value", field.value);
+                try writeDataAttrs(out, field.data_attrs);
                 const edited = if (state) |s| s.edited(field.id) else null;
                 const checked = if (edited) |value| value.len != 0 and std.mem.eql(u8, value, field.value) else field.checked;
                 if (checked) try out.writeAll(" checked");
@@ -488,9 +496,31 @@ fn link(out: *Writer, item: ui.Link, navigation: bool) !void {
     try identity(out, item.id);
     if (item.active) try out.writeAll(" aria-current=\"page\"");
     if (navigation) try out.writeAll(if (item.external) " data-burin-reload" else " data-burin-nav");
+    try writeDataAttrs(out, item.data_attrs);
     try out.writeAll(">");
     try escape(out, item.label);
     try out.writeAll("</a>");
+}
+
+fn writeDataAttrs(out: *Writer, attrs: []const ui.DataAttr) !void {
+    for (attrs) |a| {
+        if (a.name.len == 0) continue;
+        // Emit only safe lowercase HTML data-* attribute names [a-z0-9_-].
+        var valid = true;
+        for (a.name) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '_';
+            if (!ok) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) continue;
+        try out.writeAll(" data-");
+        try out.writeAll(a.name);
+        try out.writeAll("=\"");
+        try escape(out, a.value);
+        try out.writeAll("\"");
+    }
 }
 
 fn identity(out: *Writer, id: u32) !void {
@@ -2415,4 +2445,60 @@ test "copy and toggle buttons link one script and stay routable" {
     const rule = std.mem.find(u8, out.buffered(), ".burin details{") orelse return error.MissingStyle;
     try t.expect(std.mem.find(u8, std.mem.sliceTo(out.buffered()[rule..], '}'), "padding:10px;") != null);
     try t.expect(std.mem.find(u8, std.mem.sliceTo(out.buffered()[rule..], '}'), "--burin-inset:10px;") != null);
+}
+
+test "data_attrs emit escaped lowercase data-* attributes and skip invalid names" {
+    const app: ui.App = .{
+        .name = "Attrs",
+        .pages = &.{.{
+            .path = "/",
+            .title = "Attrs",
+            .children = &.{
+                .{ .form = .{
+                    .action = "/run",
+                    .children = &.{
+                        .{ .input = .{
+                            .id = 1,
+                            .name = "api_key",
+                            .label = "Key",
+                            .kind = .password,
+                            .data_attrs = &.{
+                                .{ .name = "agent-check", .value = "key" },
+                                .{ .name = "BadName!", .value = "ignored" },
+                            },
+                        } },
+                        .{ .textarea = .{
+                            .id = 2,
+                            .name = "prompt",
+                            .label = "Prompt",
+                            .data_attrs = &.{.{ .name = "agent-check", .value = "input" }},
+                        } },
+                        .{ .submit = .{
+                            .id = 3,
+                            .label = "Send",
+                            .name = "act",
+                            .value = "send",
+                            .data_attrs = &.{.{ .name = "agent-check", .value = "send\"quoted" }},
+                        } },
+                    },
+                } },
+                .{ .link = .{
+                    .id = 4,
+                    .label = "Docs",
+                    .path = "https://example.org/docs",
+                    .external = true,
+                    .data_attrs = &.{.{ .name = "testid", .value = "docs_link" }},
+                } },
+            },
+        }},
+    };
+    var buf: [8192]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    const html_out = out.buffered();
+    try std.testing.expect(std.mem.find(u8, html_out, "data-agent-check=\"key\"") != null);
+    try std.testing.expect(std.mem.find(u8, html_out, "data-agent-check=\"input\"") != null);
+    try std.testing.expect(std.mem.find(u8, html_out, "data-agent-check=\"send&quot;quoted\"") != null);
+    try std.testing.expect(std.mem.find(u8, html_out, "data-testid=\"docs_link\"") != null);
+    try std.testing.expect(std.mem.find(u8, html_out, "BadName") == null);
 }
