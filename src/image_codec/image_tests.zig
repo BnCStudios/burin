@@ -231,7 +231,7 @@ test "decodeDataUri refuses an oversized payload before allocating, padding incl
 }
 
 test "pixelAt outside of the image is transparent, not a pixel of another row" {
-    var pixels = [_]u8{ 1, 2, 3, 255 } ** 2 ++ [_]u8{ 4, 5, 6, 255 } ** 2;
+    var pixels = [_]u8{ 1, 2, 3, 255, 1, 2, 3, 255, 4, 5, 6, 255, 4, 5, 6, 255 };
     const surface: codec.RgbaSurface = .{ .width = 2, .height = 2, .alpha_mode = .straight, .pixels = &pixels };
     try std.testing.expectEqual([4]u8{ 1, 2, 3, 255 }, surface.pixelAt(1, 0));
     try std.testing.expectEqual([4]u8{ 4, 5, 6, 255 }, surface.pixelAt(0, 1));
