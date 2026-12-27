@@ -34,9 +34,11 @@ pub const Direction = union(enum) {
             .angle_rad => |a| {
                 // Like Chrome, along the sides exactly: the sine of pi as an f32
                 // is not zero, and would tilt a hard stop.
-                const quarters = a / (std.math.pi / 2.0);
-                const nearest = @round(quarters);
-                if (@abs(quarters - nearest) < 1e-6) {
+                // Only what rounding leaves of a quarter turn counts as one, and
+                // not where an f32 is too coarse to tell.
+                const nearest = @round(a / (std.math.pi / 2.0));
+                const rounding = 2.0 * std.math.floatEps(f32) * @abs(a);
+                if (@abs(nearest) < 1024.0 and @abs(a - nearest * (std.math.pi / 2.0)) <= rounding) {
                     const turn = @mod(nearest, 4.0);
                     dx = if (turn == 1.0) 1.0 else if (turn == 3.0) -1.0 else 0.0;
                     dy = if (turn == 0.0) -1.0 else if (turn == 2.0) 1.0 else 0.0;

@@ -170,7 +170,25 @@ test "gradients along the sides do not tilt" {
     }
     try testing.expectEqual(0, (Direction{ .angle_rad = std.math.pi }).resolveAxis(100, 1).dx);
     // Near a side is not along it.
-    try testing.expect((Direction{ .angle_rad = std.math.pi - 0.001 }).resolveAxis(100, 1).dx > 0.0009);
+    for ([_]f32{ 0.000001, -0.000001, std.math.pi - 0.001, std.math.pi / 2.0 + 0.000002, 16777216 }) |angle| {
+        const axis = (Direction{ .angle_rad = angle }).resolveAxis(100, 1);
+        try testing.expect(axis.dx != 0 and axis.dy != 0);
+        try testing.expectApproxEqAbs(@sin(@as(f64, angle)), axis.dx, 1e-6);
+        try testing.expectApproxEqAbs(-@cos(@as(f64, angle)), axis.dy, 1e-6);
+    }
+    // Every whole quarter, in each unit.
+    var quarter: i32 = -40;
+    while (quarter <= 40) : (quarter += 1) {
+        const q: f32 = @floatFromInt(quarter);
+        for ([_]struct { f32, []const u8 }{ .{ 90, "deg" }, .{ 100, "grad" }, .{ 0.25, "turn" } }) |unit| {
+            var text: [64]u8 = undefined;
+            const css = try std.fmt.bufPrint(&text, "linear-gradient({d}{s}, red, blue)", .{ q * unit[0], unit[1] });
+            errdefer std.debug.print("{s}\n", .{css});
+            const axis = linear_gradient.parseLinearGradient(css, black, .{}).?.direction.resolveAxis(100, 1);
+            try testing.expectEqual(1, @abs(axis.dx) + @abs(axis.dy));
+            try testing.expect(axis.dx == 0 or axis.dy == 0);
+        }
+    }
 }
 
 fn expectAllBlue(width: u32, height: u32, stops: []const u8) !void {
