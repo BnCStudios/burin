@@ -55,6 +55,7 @@ pub const hit_test = @import("hit_test.zig");
 pub const spatial_grid = @import("spatial_grid.zig");
 pub const svg_export = @import("svg_export.zig");
 pub const cpu_raster = @import("cpu_raster.zig");
+pub const box_paint = @import("box_paint/root.zig");
 pub const effect_ir = @import("effect_ir.zig");
 pub const materials = @import("materials.zig");
 pub const fx = @import("fx.zig");
@@ -144,6 +145,7 @@ test {
     _ = spatial_grid;
     _ = svg_export;
     _ = cpu_raster;
+    _ = box_paint;
     _ = effect_ir;
     _ = materials;
     _ = fx;
