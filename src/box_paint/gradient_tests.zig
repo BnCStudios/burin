@@ -159,6 +159,28 @@ test "linear gradients run where they say" {
     }
 }
 
+test "gradients along the sides do not tilt" {
+    // The middle of the only row or column is at the hard stop. Chrome 150
+    // paints all of these blue.
+    for ([_][]const u8{ "red 50%, blue 50%", "0deg, red 50%, blue 50%", "-180deg, red 50%, blue 50%", "900deg, red 50%, blue 50%" }) |stops| {
+        try expectAllBlue(100, 1, stops);
+    }
+    for ([_][]const u8{ "90deg, red 50%, blue 50%", "270deg, red 50%, blue 50%", "to left, red 50%, blue 50%", "-90deg, red 50%, blue 50%" }) |stops| {
+        try expectAllBlue(1, 100, stops);
+    }
+    try testing.expectEqual(0, (Direction{ .angle_rad = std.math.pi }).resolveAxis(100, 1).dx);
+    // Near a side is not along it.
+    try testing.expect((Direction{ .angle_rad = std.math.pi - 0.001 }).resolveAxis(100, 1).dx > 0.0009);
+}
+
+fn expectAllBlue(width: u32, height: u32, stops: []const u8) !void {
+    errdefer std.debug.print("{s}\n", .{stops});
+    var text: [64]u8 = undefined;
+    var p = try painted(width, height, try std.fmt.bufPrint(&text, "linear-gradient({s})", .{stops}), white);
+    defer p.deinit();
+    for (0..height) |y| for (0..width) |x| try testing.expectEqual([3]u8{ 0, 0, 255 }, p.at(x, y));
+}
+
 test "several stops, transparent ones, and stripes" {
     {
         var p = try painted(80, 60, "linear-gradient(to bottom, #ff0000 0%, #00ff00 50%, #0000ff 100%)", white);

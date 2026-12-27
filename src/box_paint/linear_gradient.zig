@@ -32,8 +32,18 @@ pub const Direction = union(enum) {
         var dy: f32 = 1.0;
         switch (self) {
             .angle_rad => |a| {
-                dx = @sin(a);
-                dy = -@cos(a);
+                // Like Chrome, along the sides exactly: the sine of pi as an f32
+                // is not zero, and would tilt a hard stop.
+                const quarters = a / (std.math.pi / 2.0);
+                const nearest = @round(quarters);
+                if (@abs(quarters - nearest) < 1e-6) {
+                    const turn = @mod(nearest, 4.0);
+                    dx = if (turn == 1.0) 1.0 else if (turn == 3.0) -1.0 else 0.0;
+                    dy = if (turn == 0.0) -1.0 else if (turn == 2.0) 1.0 else 0.0;
+                } else {
+                    dx = @sin(a);
+                    dy = -@cos(a);
+                }
             },
             .to_corner => |c| {
                 const hyp = @sqrt(w * w + h * h);
