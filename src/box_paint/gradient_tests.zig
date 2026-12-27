@@ -176,19 +176,34 @@ test "gradients along the sides do not tilt" {
         try testing.expectApproxEqAbs(@sin(@as(f64, angle)), axis.dx, 1e-6);
         try testing.expectApproxEqAbs(-@cos(@as(f64, angle)), axis.dy, 1e-6);
     }
-    // Every whole quarter, in each unit.
-    var quarter: i32 = -40;
-    while (quarter <= 40) : (quarter += 1) {
-        const q: f32 = @floatFromInt(quarter);
+    // Every whole quarter, in each unit, however many turns. The next f32 is none.
+    for ([_]f32{ 0, 40, -40, 1024, 4096, -65536 }) |more| for (0..4) |i| {
+        const quarter = more + @as(f32, @floatFromInt(i));
         for ([_]struct { f32, []const u8 }{ .{ 90, "deg" }, .{ 100, "grad" }, .{ 0.25, "turn" } }) |unit| {
-            var text: [64]u8 = undefined;
-            const css = try std.fmt.bufPrint(&text, "linear-gradient({d}{s}, red, blue)", .{ q * unit[0], unit[1] });
-            errdefer std.debug.print("{s}\n", .{css});
-            const axis = linear_gradient.parseLinearGradient(css, black, .{}).?.direction.resolveAxis(100, 1);
-            try testing.expectEqual(1, @abs(axis.dx) + @abs(axis.dy));
-            try testing.expect(axis.dx == 0 or axis.dy == 0);
+            const whole = quarter * unit[0];
+            const axis = try parsedAxis(whole, unit[1]);
+            try testing.expectEqual(([4]f32{ 0, 1, 0, -1 })[i], axis[0]);
+            try testing.expectEqual(([4]f32{ -1, 0, 1, 0 })[i], axis[1]);
+            if (whole == 0) continue;
+            for ([_]f32{ inf, -inf }) |towards| {
+                const near = try parsedAxis(std.math.nextAfter(f32, whole, towards), unit[1]);
+                try testing.expect(near[0] != 0 and near[1] != 0);
+            }
         }
+    };
+    for ([_]struct { f32, []const u8 }{ .{ 0.000001, "deg" }, .{ -0.000001, "deg" }, .{ 3600.0005, "deg" }, .{ 36000.003, "deg" }, .{ 16777216, "rad" } }) |c| {
+        const near = try parsedAxis(c[0], c[1]);
+        try testing.expect(near[0] != 0 and near[1] != 0);
     }
+}
+
+fn parsedAxis(number: f32, unit: []const u8) ![2]f32 {
+    var text: [96]u8 = undefined;
+    const css = try std.fmt.bufPrint(&text, "linear-gradient({d}{s}, red, blue)", .{ number, unit });
+    errdefer std.debug.print("{s}\n", .{css});
+    const parsed = linear_gradient.parseLinearGradient(css, black, .{}) orelse return error.NotParsed;
+    const axis = parsed.direction.resolveAxis(100, 1);
+    return .{ axis.dx, axis.dy };
 }
 
 fn expectAllBlue(width: u32, height: u32, stops: []const u8) !void {

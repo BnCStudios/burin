@@ -170,7 +170,7 @@ test "linear gradients" {
     for ([_][]const u8{
         "linear-gradient(#ff0000)",               "linear-gradient(90deg, notacolor, #000)", "linear-gradient(unclosed",
         "linear-gradient()",                      "linear-gradient(to, red, blue)",          "linear-gradient(to top top, red, blue)",
-        "linear-gradient(to left up, red, blue)", "linear-gradient(9, red, blue)",           "linear-gradient(1e38turn, red, blue)",
+        "linear-gradient(to left up, red, blue)", "linear-gradient(9, red, blue)",           "linear-gradient(1e39turn, red, blue)",
         "linear-gradient(red, 50%, blue)",        "linear-gradient(red 1px 2px 3px, blue)",  "my-linear-gradient(red, blue)",
         "x-repeating-linear-gradient(red, blue)", "linear-gradient(red,, blue)",             "none",
     }) |s| {

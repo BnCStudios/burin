@@ -34,14 +34,17 @@ pub const Direction = union(enum) {
             .angle_rad => |a| {
                 // Like Chrome, along the sides exactly: the sine of pi as an f32
                 // is not zero, and would tilt a hard stop.
-                // Only what rounding leaves of a quarter turn counts as one, and
-                // not where an f32 is too coarse to tell.
-                const nearest = @round(a / (std.math.pi / 2.0));
-                const rounding = 2.0 * std.math.floatEps(f32) * @abs(a);
-                if (@abs(nearest) < 1024.0 and @abs(a - nearest * (std.math.pi / 2.0)) <= rounding) {
-                    const turn = @mod(nearest, 4.0);
-                    dx = if (turn == 1.0) 1.0 else if (turn == 3.0) -1.0 else 0.0;
-                    dy = if (turn == 0.0) -1.0 else if (turn == 2.0) 1.0 else 0.0;
+                if (wholeQuarters(a)) |quarters| {
+                    dx = switch (quarters) {
+                        1, -3 => 1.0,
+                        -1, 3 => -1.0,
+                        else => 0.0,
+                    };
+                    dy = switch (quarters) {
+                        0, 4, -4 => -1.0,
+                        2, -2 => 1.0,
+                        else => 0.0,
+                    };
                 } else {
                     dx = @sin(a);
                     dy = -@cos(a);
@@ -77,6 +80,21 @@ pub const Direction = union(enum) {
         return .{ .dx = dx, .dy = dy, .length = length };
     }
 };
+
+/// The quarter turns that `a` is the nearest f32 to, within one turn either way.
+/// The parser takes whole turns off, where the number is still exact.
+fn wholeQuarters(a: f32) ?i32 {
+    var quarters: i32 = -4;
+    while (quarters <= 4) : (quarters += 1) {
+        if (a == radians(@floatFromInt(quarters), 4)) return quarters;
+    }
+    return null;
+}
+
+/// `v` as an angle of which `turn` make a turn.
+fn radians(v: f32, turn: f64) f32 {
+    return @floatCast(@as(f64, v) / turn * (2.0 * std.math.pi));
+}
 
 /// Parsed, bounded CSS `linear-gradient(...)` or `repeating-linear-gradient(...)`.
 pub const LinearGradient = struct {
@@ -186,13 +204,14 @@ fn applySideKeyword(kw: []const u8, horiz: *i8, vert: *i8) bool {
 /// Null for what is no angle. Only zero may be without a unit.
 fn parseAngleRad(s: []const u8) ?f32 {
     if (std.mem.eql(u8, s, "0")) return 0.0;
-    if (value_tokens.numberBefore(f32, s, "deg")) |v| return scaledAngle(v, std.math.pi / 180.0);
-    if (value_tokens.numberBefore(f32, s, "grad")) |v| return scaledAngle(v, std.math.pi / 200.0);
-    if (value_tokens.numberBefore(f32, s, "turn")) |v| return scaledAngle(v, std.math.pi * 2.0);
-    if (value_tokens.numberBefore(f32, s, "rad")) |v| return scaledAngle(v, 1);
+    if (value_tokens.numberBefore(f32, s, "deg")) |v| return withinTurn(v, 360);
+    if (value_tokens.numberBefore(f32, s, "grad")) |v| return withinTurn(v, 400);
+    if (value_tokens.numberBefore(f32, s, "turn")) |v| return withinTurn(v, 1);
+    if (value_tokens.numberBefore(f32, s, "rad")) |v| return if (std.math.isFinite(v)) v else null;
     return null;
 }
 
-fn scaledAngle(v: f32, by: f32) ?f32 {
-    return if (std.math.isFinite(v * by)) v * by else null;
+/// Radians, without whole turns. The remainder is exact.
+fn withinTurn(v: f32, turn: f32) ?f32 {
+    return if (std.math.isFinite(v)) radians(@rem(v, turn), turn) else null;
 }
