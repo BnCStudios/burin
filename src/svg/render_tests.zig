@@ -1,0 +1,408 @@
+//! Pixels of strokes, fills, gradients, clips and reuse.
+
+const std = @import("std");
+const root = @import("root.zig");
+const Color = root.Color;
+
+const gpa = std.testing.allocator;
+
+fn draw(source: []const u8) !root.Image {
+    return root.renderSvg(gpa, source, null, null, .{});
+}
+
+fn expectAlpha(image: root.Image, x: u32, y: u32, alpha: u8) !void {
+    errdefer std.debug.print("alpha at ({d}, {d})\n", .{ x, y });
+    try std.testing.expectEqual(alpha, image.getPixel(x, y).a);
+}
+
+fn expectColor(image: root.Image, x: u32, y: u32, r: u8, g: u8, b: u8) !void {
+    errdefer std.debug.print("color at ({d}, {d})\n", .{ x, y });
+    const c = image.getPixel(x, y);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(r)), @as(f32, @floatFromInt(c.r)), 2);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(g)), @as(f32, @floatFromInt(c.g)), 2);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(b)), @as(f32, @floatFromInt(c.b)), 2);
+}
+
+fn line(comptime cap: []const u8) []const u8 {
+    return "<svg width='40' height='20'><line x1='10' y1='10' x2='30' y2='10' stroke='red' stroke-width='8' " ++
+        "stroke-linecap='" ++ cap ++ "'/></svg>";
+}
+
+test "butt, square and round caps" {
+    var butt = try draw(line("butt"));
+    defer butt.deinit();
+    try expectAlpha(butt, 8, 10, 0);
+    try expectAlpha(butt, 10, 10, 255);
+    try expectAlpha(butt, 31, 10, 0);
+
+    var square = try draw(line("square"));
+    defer square.deinit();
+    try expectAlpha(square, 6, 6, 255);
+    try expectAlpha(square, 33, 13, 255);
+    try expectAlpha(square, 5, 10, 0);
+    try expectAlpha(square, 34, 10, 0);
+
+    var round = try draw(line("round"));
+    defer round.deinit();
+    try expectAlpha(round, 7, 10, 255);
+    try expectAlpha(round, 32, 10, 255);
+    try expectAlpha(round, 6, 6, 0);
+}
+
+test "a round cap leaves no hole in its segment" {
+    var image = try draw(line("round"));
+    defer image.deinit();
+    try expectAlpha(image, 11, 9, 255);
+    try expectAlpha(image, 28, 10, 255);
+}
+
+fn corner(comptime join: []const u8, comptime d: []const u8) []const u8 {
+    return "<svg width='40' height='40'><path d='" ++ d ++ "' fill='none' stroke='red' stroke-width='8' " ++
+        "stroke-linejoin='" ++ join ++ "'/></svg>";
+}
+
+test "miter, round and bevel joins" {
+    inline for (.{ "M10 30V10H30", "M30 10H10V30" }) |d| {
+        var miter = try draw(corner("miter", d));
+        defer miter.deinit();
+        try expectAlpha(miter, 6, 6, 255);
+        try expectAlpha(miter, 7, 7, 255);
+
+        var round = try draw(corner("round", d));
+        defer round.deinit();
+        try expectAlpha(round, 6, 6, 0);
+        // The disc is a dodecagon, which covers most of this pixel.
+        try std.testing.expect(round.getPixel(7, 7).a > 200);
+
+        var bevel = try draw(corner("bevel", d));
+        defer bevel.deinit();
+        try expectAlpha(bevel, 6, 6, 0);
+        try expectAlpha(bevel, 7, 7, 0);
+        try expectAlpha(bevel, 9, 9, 255);
+    }
+}
+
+test "a round join leaves no hole in its segments" {
+    var image = try draw(corner("round", "M10 30V10H30"));
+    defer image.deinit();
+    try expectAlpha(image, 8, 11, 255);
+    try expectAlpha(image, 11, 8, 255);
+}
+
+test "a path that returns to its start before closing keeps that join" {
+    inline for (.{ "M10 10H30V30H10V10Z", "M10 10H30V30H10Z", "M10 10V30H30V10H10Z" }) |d| {
+        var image = try draw(corner("miter", d));
+        defer image.deinit();
+        try expectAlpha(image, 6, 6, 255);
+        try expectAlpha(image, 33, 33, 255);
+    }
+}
+
+fn apex(comptime limit: []const u8) []const u8 {
+    return "<svg width='40' height='40'><path d='M5 40L20 15L35 40' fill='none' stroke='red' stroke-width='8' " ++
+        "stroke-miterlimit='" ++ limit ++ "'/></svg>";
+}
+
+test "the miter limit turns a sharp join into a bevel" {
+    var miter = try draw(apex("4"));
+    defer miter.deinit();
+    try expectAlpha(miter, 19, 9, 255);
+
+    var bevel = try draw(apex("1.5"));
+    defer bevel.deinit();
+    try expectAlpha(bevel, 19, 9, 0);
+    try expectAlpha(bevel, 19, 16, 255);
+}
+
+fn dashed(comptime extra: []const u8) []const u8 {
+    return "<svg width='60' height='10'><line y1='5' x2='60' y2='5' stroke='red' stroke-width='4' " ++ extra ++ "/></svg>";
+}
+
+fn expectDashes(comptime extra: []const u8, on: []const u32, off: []const u32) !void {
+    var image = try draw(dashed(extra));
+    defer image.deinit();
+    for (on) |x| try expectAlpha(image, x, 5, 255);
+    for (off) |x| try expectAlpha(image, x, 5, 0);
+}
+
+test "dash arrays and offsets" {
+    try expectDashes("stroke-dasharray='10'", &.{ 5, 25, 45 }, &.{ 15, 35, 55 });
+    // An odd number of lengths repeats twice, swapping dashes and gaps.
+    try expectDashes("stroke-dasharray='10 5 5'", &.{ 5, 17, 33, 45 }, &.{ 12, 25, 37 });
+    try expectDashes("stroke-dasharray='10' stroke-dashoffset='10'", &.{ 15, 35 }, &.{ 5, 25 });
+    try expectDashes("stroke-dasharray='10' stroke-dashoffset='-5'", &.{ 7, 27 }, &.{ 2, 17 });
+    try expectDashes("stroke-dasharray='0 0'", &.{}, &.{ 5, 25 });
+    try expectDashes("stroke-dasharray='none'", &.{ 5, 25, 45 }, &.{});
+}
+
+test "dashes of unbounded length end" {
+    for ([_][]const u8{
+        "stroke-dasharray='3e38 3e38' stroke-dashoffset='-1'",
+        "stroke-dasharray='3e38 3e38 3e38' stroke-dashoffset='-3e38'",
+        "stroke-dasharray='3e38 3e38' stroke-dashoffset='3e38'",
+        "stroke-dasharray='1 3e38' stroke-dashoffset='1e38'",
+    }) |extra| {
+        const source = try std.fmt.allocPrint(gpa, "<svg width='20' height='20'><line x2='19' y2='19' stroke='red' {s}/></svg>", .{extra});
+        defer gpa.free(source);
+        var image = try draw(source);
+        image.deinit();
+    }
+}
+
+test "fill closes every subpath" {
+    var image = try draw(
+        \\<svg width='40' height='20'>
+        \\  <path d='M0 0L20 0L20 20' fill='red'/><polyline points='20,0 40,0 40,20'/>
+        \\</svg>
+    );
+    defer image.deinit();
+    try expectAlpha(image, 15, 5, 255);
+    try expectAlpha(image, 35, 5, 255);
+    try expectAlpha(image, 5, 15, 0);
+}
+
+fn squares(comptime attrs: []const u8, comptime inner: []const u8) []const u8 {
+    return "<svg width='40' height='40'><path " ++ attrs ++ " d='M4 4H36V36H4Z " ++ inner ++ "'/></svg>";
+}
+
+test "nonzero and evenodd fill rules" {
+    const same = "M12 12H28V28H12Z";
+    const opposite = "M12 12V28H28V12Z";
+    inline for (.{
+        .{ "", same, 255 },
+        .{ "", opposite, 0 },
+        .{ "fill-rule='nonzero'", same, 255 },
+        .{ "fill-rule='evenodd'", same, 0 },
+        .{ "style='fill-rule: evenodd'", opposite, 0 },
+    }) |case| {
+        var image = try draw(squares(case[0], case[1]));
+        defer image.deinit();
+        try expectAlpha(image, 8, 20, 255);
+        try expectAlpha(image, 20, 20, case[2]);
+    }
+}
+
+fn graded(comptime gradient: []const u8) []const u8 {
+    return "<svg width='40' height='40'>" ++ gradient ++ "<rect width='40' height='40' fill='url(#g)'/></svg>";
+}
+
+const red_to_blue = "<stop stop-color='red'/><stop offset='1' stop-color='blue'/>";
+
+fn expectRed(image: root.Image, x: u32, y: u32, share: f32) !void {
+    const r = svgByte((1.0 - share) * 255.0);
+    try expectColor(image, x, y, r, 0, 255 - r);
+}
+
+fn svgByte(value: f32) u8 {
+    return root.svg.toByte(value);
+}
+
+test "linear gradient across the bounding box" {
+    var image = try draw(graded("<linearGradient id='g'>" ++ red_to_blue ++ "</linearGradient>"));
+    defer image.deinit();
+    try expectRed(image, 0, 20, 0.5 / 40.0);
+    try expectRed(image, 20, 5, 20.5 / 40.0);
+    try expectRed(image, 39, 35, 39.5 / 40.0);
+}
+
+test "gradient transforms act on gradient space" {
+    var turned = try draw(graded("<linearGradient id='g' gradientTransform='matrix(0 1 -1 0 1 0)'>" ++ red_to_blue ++ "</linearGradient>"));
+    defer turned.deinit();
+    try expectRed(turned, 30, 0, 0.5 / 40.0);
+    try expectRed(turned, 5, 39, 39.5 / 40.0);
+
+    var moved = try draw(graded("<linearGradient id='g' gradientUnits='userSpaceOnUse' x2='20' gradientTransform='translate(20 0)'>" ++ red_to_blue ++ "</linearGradient>"));
+    defer moved.deinit();
+    try expectRed(moved, 10, 20, 0.0);
+    try expectRed(moved, 30, 20, 10.5 / 20.0);
+}
+
+test "gradient spread methods in user space" {
+    // Where pixels 12 and 17, centred on 1.25 and 1.75 vectors, land.
+    const cases = .{ .{ "pad", 1.0, 1.0 }, .{ "repeat", 0.25, 0.75 }, .{ "reflect", 0.75, 0.25 } };
+    inline for (cases) |case| {
+        var image = try draw(graded("<linearGradient id='g' gradientUnits='userSpaceOnUse' x2='10' spreadMethod='" ++
+            case[0] ++ "'>" ++ red_to_blue ++ "</linearGradient>"));
+        defer image.deinit();
+        try expectRed(image, 12, 20, case[1]);
+        try expectRed(image, 17, 20, case[2]);
+    }
+}
+
+test "radial gradient" {
+    var image = try draw(graded("<radialGradient id='g'>" ++ red_to_blue ++ "</radialGradient>"));
+    defer image.deinit();
+    try expectColor(image, 20, 20, 246, 0, 9);
+    try expectColor(image, 0, 0, 0, 0, 255);
+
+    var user = try draw(graded("<radialGradient id='g' gradientUnits='userSpaceOnUse' cx='10' cy='10' r='20'>" ++ red_to_blue ++ "</radialGradient>"));
+    defer user.deinit();
+    try expectRed(user, 19, 9, @sqrt(9.5 * 9.5 + 0.5 * 0.5) / 20.0);
+}
+
+test "gradient stops, inheritance and absence" {
+    // Stops out of order, a stop in `style` and a stop opacity; coordinates from the referring gradient.
+    var image = try draw(graded("<linearGradient id='base'><stop offset='100%' style='stop-color: blue; stop-opacity: 0.5'/>" ++
+        "<stop offset='0' stop-color='red'/></linearGradient><linearGradient id='g' href='#base' x1='0' x2='0' y2='1'/>"));
+    defer image.deinit();
+    try std.testing.expect(image.getPixel(20, 0).r > 240 and image.getPixel(20, 0).a > 250);
+    try std.testing.expect(image.getPixel(20, 39).b > 200);
+    try std.testing.expect(image.getPixel(20, 39).a >= 127 and image.getPixel(20, 39).a <= 131);
+
+    var no_stops = try draw(graded("<linearGradient id='g'/>"));
+    defer no_stops.deinit();
+    try expectAlpha(no_stops, 20, 20, 0);
+
+    var missing = try draw(graded(""));
+    defer missing.deinit();
+    try expectAlpha(missing, 20, 20, 0);
+}
+
+test "gradients sharing a base keep their own attributes and stops" {
+    var image = try draw("<svg width='30' height='10'><linearGradient id='base' x2='0' y2='1'>" ++ red_to_blue ++
+        "</linearGradient><linearGradient id='a' href='#base'/><linearGradient id='b' href='#base' x2='1' y2='0'/>" ++
+        "<linearGradient id='c' href='#base'><stop stop-color='lime'/></linearGradient>" ++
+        "<rect width='10' height='10' fill='url(#a)'/><rect x='10' width='10' height='10' fill='url(#b)'/>" ++
+        "<rect x='20' width='10' height='10' fill='url(#c)'/></svg>");
+    defer image.deinit();
+    try expectRed(image, 0, 9, 9.5 / 10.0);
+    try expectRed(image, 10, 9, 0.5 / 10.0);
+    try expectColor(image, 25, 5, 0, 255, 0);
+}
+
+test "a gradient paints a stroke" {
+    var image = try draw("<svg width='40' height='10'><linearGradient id='g'>" ++ red_to_blue ++
+        "</linearGradient><path d='M0 4L40 6' fill='none' stroke='url(#g)' stroke-width='4'/></svg>");
+    defer image.deinit();
+    try std.testing.expect(image.getPixel(2, 4).r > 220);
+    try std.testing.expect(image.getPixel(37, 5).b > 220);
+}
+
+fn clipped(comptime body: []const u8) []const u8 {
+    return "<svg width='40' height='40'><clipPath id='left'><rect width='10' height='40'/></clipPath>" ++
+        "<clipPath id='right'><rect x='20' width='20' height='40'/></clipPath>" ++
+        "<clipPath id='top'><rect width='40' height='10'/></clipPath>" ++ body ++ "</svg>";
+}
+
+test "a group clip path lives in the group's user space" {
+    var image = try draw(clipped("<g clip-path='url(#left)'><g transform='translate(16 0)'><rect width='20' height='40'/></g></g>"));
+    defer image.deinit();
+    try expectAlpha(image, 18, 20, 0);
+    try expectAlpha(image, 5, 20, 0);
+
+    var own = try draw(clipped("<g transform='translate(16 0)' clip-path='url(#left)'><rect x='-16' width='40' height='40'/></g>"));
+    defer own.deinit();
+    try expectAlpha(own, 20, 20, 255);
+    try expectAlpha(own, 5, 20, 0);
+    try expectAlpha(own, 28, 20, 0);
+}
+
+test "nested clip paths intersect" {
+    var none = try draw(clipped("<g clip-path='url(#left)'><rect width='40' height='40' clip-path='url(#right)'/></g>"));
+    defer none.deinit();
+    try expectAlpha(none, 5, 20, 0);
+    try expectAlpha(none, 30, 20, 0);
+
+    var both = try draw(clipped("<g clip-path='url(#left)'><rect width='40' height='40' clip-path='url(#top)'/></g>"));
+    defer both.deinit();
+    try expectAlpha(both, 5, 5, 255);
+    try expectAlpha(both, 15, 5, 0);
+    try expectAlpha(both, 5, 15, 0);
+}
+
+test "clip paths on use and on the root, transformed, none and missing" {
+    var used = try draw(clipped("<defs><rect id='r' x='-20' width='60' height='40'/></defs><use href='#r' x='20' clip-path='url(#left)'/>"));
+    defer used.deinit();
+    try expectAlpha(used, 25, 20, 255);
+    try expectAlpha(used, 5, 20, 0);
+    try expectAlpha(used, 35, 20, 0);
+
+    var rooted = try draw("<svg width='20' height='20' clip-path='url(#c)'><clipPath id='c' transform='translate(10 0)'>" ++
+        "<rect width='10' height='20'/></clipPath><rect width='20' height='20'/></svg>");
+    defer rooted.deinit();
+    try expectAlpha(rooted, 5, 10, 0);
+    try expectAlpha(rooted, 15, 10, 255);
+
+    var inherited = try draw(clipped("<g clip-path='url(#left)'><rect width='40' height='40' clip-path='none'/></g>"));
+    defer inherited.deinit();
+    try expectAlpha(inherited, 15, 20, 0);
+
+    var missing = try draw(clipped("<rect width='40' height='40' clip-path='url(#absent)'/>"));
+    defer missing.deinit();
+    try expectAlpha(missing, 15, 20, 255);
+}
+
+test "percentages refer to the viewport" {
+    var image = try draw("<svg width='80' height='40' viewBox='0 0 40 20'><rect width='100%' height='100%' fill='blue'/>" ++
+        "<circle cx='50%' cy='50%' r='10%' fill='red'/></svg>");
+    defer image.deinit();
+    try expectColor(image, 0, 0, 0, 0, 255);
+    try expectColor(image, 79, 39, 0, 0, 255);
+    try expectColor(image, 40, 20, 255, 0, 0);
+    try expectColor(image, 52, 20, 0, 0, 255);
+}
+
+test "a percentage size on the root leaves the viewBox size" {
+    var image = try draw("<svg width='100%' height='100%' viewBox='0 0 24 12'><rect width='24' height='12'/></svg>");
+    defer image.deinit();
+    try std.testing.expectEqual(@as(u32, 24), image.width);
+    try std.testing.expectEqual(@as(u32, 12), image.height);
+}
+
+test "currentColor does not depend on attribute order" {
+    var image = try draw("<svg width='30' height='10'><rect width='10' height='10' fill='currentColor' color='red'/>" ++
+        "<rect x='10' width='10' height='10' style='fill: currentColor; color: lime'/>" ++
+        "<g color='blue'><rect x='20' width='10' height='10' fill='currentColor'/></g></svg>");
+    defer image.deinit();
+    try expectColor(image, 5, 5, 255, 0, 0);
+    try expectColor(image, 15, 5, 0, 255, 0);
+    try expectColor(image, 25, 5, 0, 0, 255);
+}
+
+test "opacity multiplies down the tree" {
+    var image = try draw("<svg width='10' height='10'><g opacity='0.5'><rect width='10' height='10' opacity='0.5'/></g></svg>");
+    defer image.deinit();
+    try expectAlpha(image, 5, 5, 64);
+}
+
+test "nested group transforms apply to shapes" {
+    var image = try draw("<svg width='40' height='10'><g transform='translate(10 0)'><g transform='scale(2)'>" ++
+        "<rect width='2' height='5'/></g></g></svg>");
+    defer image.deinit();
+    try expectAlpha(image, 9, 5, 0);
+    try expectAlpha(image, 10, 5, 255);
+    try expectAlpha(image, 13, 9, 255);
+    try expectAlpha(image, 14, 5, 0);
+}
+
+test "preserveAspectRatio places the viewBox" {
+    const cases = .{
+        .{ "xMidYMid meet", 9, 0, 10, 255 },
+        .{ "xMinYMin meet", 0, 255, 25, 0 },
+        .{ "xMaxYMax meet", 15, 0, 25, 255 },
+        .{ "none", 0, 255, 39, 255 },
+        .{ "xMidYMid slice", 0, 255, 39, 255 },
+    };
+    inline for (cases) |case| {
+        var image = try draw("<svg width='40' height='20' viewBox='0 0 10 10' preserveAspectRatio='" ++
+            case[0] ++ "'><rect width='10' height='10'/></svg>");
+        defer image.deinit();
+        try expectAlpha(image, case[1], 10, case[2]);
+        try expectAlpha(image, case[3], 10, case[4]);
+    }
+}
+
+test "use with xlink, cycles and depth" {
+    var image = try draw("<svg width='20' height='20'><defs><rect id='r' width='5' height='5'/></defs><use xlink:href='#r' x='10' y='10'/></svg>");
+    defer image.deinit();
+    try expectAlpha(image, 12, 12, 255);
+    try expectAlpha(image, 2, 2, 0);
+
+    try std.testing.expectError(error.UseCycleDetected, draw("<svg width='9' height='9'><g id='a'><use href='#a'/></g></svg>"));
+
+    const chain = "<svg width='9' height='9'><defs><rect id='a' width='5' height='5'/><use id='b' href='#a'/>" ++
+        "<use id='c' href='#b'/></defs><use href='#c'/></svg>";
+    try std.testing.expectError(error.UseDepthExceeded, root.renderSvg(gpa, chain, null, null, .{ .max_use_depth = 2 }));
+    var deep_enough = try root.renderSvg(gpa, chain, null, null, .{ .max_use_depth = 3 });
+    deep_enough.deinit();
+}

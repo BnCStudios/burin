@@ -53,6 +53,7 @@ pub const a11y = @import("a11y.zig");
 pub const anim_timeline = @import("anim_timeline.zig");
 pub const hit_test = @import("hit_test.zig");
 pub const spatial_grid = @import("spatial_grid.zig");
+pub const svg = @import("svg/root.zig");
 pub const svg_export = @import("svg_export.zig");
 pub const cpu_raster = @import("cpu_raster.zig");
 pub const effect_ir = @import("effect_ir.zig");
@@ -142,6 +143,7 @@ test {
     _ = anim_timeline;
     _ = hit_test;
     _ = spatial_grid;
+    _ = svg;
     _ = svg_export;
     _ = cpu_raster;
     _ = effect_ir;

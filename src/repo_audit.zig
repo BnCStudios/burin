@@ -199,6 +199,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "materials.zig") or
             std.mem.eql(u8, name, "fx.zig") or
             std.mem.eql(u8, name, "grid_morph.zig") or
+            std.mem.startsWith(u8, name, "svg/") or
             std.mem.eql(u8, name, "main.zig"))
         {
             return "zig build test";
@@ -1247,6 +1248,7 @@ test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {
     try std.testing.expectEqualStrings("zig build test-browser-audio -Dbrowser=true", mapPathToTarget("src/audio.js").?);
     try std.testing.expectEqualStrings("zig build test-browser-surface", mapPathToTarget("src/surface.js").?);
     try std.testing.expectEqualStrings("zig build test-browser-surface", mapPathToTarget("src/surface.css").?);
+    try std.testing.expectEqualStrings("zig build test", mapPathToTarget("src/svg/path.zig").?);
     try std.testing.expectEqualStrings("zig build test-web", mapPathToTarget("hosts/web/burin_dom.mjs").?);
     try std.testing.expectEqualStrings("zig build shader-parity", mapPathToTarget("shaders/uber.wgsl").?);
     try std.testing.expectEqualStrings("zig build test-blueprints", mapPathToTarget("blueprints/all_tests.zig").?);
