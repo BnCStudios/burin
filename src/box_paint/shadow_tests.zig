@@ -4,6 +4,7 @@ const std = @import("std");
 const geometry = @import("geometry.zig");
 const corner_radii = @import("corner_radii.zig");
 const blur_mask = @import("blur_mask.zig");
+const box_ring = @import("box_ring.zig");
 const shadow_mask = @import("shadow_mask.zig");
 const radiiOf = @import("coverage_tests.zig").radiiOf;
 const cases = @import("test_cases.zig");
@@ -210,6 +211,89 @@ test "a part of a mask has the pixels of the whole" {
             }
         }
     };
+}
+
+test "sharp boxes are blurred from the nearest pixels, and small ones from where they are" {
+    const clip = clipOf(160, 140);
+    // Of 0.25 and 0.75 Chrome paints 0 and 1; a half goes up.
+    for ([_]struct { f32, f32, f32, f32 }{
+        // Left and right side, and what they become.
+        .{ 30.25, 100.25, 30, 100 }, .{ 30.75, 100.75, 31, 101 }, .{ 30.5, 100.5, 31, 101 },
+        .{ 30.25, 100.75, 30, 101 }, .{ -20.5, 60.5, -20, 61 },
+    }) |c| {
+        errdefer std.debug.print("{any}\n", .{c});
+        for ([_]bool{ false, true }) |upright| {
+            const from: Rect = if (upright) .{ .x = 30, .y = c[0], .w = 90, .h = c[1] - c[0] } else .{ .x = c[0], .y = 30, .w = c[1] - c[0], .h = 90 };
+            const to: Rect = if (upright) .{ .x = 30, .y = c[2], .w = 90, .h = c[3] - c[2] } else .{ .x = c[2], .y = 30, .w = c[3] - c[2], .h = 90 };
+            var a = (try shadow_mask.ofBox(testing.allocator, from, .{}, 4, clip)).?;
+            defer a.deinit(testing.allocator);
+            var b = (try shadow_mask.ofBox(testing.allocator, to, .{}, 4, clip)).?;
+            defer b.deinit(testing.allocator);
+            try testing.expectEqual(b.visible, a.visible);
+            var y = a.visible.y0;
+            while (y < a.visible.y1) : (y += 1) {
+                var x = a.visible.x0;
+                while (x < a.visible.x1) : (x += 1) try testing.expectEqual(alphaAt(&b, x, y), alphaAt(&a, x, y));
+            }
+        }
+    }
+    // Hardly any blur: too little is left without the middle.
+    for ([_]f32{ 0.01, 0.1, 0.16, 0.17, 0.33 }) |sigma| for ([_]f32{ 0, 0.25, 0.5, 0.75 }) |part| {
+        var thin = (try shadow_mask.ofBox(testing.allocator, .{ .x = 9 + part, .y = 9.75, .w = 80.5, .h = 60.5 }, .{}, sigma, clip)).?;
+        defer thin.deinit(testing.allocator);
+        try testing.expectEqual(255, alphaAt(&thin, 50, 40));
+        try testing.expectEqual(0, alphaAt(&thin, 50, 72));
+    };
+    // Too small for its blur, so the mask is of the box itself.
+    var quarter = (try shadow_mask.ofBox(testing.allocator, .{ .x = 50.25, .y = 50, .w = 20, .h = 20 }, .{}, 4, clip)).?;
+    defer quarter.deinit(testing.allocator);
+    var rest = (try shadow_mask.ofBox(testing.allocator, .{ .x = 50.75, .y = 50, .w = 20, .h = 20 }, .{}, 4, clip)).?;
+    defer rest.deinit(testing.allocator);
+    try testing.expect(quarter.stretch == null and alphaAt(&quarter, 48, 60) > alphaAt(&rest, 48, 60));
+}
+
+test "boxes that reach beyond a million pixels keep their size" {
+    const end = 1_000_000;
+    // The same box twice, once where all numbers are small.
+    const moved = 990_000;
+    const far: IntClip = .{ .x0 = end - 3000, .y0 = 0, .x1 = end, .y1 = 40 };
+    const near: IntClip = .{ .x0 = far.x0 - moved, .y0 = 0, .x1 = far.x1 - moved, .y1 = 40 };
+    for ([_][2]f32{ .{ 999_900, 500 }, .{ 998_000, 5000 }, .{ 999_990, 400 } }) |c| for ([_]f32{ 0, 100, 30 }) |radius| for ([_]bool{ false, true }) |upright| {
+        errdefer std.debug.print("{any}, radius {d}, upright {}\n", .{ c, radius, upright });
+        const a: Rect = if (upright) .{ .x = -100, .y = c[0], .w = 300, .h = c[1] } else .{ .x = c[0], .y = -100, .w = c[1], .h = 300 };
+        const b: Rect = if (upright) .{ .x = -100, .y = c[0] - moved, .w = 300, .h = c[1] } else .{ .x = c[0] - moved, .y = -100, .w = c[1], .h = 300 };
+        const clip_a: IntClip = if (upright) .{ .x0 = 0, .y0 = far.x0, .x1 = 40, .y1 = far.x1 } else far;
+        const clip_b: IntClip = if (upright) .{ .x0 = 0, .y0 = near.x0, .x1 = 40, .y1 = near.x1 } else near;
+        const radii: Radii = .uniform(radius, a.w, a.h);
+        var shadow_a = (try shadow_mask.ofBox(testing.allocator, a, radii, 4, clip_a)).?;
+        defer shadow_a.deinit(testing.allocator);
+        var shadow_b = (try shadow_mask.ofBox(testing.allocator, b, radii, 4, clip_b)).?;
+        defer shadow_b.deinit(testing.allocator);
+        try expectMoved(&shadow_a, &shadow_b, clip_b, if (upright) .{ 0, moved } else .{ moved, 0 });
+
+        const widths: geometry.BorderWidths = .{ .top = 3, .right = 5, .bottom = 7, .left = 9 };
+        const inner_a = a.inset(widths);
+        const inner_b = b.inset(widths);
+        const inner_radii = radii.insetEdges(3, 5, 7, 9, inner_a.w, inner_a.h);
+        var ring_a = (try box_ring.coverage(testing.allocator, a, radii, widths, inner_a, inner_radii, clip_a)).?;
+        defer ring_a.deinit(testing.allocator);
+        var ring_b = (try box_ring.coverage(testing.allocator, b, radii, widths, inner_b, inner_radii, clip_b)).?;
+        defer ring_b.deinit(testing.allocator);
+        try expectMoved(&ring_a, &ring_b, clip_b, if (upright) .{ 0, moved } else .{ moved, 0 });
+    };
+}
+
+/// `a` is as `b`, which has the pixels of `clip`, but `by` further away.
+fn expectMoved(a: *const Mask, b: *const Mask, clip: IntClip, by: [2]i32) !void {
+    if (a.stretch) |s| try testing.expect(s.wider >= 0 and s.higher >= 0);
+    var y = clip.y0;
+    while (y < clip.y1) : (y += 1) {
+        var x = clip.x0;
+        while (x < clip.x1) : (x += 1) {
+            errdefer std.debug.print("{d},{d}\n", .{ x, y });
+            try testing.expectEqual(alphaAt(b, x, y), alphaAt(a, x + by[0], y + by[1]));
+        }
+    }
 }
 
 test "masks that are too large are an error, and nothing in sight is no mask" {

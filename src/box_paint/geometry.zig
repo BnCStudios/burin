@@ -126,8 +126,9 @@ pub const IntClip = struct {
     x1: i32,
     y1: i32,
 
-    /// Coordinates of a `Rect` beyond this are moved here.
-    pub const limit = 1e6;
+    /// Coordinates of a `Rect` beyond this are moved here. A box of up to a million pixels keeps
+    /// its size wherever it reaches into a canvas, which is no larger.
+    pub const limit = 1e9;
 
     /// The pixels that `r` touches.
     pub fn fromRect(r: Rect) IntClip {
@@ -171,20 +172,19 @@ pub const IntClip = struct {
         return self.x1 <= self.x0 or self.y1 <= self.y0;
     }
 
-    /// Requires an area that is not empty.
-    pub fn width(self: IntClip) usize {
-        return @intCast(self.x1 - self.x0);
+    /// Zero if the sides are in the wrong order.
+    pub fn width(self: IntClip) u32 {
+        return @intCast(@max(0, @as(i64, self.x1) - self.x0));
     }
 
-    /// Requires an area that is not empty.
-    pub fn height(self: IntClip) usize {
-        return @intCast(self.y1 - self.y0);
+    /// Zero if the sides are in the wrong order.
+    pub fn height(self: IntClip) u32 {
+        return @intCast(@max(0, @as(i64, self.y1) - self.y0));
     }
 
     /// How many bytes a mask of this area has, or null for too many.
     pub fn maskSize(self: IntClip) ?usize {
-        if (self.isEmpty()) return 0;
-        const size = @as(u64, @intCast(@as(i64, self.x1) - self.x0)) * @as(u64, @intCast(@as(i64, self.y1) - self.y0));
+        const size = @as(u64, self.width()) * self.height();
         return if (size <= max_mask_pixels) @intCast(size) else null;
     }
 };
@@ -210,10 +210,16 @@ test "pixel areas of any box fit into 32 bits" {
     for ([_]f32{ 0, -1e30, 3e38, inf, -inf, nan }) |v| for ([_]f32{ 5, 1e30, 3e38, inf, nan }) |size| {
         const r: Rect = .{ .x = v, .y = v, .w = size, .h = size };
         for ([_]IntClip{ .fromRect(r), .rounded(r) }) |c| {
-            try std.testing.expect(@max(@abs(c.x0), @abs(c.y0), @abs(c.x1), @abs(c.y1)) <= 1_000_000);
+            try std.testing.expect(@max(@abs(c.x0), @abs(c.y0), @abs(c.x1), @abs(c.y1)) <= 1_000_000_000);
             _ = c.expand(std.math.maxInt(u31)).maskSize();
         }
     };
+    const lo = std.math.minInt(i32);
+    const hi = std.math.maxInt(i32);
+    const all: IntClip = .{ .x0 = lo, .y0 = lo, .x1 = hi, .y1 = hi };
+    try std.testing.expectEqual(std.math.maxInt(u32), all.expand(hi).width());
+    const none: IntClip = .{ .x0 = hi, .y0 = hi, .x1 = lo, .y1 = lo };
+    try std.testing.expectEqual(0, none.width() + none.height() + none.maskSize().?);
     try std.testing.expectEqual(null, (IntClip{ .x0 = 0, .y0 = 0, .x1 = 4097, .y1 = 4096 }).maskSize());
     try std.testing.expectEqual(4096 * 4096, (IntClip{ .x0 = 0, .y0 = 0, .x1 = 4096, .y1 = 4096 }).maskSize());
 }

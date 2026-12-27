@@ -22,9 +22,10 @@ const IntClip = geometry.IntClip;
 /// The shadow of a box. Null if none of it is in `clip`.
 pub fn ofBox(allocator: std.mem.Allocator, rect: Rect, radii: Radii, sigma: f32, clip: IntClip) geometry.Error!?Mask {
     if (radii.isZero() and sigma > 0) {
-        const curve: blur_mask.BoxCurve = .init(sigma);
-        if (IntClip.fromRect(rect).expand(curve.border()).intersect(clip).isEmpty()) return null;
-        if (try sharp(allocator, rect, curve, clip)) |mask| return mask;
+        if (SharpFold.init(rect, .init(sigma))) |fold| {
+            const visible = fold.whole.intersect(clip);
+            return if (visible.isEmpty()) null else try fold.mask(allocator, visible);
+        }
     }
     const blur: blur_mask.Blur = .init(sigma);
     const margin = blur.border();
@@ -34,17 +35,20 @@ pub fn ofBox(allocator: std.mem.Allocator, rect: Rect, radii: Radii, sigma: f32,
 
     if (blur != .none and !radii.isZero()) if (small(rect, radii, margin)) |s| {
         const bounds: IntClip = .{ .x0 = 0, .y0 = 0, .x1 = @as(i32, @intFromFloat(s.rect.w)) + 2 * margin, .y1 = @as(i32, @intFromFloat(s.rect.h)) + 2 * margin };
-        if (try blurred(allocator, .{ .x = @floatFromInt(margin), .y = @floatFromInt(margin), .w = s.rect.w, .h = s.rect.h }, radii, blur, bounds)) |alphas| return .{
-            .alphas = alphas,
-            .bounds = .{ .x0 = whole.x0, .y0 = whole.y0, .x1 = whole.x0 + bounds.x1, .y1 = whole.y0 + bounds.y1 },
-            .visible = visible,
-            .stretch = .{
-                .column = s.column,
-                .row = s.row,
-                .wider = whole.x1 - whole.x0 - bounds.x1,
-                .higher = whole.y1 - whole.y0 - bounds.y1,
-            },
+        const stretch: Mask.Stretch = .{
+            .column = s.column,
+            .row = s.row,
+            .wider = whole.x1 - whole.x0 - bounds.x1,
+            .higher = whole.y1 - whole.y0 - bounds.y1,
         };
+        if (stretch.wider >= 0 and stretch.higher >= 0) {
+            if (try blurred(allocator, .{ .x = @floatFromInt(margin), .y = @floatFromInt(margin), .w = s.rect.w, .h = s.rect.h }, radii, blur, bounds)) |alphas| return .{
+                .alphas = alphas,
+                .bounds = .{ .x0 = whole.x0, .y0 = whole.y0, .x1 = whole.x0 + bounds.x1, .y1 = whole.y0 + bounds.y1 },
+                .visible = visible,
+                .stretch = stretch,
+            };
+        }
     };
     const bounds = visible.expand(margin).intersect(whole);
     const alphas = try blurred(allocator, rect, radii, blur, bounds) orelse return error.MaskTooLarge;
@@ -71,27 +75,62 @@ pub fn around(allocator: std.mem.Allocator, outer: Rect, hole: Rect, hole_radii:
     return .{ .alphas = alphas, .bounds = bounds, .visible = visible };
 }
 
-fn sharp(allocator: std.mem.Allocator, rect: Rect, curve: blur_mask.BoxCurve, clip: IntClip) error{OutOfMemory}!?Mask {
-    const margin = curve.border();
-    const box = IntClip.fromRect(rect);
-    const edge = 2 * @as(i32, margin) + 2;
-    const wider = box.x1 - box.x0 - (edge + 1);
-    const higher = box.y1 - box.y0 - (edge + 1);
-    if (wider < 0 or higher < 0) return null;
-    const whole = box.expand(margin);
-    const size: usize = @intCast(edge + 1 + 2 * @as(i32, margin));
-    const line = try allocator.alloc(u8, size);
-    defer allocator.free(line);
-    curve.fill(line);
-    const alphas = try allocator.alloc(u8, size * size);
-    for (alphas, 0..) |*v, i| v.* = pixel_ops.mulDiv255(line[i % size], line[i / size]);
-    return .{
-        .alphas = alphas,
-        .bounds = .{ .x0 = whole.x0, .y0 = whole.y0, .x1 = whole.x0 + @as(i32, @intCast(size)), .y1 = whole.y0 + @as(i32, @intCast(size)) },
-        .visible = whole.intersect(clip),
-        .stretch = .{ .column = edge, .row = edge, .wider = wider, .higher = higher },
-    };
-}
+/// How Skia blurs a sharp box that is large enough: each side is first moved to the nearest pixel
+/// (`SkBlurMask::BlurRect`), so the blur only knows whole pixels. Smaller ones keep their fractions,
+/// because they are blurred as other shapes are. Chrome shows both.
+const SharpFold = struct {
+    curve: blur_mask.BoxCurve,
+    /// With the blur.
+    whole: IntClip,
+    stretch: Mask.Stretch,
+
+    /// Null if the box is too small.
+    fn init(rect: Rect, curve: blur_mask.BoxCurve) ?SharpFold {
+        const margin = curve.border();
+        const x0 = @floor(rect.x + 0.5);
+        const y0 = @floor(rect.y + 0.5);
+        const box = IntClip.fromRect(.{ .x = x0, .y = y0, .w = @floor(rect.x + rect.w + 0.5) - x0, .h = @floor(rect.y + rect.h + 0.5) - y0 });
+        // The size of `SkBlurMaskFilterImpl::filterRectsToNine` counts all pixels that the box touches.
+        const touched = IntClip.fromRect(rect);
+        const column = (box.x1 - box.x0) - (touched.x1 - touched.x0) + 2 * @as(i32, margin) + 2;
+        const row = (box.y1 - box.y0) - (touched.y1 - touched.y0) + 2 * @as(i32, margin) + 2;
+        const stretch: Mask.Stretch = .{
+            .column = column,
+            .row = row,
+            .wider = touched.x1 - touched.x0 - (column + 1),
+            .higher = touched.y1 - touched.y0 - (row + 1),
+        };
+        if (stretch.wider < 0 or stretch.higher < 0) return null;
+        // What is left without the middle must be a box, too.
+        if (kept(column, rect.x, rect.w, touched.x0, touched.x1) < 2 or kept(row, rect.y, rect.h, touched.y0, touched.y1) < 2) return null;
+        return .{ .curve = curve, .whole = box.expand(margin), .stretch = stretch };
+    }
+
+    /// How long the box is without its middle: the pixels up to `middle`, but not what the box
+    /// does not cover of the pixels at its ends.
+    fn kept(middle: i32, start: f32, size: f32, first: i32, end: i32) f32 {
+        const before = start - @as(f32, @floatFromInt(first));
+        const after = @as(f32, @floatFromInt(end)) - (start + size);
+        return @as(f32, @floatFromInt(middle + 1)) - before - after;
+    }
+
+    fn mask(self: SharpFold, allocator: std.mem.Allocator, visible: IntClip) error{OutOfMemory}!Mask {
+        const bounds: IntClip = .{ .x0 = self.whole.x0, .y0 = self.whole.y0, .x1 = self.whole.x1 - self.stretch.wider, .y1 = self.whole.y1 - self.stretch.higher };
+        const width: usize = bounds.width();
+        const height: usize = bounds.height();
+        const lines = try allocator.alloc(u8, width + height);
+        defer allocator.free(lines);
+        const across = lines[0..width];
+        const down = lines[width..];
+        self.curve.fill(across);
+        self.curve.fill(down);
+        const alphas = try allocator.alloc(u8, width * height);
+        for (alphas, 0..) |*v, i| v.* = pixel_ops.mulDiv255(across[i % width], down[i / width]);
+        // Skia fills the middle, whatever the pixel there has (`draw_nine`).
+        alphas[@as(usize, @intCast(self.stretch.row)) * width + @as(usize, @intCast(self.stretch.column))] = 255;
+        return .{ .alphas = alphas, .bounds = bounds, .visible = visible, .stretch = self.stretch };
+    }
+};
 
 /// Whole numbers up to here are exact, also after adding a margin.
 const largest = 1e6;

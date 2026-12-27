@@ -16,7 +16,7 @@ pub const Sheet = struct {
     hash: u64,
 };
 
-pub const sheets = borders ++ shadows ++ inset_shadows ++ gradients;
+pub const sheets = borders ++ shadows ++ inset_shadows ++ gradients ++ fractions ++ ellipses;
 
 pub const borders = [_]Sheet{
     .{ .border = 1, .color = "gray", .radius = "4px", .hash = 0xd062d4b1fd31f1e5 },
@@ -71,6 +71,28 @@ pub const gradients = [_]Sheet{
     .{ .background = "#ff0", .gradient = "radial-gradient(closest-side, transparent, #000 40%, transparent)", .from = .browser, .hash = 0x803467c4086accf1 },
     .{ .radius = "9px", .gradient = "repeating-radial-gradient(20px 10px at right 40px, #000, #0ff 7px)", .from = .browser, .hash = 0x7f9d91803484d117 },
     .{ .gradient = "radial-gradient(circle 0px, red, blue)", .from = .browser, .hash = 0xda96d2496182b085 },
+};
+
+/// Shadows of sharp boxes that do not start at a pixel. The browser package has other pixels here,
+/// as it moves each side outwards; these hashes are of what Chrome 150 painted without a GPU.
+pub const fractions = [_]Sheet{
+    .{ .shadow = "0.25px 0px 8px rgba(0,0,0,.6)", .hash = 0x37268e4f0d09cc65 },
+    .{ .shadow = "0px 0.75px 8px rgba(0,0,0,.6)", .hash = 0x9a5161823234d65d },
+    .{ .shadow = "-0.5px -0.5px 8px rgba(0,0,0,.6)", .hash = 0x37268e4f0d09cc65 },
+    .{ .shadow = "-0.75px 0.4px 8px rgba(0,0,0,.6)", .hash = 0xe5417c874d4f56bd },
+    .{ .shadow = "0.25px 0 2px rgba(0,0,0,.6)", .hash = 0x54ea7e9aa9e80e95 },
+    .{ .shadow = "0 0 4px 0.25px rgba(0,0,0,.6)", .hash = 0x3afe839400ec8a8d },
+    .{ .shadow = "0.25px 0 16px rgba(0,0,0,.6)", .hash = 0xfe4712f852510ba0 },
+    .{ .shadow = "0.75px 0 16px rgba(0,0,0,.6)", .hash = 0x8228f13d227d1d70 },
+    .{ .shadow = "0.5px 0.5px 1px 0px rgba(0,0,0,.6)", .hash = 0x39b3c5fb87ff531e },
+    .{ .shadow = "0.1px 0.8px 3px 0.25px rgba(0,0,0,.6)", .hash = 0x7edac6c8aada7dc3 },
+    .{ .shadow = "0.75px 0.2px 5px 0.5px rgba(0,0,0,.6)", .hash = 0x51bdcb058fc16243 },
+};
+
+/// Ellipses that are higher than wide, with lengths along the horizontal radius. As above.
+pub const ellipses = [_]Sheet{
+    .{ .gradient = "radial-gradient(20px 80px, red 10px, blue 10px)", .hash = 0x1af762bde0f7c225 },
+    .{ .gradient = "repeating-radial-gradient(10px 40px, #000 0, #000 3px, #fff 3px, #fff 6px)", .hash = 0x73498310e8760eb5 },
 };
 
 /// The radii are x and y for each corner, clockwise from the top left.

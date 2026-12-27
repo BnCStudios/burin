@@ -13,6 +13,7 @@ const Rect = geometry.Rect;
 const Radii = corner_radii.ResolvedCornerRadii;
 const IntClip = geometry.IntClip;
 const Canvas = canvas_mod.Canvas;
+const rowSpan = canvas_mod.rowSpan;
 const Span = canvas_mod.Span;
 const Rgba = pixel_ops.Rgba;
 
@@ -86,12 +87,12 @@ const Painter = struct {
 
     pub fn row(self: *const Painter, r: aa_fill.Row) void {
         self.edge(&r, r.x0, r.left);
-        if (self.canvas.span(r.y, r.fullStart(), r.full_end)) |span| self.source.full(span, r.y);
+        if (rowSpan(self.canvas, r.y, r.fullStart(), r.full_end)) |span| self.source.full(span, r.y);
         self.edge(&r, r.full_end, r.right);
     }
 
     fn edge(self: *const Painter, r: *const aa_fill.Row, x0: i32, coverage: []const u8) void {
-        const span = self.canvas.span(r.y, x0, x0 + @as(i32, @intCast(coverage.len))) orelse return;
+        const span = rowSpan(self.canvas, r.y, x0, x0 + @as(i32, @intCast(coverage.len))) orelse return;
         self.source.covered(span, r.y, coverage[@intCast(span.x0 - x0)..][0..span.len()], r, self.masked);
     }
 };

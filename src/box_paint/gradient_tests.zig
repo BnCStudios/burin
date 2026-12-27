@@ -226,6 +226,42 @@ test "circles, ellipses and rings" {
     }
 }
 
+test "lengths of stops lie along the horizontal radius" {
+    // CSS Images 3, section 3.2.2: the ray points to the right. Chrome paints the same.
+    const red: [3]u8 = .{ 255, 0, 0 };
+    const blue: [3]u8 = .{ 0, 0, 255 };
+    for ([_]struct { []const u8, [2]f32 }{
+        .{ "radial-gradient(20px 80px, red 10px, blue 10px)", .{ 10, 40 } },
+        .{ "radial-gradient(80px 20px, red 10px, blue 10px)", .{ 10, 2.5 } },
+        .{ "radial-gradient(20px 80px, red 50%, blue 50%)", .{ 10, 40 } },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try painted(100, 180, c[0], white);
+        defer p.deinit();
+        try testing.expectEqual(red, p.at(55, 90));
+        for (50..100) |x| try testing.expectEqual(if (@as(f32, @floatFromInt(x - 50)) < c[1][0]) red else blue, p.at(x, 90));
+        for (90..180) |y| {
+            const d = @as(f32, @floatFromInt(y - 90)) + 0.5;
+            if (@abs(d - c[1][1]) > 1) try testing.expectEqual(if (d < c[1][1]) red else blue, p.at(50, y));
+        }
+    }
+    // Rings of 3 pixels to the right are four times as high in a tall ellipse, and a quarter in a wide one.
+    for ([_]struct { []const u8, usize }{
+        .{ "repeating-radial-gradient(10px 40px, red 0, red 3px, blue 3px, blue 6px)", 12 },
+        .{ "repeating-radial-gradient(40px 10px, red 0, red 8px, blue 8px, blue 16px)", 2 },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try painted(101, 181, c[0], white);
+        defer p.deinit();
+        const wide: usize = if (c[1] == 12) 3 else 8;
+        for (0..6) |ring| {
+            const want = if (ring % 2 == 0) red else blue;
+            try testing.expectEqual(want, p.at(50 + ring * wide + wide / 2, 90));
+            try testing.expectEqual(want, p.at(50, 90 + ring * c[1] + c[1] / 2));
+        }
+    }
+}
+
 test "gradients without sense paint nothing, or a colour, but never fail" {
     const wild = [_]f32{ nan, inf, -inf, huge, -huge, 1e20, -3, 0, 1e-30 };
     var picture: Picture = try .init(12, 9, white);

@@ -41,8 +41,9 @@ pub const Paint = union(enum) {
             },
             .radial => |*g| {
                 const geom = g.resolveGeometry(rect.w, rect.h);
-                const n = g.resolveStops(@max(geom.rx, geom.ry), &resolved);
+                const n = g.resolveStops(geom.rx, &resolved);
                 if (n < 2) return null;
+                // As in Chrome, also where CSS has a gradient without a height or width.
                 if (geom.rx <= 1e-6 or geom.ry <= 1e-6) return .{ .color = resolved[n - 1].color };
                 const ax = 1.0 / geom.rx;
                 const ay = 1.0 / geom.ry;

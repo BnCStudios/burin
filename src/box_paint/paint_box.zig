@@ -34,14 +34,14 @@ pub fn paintBox(allocator: std.mem.Allocator, canvas: *const Canvas, box: Box, o
     const placed = Placed.init(box.rect, box.radii, options) orelse return;
     const widths = paint_border.usedWidths(box.border, placed.rect, options);
 
-    const covers = if (box.background) |c| c.a == 255 else false;
+    const covers = if (box.background) |c| isOpaque(c, options.opacity) else false;
     var i = box.shadows.len;
     while (i > 0) {
         i -= 1;
         if (!box.shadows[i].inset) try paint_shadow.paintOuterShadow(allocator, canvas, placed.rect, placed.radii, box.shadows[i], covers, options);
     }
 
-    const under = underBorder(placed, widths, box.border_color);
+    const under = underBorder(placed, widths, isOpaque(box.border_color, options.opacity));
     const area = under orelse placed;
     if (box.background) |color| {
         paint_fill.fillShape(canvas, area.rect, area.radii, .{ .solid = pixel_ops.premultiplyScaled(color, options.opacity) });
@@ -61,11 +61,16 @@ pub fn paintBox(allocator: std.mem.Allocator, canvas: *const Canvas, box: Box, o
     try paint_border.strokeBorder(allocator, canvas, placed.rect, placed.radii, widths, box.border_color, options);
 }
 
+/// Whether nothing shows through what is painted with this colour.
+fn isOpaque(color: geometry.Color, opacity: f32) bool {
+    return pixel_ops.premultiplyScaled(color, opacity)[3] == 255;
+}
+
 /// Where the background ends if a border hides its edge. Like Chrome, under the
 /// middle of the border, so that it does not shine through round corners. Null
 /// if it fills the whole box.
-fn underBorder(box: Placed, widths: geometry.BorderWidths, color: geometry.Color) ?Placed {
-    if (box.radii.isZero() or color.a != 255) return null;
+fn underBorder(box: Placed, widths: geometry.BorderWidths, opaque_border: bool) ?Placed {
+    if (box.radii.isZero() or !opaque_border) return null;
     if (!(@min(widths.top, widths.right, widths.bottom, widths.left) > 0)) return null;
     const half: geometry.BorderWidths = .{ .top = widths.top / 2.0, .right = widths.right / 2.0, .bottom = widths.bottom / 2.0, .left = widths.left / 2.0 };
     const inside = box.rect.inset(half);

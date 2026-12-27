@@ -81,7 +81,7 @@ test "boxes look as in Chrome, or as in the package they come from" {
         if (s.from == .chrome) from_chrome += 1;
     }
     try testing.expect(!wrong);
-    try testing.expectEqual(30, from_chrome);
+    try testing.expectEqual(30 + cases.fractions.len + cases.ellipses.len, from_chrome);
 }
 
 test "Chrome: rounded corners" {
@@ -266,6 +266,38 @@ test "without snapping the pixels at the sides are covered in part" {
     for (row, 3..) |want, x| try testing.expect(@abs(@as(i16, want) - p.at(x, 9)[0]) <= 2);
     for ([_]u8{ 255, 64, 0 }, 4..) |want, y| try testing.expect(@abs(@as(i16, want) - p.at(9, y)[0]) <= 2);
     try testing.expect(@abs(@as(i16, 255 - 64) - p.at(9, 13)[0]) <= 2);
+}
+
+test "an opaque colour with an opacity is translucent" {
+    const nearly: Color = .{ .r = 255, .a = 128 };
+    // A round box with a border, once by its colours and once by the opacity.
+    for ([_]bool{ false, true }) |with_shadow| {
+        var p: Picture = try .init(80, 70, white);
+        defer p.deinit();
+        var q: Picture = try .init(80, 70, white);
+        defer q.deinit();
+        var box: paint_box.Box = .{
+            .rect = rect(10, 10, 56, 50),
+            .radii = .uniform(14, 56, 50),
+            .background = .rgb(0xff0000),
+            .shadows = if (with_shadow) &.{.{ .offset_y = 2, .blur_radius = 6 }} else &.{},
+        };
+        if (!with_shadow) box.border = .uniform(8);
+        try paint_box.paintBox(testing.allocator, &p.canvas, box, .{ .opacity = 128.0 / 255.0 });
+        box.background = nearly;
+        box.border_color.a = 128;
+        box.shadows = if (with_shadow) &.{.{ .offset_y = 2, .blur_radius = 6, .color = .{ .a = 128 } }} else &.{};
+        try paint_box.paintBox(testing.allocator, &q.canvas, box, .{});
+        try testing.expectEqualSlices(u8, q.pixels, p.pixels);
+        if (with_shadow) {
+            // At the side, right inside of the box: its colour and no shadow.
+            try testing.expectEqual(p.at(38, 35), p.at(10, 35));
+        } else {
+            // The border shows the background everywhere, also where it ends.
+            try testing.expectEqual(p.at(17, 35), p.at(10, 35));
+            try testing.expect(p.at(10, 35)[0] > p.at(10, 35)[1]);
+        }
+    }
 }
 
 test "corners are cut where they are round, and only there" {

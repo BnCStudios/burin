@@ -190,10 +190,19 @@ pub const BoxCurve = struct {
         return self.size / 2;
     }
 
-    /// Fills in one axis of a box, `border()` pixels wider on both sides. The
-    /// box must be longer than the blurred edge.
+    /// Fills in one axis of a box, `border()` pixels wider on both sides.
     pub fn fill(self: BoxCurve, out: []u8) void {
         const width: i32 = @intCast(out.len);
+        const length = width - self.size;
+        if (length < self.size) {
+            // The blurred edges meet.
+            const span = @as(f32, @floatFromInt(length)) / (2.0 * self.sigma);
+            for (out, 0..) |*v, i| {
+                const x = 1.5 - (@as(f32, @floatFromInt(i)) + 0.5) / (2.0 * self.sigma);
+                v.* = @intFromFloat(std.math.clamp(255.0 * (integral(x) - integral(x + span)), 0, 255));
+            }
+            return;
+        }
         const centre = (@as(i32, self.size) & ~@as(i32, 1)) - 1;
         const sharp = width - self.size - centre;
         for (out, 0..) |*v, i| {

@@ -46,28 +46,32 @@ pub const Canvas = struct {
 
     /// All pixels, whatever the clip is.
     pub fn picture(self: *const Canvas) IntClip {
-        return .{ .x0 = 0, .y0 = 0, .x1 = @intCast(self.width), .y1 = @intCast(self.height) };
+        return .{ .x0 = 0, .y0 = 0, .x1 = @intCast(@min(self.width, max_dimension)), .y1 = @intCast(@min(self.height, max_dimension)) };
     }
 
     /// The pixels that may change.
     pub fn bounds(self: *const Canvas) IntClip {
         return self.picture().intersect(self.clip);
     }
-
-    /// The part of row `y` from `x0` up to `x1` that may change.
-    pub fn span(self: *const Canvas, y: i32, x0: i32, x1: i32) ?Span {
-        const area = self.bounds();
-        const a = @max(x0, area.x0);
-        const b = @min(x1, area.x1);
-        if (y < area.y0 or y >= area.y1 or b <= a) return null;
-        const start = (@as(usize, @intCast(y)) * self.stride + @as(usize, @intCast(a))) * 4;
-        return .{
-            .x0 = a,
-            .bytes = self.pixels[start..][0 .. @as(usize, @intCast(b - a)) * 4],
-            .straight = self.alpha == .straight,
-        };
-    }
 };
+
+/// The part of row `y` from `x0` up to `x1` that may change. Null also for pixels that the caller
+/// does not have, in a canvas that `Canvas.init` did not check.
+pub fn rowSpan(canvas: *const Canvas, y: i32, x0: i32, x1: i32) ?Span {
+    const area = canvas.bounds();
+    const a = @max(x0, area.x0);
+    const b = @min(x1, area.x1);
+    if (y < area.y0 or y >= area.y1 or b <= a) return null;
+    // Below 2^52 + 2^20, so the sums fit.
+    const row = @as(u64, @intCast(y)) * canvas.stride;
+    const end = row + @as(u64, @intCast(b));
+    if (end > canvas.pixels.len / 4) return null;
+    return .{
+        .x0 = a,
+        .bytes = canvas.pixels[@as(usize, @intCast(row + @as(u64, @intCast(a)))) * 4 .. @as(usize, @intCast(end)) * 4],
+        .straight = canvas.alpha == .straight,
+    };
+}
 
 /// Neighbouring pixels of one row.
 pub const Span = struct {
@@ -108,10 +112,10 @@ test "a canvas checks its size" {
 test "spans stay inside of the canvas and the clip" {
     var pixels: [4 * 12]u8 = @splat(0);
     const canvas = try Canvas.init(&pixels, 4, 3);
-    try std.testing.expectEqual(4, canvas.span(2, -1000, 1000).?.len());
-    try std.testing.expectEqual(null, canvas.span(3, 0, 4));
+    try std.testing.expectEqual(4, rowSpan(&canvas, 2, -1000, 1000).?.len());
+    try std.testing.expectEqual(null, rowSpan(&canvas, 3, 0, 4));
     const part = canvas.clipped(.{ .x0 = 1, .y0 = 1, .x1 = std.math.maxInt(i32), .y1 = 2 });
-    try std.testing.expectEqual(3, part.span(1, std.math.minInt(i32), std.math.maxInt(i32)).?.len());
-    try std.testing.expectEqual(null, part.span(0, 0, 4));
-    try std.testing.expectEqual(null, part.clipped(.{ .x0 = 3, .y0 = 0, .x1 = 1, .y1 = 2 }).span(1, 0, 4));
+    try std.testing.expectEqual(3, rowSpan(&part, 1, std.math.minInt(i32), std.math.maxInt(i32)).?.len());
+    try std.testing.expectEqual(null, rowSpan(&part, 0, 0, 4));
+    try std.testing.expectEqual(null, rowSpan(&part.clipped(.{ .x0 = 3, .y0 = 0, .x1 = 1, .y1 = 2 }), 1, 0, 4));
 }

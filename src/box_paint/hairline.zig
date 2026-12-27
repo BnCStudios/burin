@@ -10,6 +10,7 @@ const geometry = @import("geometry.zig");
 const aa_edge = @import("aa_edge.zig");
 const corner_radii = @import("corner_radii.zig");
 const Canvas = @import("canvas.zig").Canvas;
+const rowSpan = @import("canvas.zig").rowSpan;
 const pixel_ops = @import("pixel_ops.zig");
 
 const Rect = geometry.Rect;
@@ -151,7 +152,7 @@ const Pen = struct {
     fn blend(self: Pen, x: i32, y: i32, coverage: u8, how: Blend) void {
         const b = self.bounds;
         if (coverage == 0 or x < b.x0 or x >= b.x1 or y < b.y0 or y >= b.y1) return;
-        const span = self.canvas.span(y, x, x + 1) orelse return;
+        const span = rowSpan(self.canvas, y, x, x + 1) orelse return;
         span.store(0, switch (how) {
             .run => pixel_ops.overCovered(self.src, span.load(0), coverage),
             .pair => pixel_ops.overPair(self.src, span.load(0), coverage),

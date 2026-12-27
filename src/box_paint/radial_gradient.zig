@@ -66,7 +66,7 @@ pub const RadialGradient = struct {
     pos_x: PositionDim = .{ .percent = 50.0 },
     pos_y: PositionDim = .{ .percent = 50.0 },
     repeating: bool = false,
-    stops: [max_stops]ColorStop = undefined,
+    stops: [max_stops]ColorStop = gradient_stops.unset,
     stop_count: u8 = 0,
 
     pub fn init(shape: RadialShape, size: RadialSize, stops: []const ColorStop) gradient_stops.StopsError!RadialGradient {
@@ -157,7 +157,8 @@ pub const RadialGradient = struct {
         return .{ .cx = cx, .cy = cy, .rx = rx, .ry = ry };
     }
 
-    /// Resolves stop positions against the ending shape's gradient ray length `ray_len`.
+    /// The stops along the gradient ray, which is `ray_len` long. It points to the right (CSS
+    /// Images 3, section 3.2.2), so that is the horizontal radius, also of an ellipse that is higher.
     pub fn resolveStops(self: *const RadialGradient, ray_len: f32, out: *[max_stops]ResolvedStop) usize {
         return gradient_stops.resolve(self.stops[0..@min(self.stop_count, max_stops)], ray_len, out);
     }

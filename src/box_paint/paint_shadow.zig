@@ -9,6 +9,7 @@ const paint_fill = @import("paint_fill.zig");
 const pixel_ops = @import("pixel_ops.zig");
 const shadow_mask = @import("shadow_mask.zig");
 const Canvas = @import("canvas.zig").Canvas;
+const rowSpan = @import("canvas.zig").rowSpan;
 const Mask = @import("folded_mask.zig").Mask;
 const Outline = @import("shape_mask.zig").Outline;
 
@@ -83,7 +84,7 @@ fn paintMask(canvas: *const Canvas, mask: *const Mask, color: geometry.Color, op
     const area = mask.visible;
     var y = area.y0;
     while (y < area.y1) : (y += 1) {
-        const span = canvas.span(y, area.x0, area.x1) orelse continue;
+        const span = rowSpan(canvas, y, area.x0, area.x1) orelse continue;
         const row = if (shape) |s| s.row(y) else null;
         var i: usize = 0;
         while (i < span.len()) : (i += 1) {

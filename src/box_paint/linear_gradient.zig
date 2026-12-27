@@ -70,7 +70,7 @@ pub const Direction = union(enum) {
 pub const LinearGradient = struct {
     direction: Direction = .{ .angle_rad = std.math.pi },
     repeating: bool = false,
-    stops: [max_stops]ColorStop = undefined,
+    stops: [max_stops]ColorStop = gradient_stops.unset,
     stop_count: u8 = 0,
 
     pub fn init(direction: Direction, stops: []const ColorStop) gradient_stops.StopsError!LinearGradient {

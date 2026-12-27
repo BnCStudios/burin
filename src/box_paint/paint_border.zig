@@ -8,6 +8,7 @@ const box_ring = @import("box_ring.zig");
 const hairline = @import("hairline.zig");
 const pixel_ops = @import("pixel_ops.zig");
 const Canvas = @import("canvas.zig").Canvas;
+const rowSpan = @import("canvas.zig").rowSpan;
 const Mask = @import("folded_mask.zig").Mask;
 const Outline = @import("shape_mask.zig").Outline;
 
@@ -62,7 +63,7 @@ fn strokeShape(allocator: std.mem.Allocator, canvas: *const Canvas, rect: Rect, 
     defer inner_shape.deinit(allocator);
     var y = bounds.y0;
     while (y < bounds.y1) : (y += 1) {
-        const span = canvas.span(y, bounds.x0, bounds.x1) orelse continue;
+        const span = rowSpan(canvas, y, bounds.x0, bounds.x1) orelse continue;
         const out_row = outer_shape.row(y);
         const in_row = inner_shape.row(y);
         var i: usize = 0;
@@ -82,7 +83,7 @@ fn drawRing(canvas: *const Canvas, mask: *const Mask, src: pixel_ops.Rgba) void 
     const area = mask.visible;
     var y = area.y0;
     while (y < area.y1) : (y += 1) {
-        const span = canvas.span(y, area.x0, area.x1) orelse continue;
+        const span = rowSpan(canvas, y, area.x0, area.x1) orelse continue;
         var i: usize = 0;
         while (i < span.len()) : (i += 1) {
             const x = span.x0 + @as(i32, @intCast(i));

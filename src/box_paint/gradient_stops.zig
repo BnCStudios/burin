@@ -28,6 +28,9 @@ pub const ResolvedStop = struct {
     t: f32,
 };
 
+/// Stops that nobody has set, for a count that somebody has set nevertheless.
+pub const unset: [max_stops]ColorStop = @splat(.{ .color = .transparent });
+
 pub fn copy(stops: []const ColorStop, out: *[max_stops]ColorStop) StopsError!u8 {
     if (stops.len < 2) return error.TooFewStops;
     if (stops.len > max_stops) return error.TooManyStops;
