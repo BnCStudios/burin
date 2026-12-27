@@ -425,6 +425,11 @@ const Frame = struct {
                 return @max(pad + self.b.atlas.measureTextStyled(aud.label, self.textStyle(r, role, style)), cap_w);
             },
             .audio_deck => |deck| deck.label,
+            .split_compare => |split| {
+                var width: f32 = 0;
+                for (split.plates()) |plate| width = @max(width, self.preferred(.{ .column = plate.content }));
+                return width;
+            },
             .divider => return @max(1, dp(r.border_width)),
             .hidden, .styled, .embed, .action => unreachable,
         };
@@ -663,6 +668,64 @@ const Frame = struct {
         return bounds.height + caption;
     }
 
+    /// Both plates span the full width and each paints only on its own side.
+    fn splitCompare(self: *Frame, split: ui.SplitCompare, style: ui.Style, x: f32, y: f32, w: f32) anyerror!f32 {
+        const s = ui.resolve(self.app, .column, style);
+        const bounds = try self.box();
+        const painted = self.paint and self.visible(y, bounds.height);
+        const at = self.state.splitPosition(split);
+        const edge = w * dp(at) / 100;
+        const sides: [2]Rect = .{ .{ x, y, edge, bounds.height }, .{ x + edge, y, w - edge, bounds.height } };
+        var h: f32 = 44;
+        for (split.plates(), sides) |plate, side| {
+            const outer = self.clip;
+            if (self.paint) {
+                if (self.b.clip_depth >= kit.MAX_CLIP_DEPTH) return error.ClipDepthExceeded;
+                self.b.pushClip(side);
+                self.clip = self.b.currentClip().?;
+            }
+            defer if (self.paint) {
+                self.b.popClip();
+                self.clip = outer;
+            };
+            self.inherited = null;
+            h = @max(h, try self.group(plate.content, .column, .{}, x, y, w));
+        }
+        bounds.height = h;
+        const r: Rect = .{ x, y, w, h };
+        if (painted) {
+            const palette = self.app.tokens orelse ui.Tokens{};
+            const line = std.math.clamp(x + edge - 1, x, x + w - 2);
+            const knob = std.math.clamp(x + edge - 6, x, @max(x, x + w - 12));
+            try self.b.rect(line, y, 2, h, rgba(palette.accent), rgba(0), 0, 0);
+            try self.b.rect(knob, y + h / 2 - 14, 12, 28, rgba(palette.accent), rgba(palette.on_accent), 2, 6);
+            try self.b.rectId(x, y, w, h, rgba(0), rgba(0), 0, 0, split.id);
+            var name: @FieldType(Item, "label") = undefined;
+            var percent: [4]u8 = undefined;
+            const label = selectLabel(&name, split.label, std.fmt.bufPrint(&percent, "{d}%", .{at}) catch unreachable);
+            if (try self.target(split.id, label, Item.DEFAULT_UI_BUTTON_CAPS, false, true, r)) {
+                self.b.registerCursor(x, y, w, h, .ew_resize);
+                if (split.id == self.state.focus) try self.b.focusRing(x, y, w, h, dp(s.radius), self.focus_color);
+            }
+        }
+        if (!self.paint and split.id == self.state.focus) self.measureFocus(r);
+        // Name each plate below its own side, whatever the wipe hides.
+        const caption = ui.resolve(self.app, .caption, .{});
+        const type_style = self.textStyle(caption, .caption, .{});
+        const top = y + h + dp(s.gap);
+        var labels: f32 = 0;
+        for (split.plates(), [2]ui.Align{ .start, .end }, 0..) |plate, side, i|
+            labels = @max(labels, try self.paragraph(plate.label, x + dp(@intCast(i)) * w / 2, top, w / 2, type_style, side));
+        return top - y + labels;
+    }
+
+    fn measureFocus(self: *Frame, r: Rect) void {
+        self.focus_measured = true;
+        self.focus_top = r[1];
+        self.focus_bottom = r[1] + r[3];
+        self.reveal = r[1] + r[3] + 8 - self.clip[1] - self.clip[3];
+    }
+
     fn render(self: *Frame, raw: ui.Node, x: f32, y: f32, w: f32) !f32 {
         const resolved = self.unwrap(raw) orelse return 0;
         const node = resolved.node;
@@ -695,6 +758,7 @@ const Frame = struct {
                 bounds.height = @max(dp(s.min_height), 2 * pad + text_h);
                 return bounds.height;
             },
+            .split_compare => |split| return self.splitCompare(split, overrides, x, y, w),
             .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),
             .column, .row, .card, .list, .list_row => |children| return self.groupWithSummary(children, role, overrides, x, y, w, null, arrangement),
             .disclosure => |d| {
@@ -803,12 +867,7 @@ const Frame = struct {
                 if (head.id == self.state.focus) try self.b.focusRing(r[0], r[1], r[2], r[3], dp(s.radius), self.focus_color);
             }
         }
-        if (!self.paint and head.id == self.state.focus) {
-            self.focus_measured = true;
-            self.focus_top = r[1];
-            self.focus_bottom = r[1] + r[3];
-            self.reveal = r[1] + r[3] + 8 - self.clip[1] - self.clip[3];
-        }
+        if (!self.paint and head.id == self.state.focus) self.measureFocus(r);
         return r[3];
     }
 

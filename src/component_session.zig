@@ -190,6 +190,7 @@ const Signature = struct {
             .select => |f| .{ .tag = .select, .name = f.name },
             .checkbox => |f| .{ .tag = .checkbox, .name = f.name, .value = f.value },
             .disclosure => .{ .tag = .disclosure },
+            .split_compare => .{ .tag = .split_compare },
             else => null,
         };
     }

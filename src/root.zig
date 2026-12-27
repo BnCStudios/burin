@@ -70,6 +70,8 @@ pub const c_api = @import("c_api.zig");
 pub const kernel = @import("kernel.zig");
 pub const html = @import("html.zig");
 pub const ui = @import("components.zig");
+pub const split_compare = @import("split_compare.zig");
+pub const host = @import("host.zig");
 pub const etch_preview = @import("etch_preview.zig");
 pub const etch = @import("etch.zig");
 pub const etch_dom_patch = @import("etch_dom_patch.zig");
@@ -156,6 +158,8 @@ test {
     _ = keyframe_timeline;
     _ = platform;
     _ = shell;
+    _ = split_compare;
+    _ = host;
     _ = c_api;
     _ = kernel;
     _ = etch;

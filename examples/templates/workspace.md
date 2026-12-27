@@ -1,25 +1,55 @@
 # A workspace you can copy
 
-[workspace.zig](workspace.zig) is an editable field journal with two pages, links,
-a checklist and a set of entries. Copy the file into a project that imports
-Burin. Its `page` and `controls` functions are ordinary Zig functions. They belong
-to the example. You can rename or delete them.
-
-## Run it
-
-From the Burin checkout with Zig 0.17.1, build the website and native library
-from the same file.
+One Zig file is the whole app. The build command picks where it runs. With
+Zig 0.17.1, from the Burin checkout:
 
 ```sh
-zig build navigation components -Dcomponent-app=examples/templates/workspace.zig -Dout-dir=journal -Dsluice=false -j2 --prefix zig-out/field
-python3 -m http.server 8765 --bind 127.0.0.1 --directory zig-out/field/journal
+zig build new-app -- apps/journal.zig           # write your own copy
+zig build run-app -Dapp=apps/journal.zig        # open it in a native window
+zig build web-app -Dapp=apps/journal.zig        # write a website to zig-out/web-app
+zig build test-app -Dapp=apps/journal.zig       # check it without a window
 ```
 
-Open [Today](http://127.0.0.1:8765/) and follow **Sites**. Both pages work on
-a static host with scripts disabled. With Wasm loaded, follow a link and use
-Back to try client navigation. The native library and C header are in
-`zig-out/field/lib` and `zig-out/field/include`. See the [host guide](../navigation.md)
-for mounting the same app on desktop or mobile.
+Without `-Dapp` these steps use [workspace.zig](workspace.zig), an editable
+field journal with two pages, links, a checklist and a set of entries. Its
+`page` and `controls` functions are ordinary Zig functions that belong to the
+example. You can rename or delete them.
+
+- `run-app` works on Windows, macOS and Linux with X11 or XWayland. Add
+  `-Dapp-assets=DIR` when the app shows images or fonts. Images must be PNG.
+  To build for another system, use
+  `zig build build-app -Dapp=apps/journal.zig -Dtarget=x86_64-windows`.
+- `web-app` pages open straight from `zig-out/web-app/index.html` and work with
+  scripts disabled. On a web server they also load Wasm for client navigation.
+- `test-app` checks every page at phone, tablet and desktop size. It clicks
+  each control and reports layout, contrast and motion defects.
+
+The native window has no server, so it logs form posts and server links. To
+handle them, or to choose the window size, call `burin.host.run` from your own
+`main` with `Options.on_effect`:
+
+```zig
+pub fn main(init: std.process.Init) !void {
+    try burin.host.run(@import("journal.zig"), init, .{ .width = 900, .height = 700 });
+}
+```
+
+On Linux set `link_libc` on that module. For widgets of the operating system
+instead of a drawn window, see the [host guide](../navigation.md).
+
+## Compare two versions
+
+`ui.SplitCompare` lays two plates over each other with a divider that follows
+the pointer, a finger or the arrow keys. It is one node on every target.
+
+```zig
+.{ .split_compare = .{
+    .id = 30,
+    .label = "North hide",
+    .before = .{ .label = "May", .content = &.{.{ .image = .{ .src = "/may.png", .alt = "Low reeds", .width = 640, .height = 360, .fit = .cover } }} },
+    .after = .{ .label = "July", .content = &.{.{ .image = .{ .src = "/july.png", .alt = "Tall reeds", .width = 640, .height = 360, .fit = .cover } }} },
+} }
+```
 
 ## Export a portable copy
 

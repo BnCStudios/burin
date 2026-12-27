@@ -155,7 +155,8 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test-c-api";
         }
-        if (std.mem.startsWith(u8, name, "component_") or std.mem.eql(u8, name, "components.zig") or std.mem.eql(u8, name, "components.css")) return "zig build test-components navigation";
+        if (std.mem.startsWith(u8, name, "component_") or std.mem.eql(u8, name, "components.zig") or std.mem.eql(u8, name, "components.css") or std.mem.eql(u8, name, "split_compare.zig")) return "zig build test-components navigation";
+        if (std.mem.eql(u8, name, "host.zig") or std.mem.startsWith(u8, name, "host_")) return "zig build test-components test-app";
         if (std.mem.eql(u8, name, "etch_preview.zig") or
             std.mem.eql(u8, name, "etch_preview_wasm.zig") or
             std.mem.eql(u8, name, "etch_preview.js") or
@@ -376,6 +377,8 @@ fn meshImportRule(rel_path: []const u8, import: []const u8) ?[]const u8 {
 }
 
 fn isOsBoundaryFile(rel_path: []const u8) bool {
+    // The native app runner and its window backends.
+    if (std.mem.eql(u8, rel_path, "src/host.zig") or std.mem.startsWith(u8, rel_path, "src/host_")) return true;
     // The optional Wasm loader owns the platform dynamic-library calls.
     if (std.mem.eql(u8, rel_path, "src/replacement_native_engine.zig")) return true;
     return std.mem.eql(u8, rel_path, "src/etch_server.zig") or
@@ -700,6 +703,16 @@ fn collectTopLevel(
     }
 }
 
+/// What to do instead of adding a page, a style sheet or a script by hand.
+const rule_web_file = allow.rule_unlisted ++ ". Write a portable Burin app instead (zig build new-app -- <path>) and run zig build run-app -Dapp=... or zig build web-app -Dapp=...";
+
+fn isWebFile(path: []const u8) bool {
+    for ([_][]const u8{ ".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx" }) |extension| {
+        if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), extension)) return true;
+    }
+    return false;
+}
+
 /// Returns the parsed entries, or none when the list cannot be read.
 fn checkAllowList(
     alloc: std.mem.Allocator,
@@ -746,7 +759,10 @@ fn checkAllowList(
 
     var findings: std.ArrayList(allow.Finding) = .empty;
     try allow.check(alloc, list.entries, files, &findings);
-    for (findings.items) |finding| try violations.append(alloc, .{ .path = finding.path, .line = 1, .rule = finding.rule });
+    for (findings.items) |finding| {
+        const web = std.mem.eql(u8, finding.rule, allow.rule_unlisted) and isWebFile(finding.path);
+        try violations.append(alloc, .{ .path = finding.path, .line = 1, .rule = if (web) rule_web_file else finding.rule });
+    }
     return list.entries;
 }
 
@@ -976,8 +992,8 @@ test "a planted repository reports every scan boundary" {
     const expected = [_][2][]const u8{
         .{ "surprise", "unknown top-level folder: add it to audited_roots in src/repo_audit.zig" },
         .{ "tests/removed.py", allow.rule_stale },
-        .{ "root.js", allow.rule_unlisted },
-        .{ "tests/stray.mjs", allow.rule_unlisted },
+        .{ "root.js", rule_web_file },
+        .{ "tests/stray.mjs", rule_web_file },
         .{ "tests/stray.py", allow.rule_unlisted },
     };
     try std.testing.expectEqual(expected.len, violations.items.len);
@@ -985,6 +1001,13 @@ test "a planted repository reports every scan boundary" {
         try std.testing.expectEqualStrings(want[0], got.path);
         try std.testing.expectEqualStrings(want[1], got.rule);
     }
+}
+
+test "a rejected page, style sheet or script points at the portable app steps" {
+    const advice = "Write a portable Burin app instead (zig build new-app -- <path>) and run zig build run-app -Dapp=... or zig build web-app -Dapp=...";
+    try std.testing.expect(std.mem.endsWith(u8, rule_web_file, advice));
+    for ([_][]const u8{ "examples/review.html", "examples/review.css", "tools/a.JS", "a.mjs", "a.d.mts.ts" }) |path| try std.testing.expect(isWebFile(path));
+    for ([_][]const u8{ "tests/stray.py", "src/probe.c", "html", "notes.html.md" }) |path| try std.testing.expect(!isWebFile(path));
 }
 
 test "Python caches hide bytecode only" {

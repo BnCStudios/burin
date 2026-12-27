@@ -168,7 +168,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             n = n.styled.child.*;
         }
         // Flattened nodes need a single native cell when they occupy a track.
-        const wrap = tracks.len != 0 and (n == .fragment or n == .disclosure or n == .figure or n == .audio);
+        const wrap = tracks.len != 0 and (n == .fragment or n == .disclosure or n == .figure or n == .audio or n == .split_compare);
         if (wrap) try emit(.column, 0, "", "", .{ .gap = 0, .padding = 0 });
         if (n != .link) style = ui.nodeStyle(n).overlay(style);
         switch (n) {
@@ -192,6 +192,14 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
                 if (aud.caption.len != 0) try emit(.caption, 0, aud.caption, "", .{});
             },
             .audio_deck => |deck| try emitStyled(.title, ui.nodeRole(n), 0, &.{deck.label}, "", style),
+            // Widget hosts cannot overlap two trees, so they list both plates.
+            .split_compare => |split| {
+                try emit(.title, 0, split.label, "", style);
+                for (split.plates()) |plate| {
+                    try emit(.caption, 0, plate.label, "", .{});
+                    try walk(plate.content);
+                }
+            },
             .divider => try emit(.text, 0, "", "", style),
             .fragment => |f| try walk(f.children),
             .link => |l| try link(l, style),
