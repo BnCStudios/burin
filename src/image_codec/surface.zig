@@ -56,11 +56,10 @@ pub const RgbaSurface = struct {
         std.debug.assert(self.pixels.len == self.byteLen());
     }
 
-    /// The pixel in column `x` of row `y`. `x` must be below `width` and `y`
-    /// below `height`. As with indexing a slice, anything else is a programmer
-    /// error that safety-checked builds trap, not an error to handle.
+    /// The pixel in column `x` of row `y`, or transparent black outside of the
+    /// image.
     pub fn pixelAt(self: RgbaSurface, x: u32, y: u32) [4]u8 {
-        std.debug.assert(x < self.width and y < self.height);
+        if (x >= self.width or y >= self.height) return @splat(0);
         const offset = (@as(usize, y) * @as(usize, self.width) + @as(usize, x)) * 4;
         return self.pixels[offset..][0..4].*;
     }

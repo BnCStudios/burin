@@ -229,3 +229,14 @@ test "decodeDataUri refuses an oversized payload before allocating, padding incl
     // A length that is no multiple of four is refused without allocating too.
     try t.expectError(error.InvalidBase64, codec.decodeDataUri(no_memory, "data:image/png;base64,ABC", .{}));
 }
+
+test "pixelAt outside of the image is transparent, not a pixel of another row" {
+    var pixels = [_]u8{ 1, 2, 3, 255 } ** 2 ++ [_]u8{ 4, 5, 6, 255 } ** 2;
+    const surface: codec.RgbaSurface = .{ .width = 2, .height = 2, .alpha_mode = .straight, .pixels = &pixels };
+    try std.testing.expectEqual([4]u8{ 1, 2, 3, 255 }, surface.pixelAt(1, 0));
+    try std.testing.expectEqual([4]u8{ 4, 5, 6, 255 }, surface.pixelAt(0, 1));
+    const max = std.math.maxInt(u32);
+    for ([_][2]u32{ .{ 2, 0 }, .{ 0, 2 }, .{ max, max } }) |at| {
+        try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, surface.pixelAt(at[0], at[1]));
+    }
+}
