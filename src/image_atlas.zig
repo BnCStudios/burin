@@ -1,12 +1,17 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
 const instance = @import("instance.zig");
 const theme = @import("theme.zig");
 
+/// Size of every empty atlas, and of a fixed atlas for its whole life.
+/// Read `ImageAtlas.width` and `ImageAtlas.height` for the live size.
 pub const IMG_ATLAS_W: u32 = 512;
 pub const IMG_ATLAS_H: u32 = 512;
 pub const IMAGE_ATLAS_W: u32 = IMG_ATLAS_W;
 pub const IMAGE_ATLAS_H: u32 = IMG_ATLAS_H;
+/// Largest width or height of a growable atlas, and of one image inside it.
+pub const MAX_IMAGE_ATLAS_DIM: u32 = 4096;
 pub const MAX_IMAGES: u32 = 128;
 pub const IMG_PADDING: u32 = 2;
 
@@ -198,16 +203,102 @@ fn fitImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: ImageFit) Fitte
     }
 }
 
-/// Static-capacity content-addressed RGBA8 shelf texture atlas.
-/// Duplicate image uploads deduplicate by 64-bit FNV-1a content hash with zero heap allocations.
+/// Heap side of a growable atlas, found by the atlas address. `ImageAtlas.reset`
+/// also initializes raw storage, so it can never read an owner pointer out of the
+/// atlas itself. This registry lets it free grown texels without that read.
+const Growth = struct {
+    owner: *const ImageAtlas,
+    gpa: Allocator,
+    pixels: []u8 = &.{},
+    next: ?*Growth = null,
+
+    var lock: std.atomic.Mutex = .unlocked;
+    var head: ?*Growth = null;
+
+    fn acquire() void {
+        while (!lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn find(owner: *const ImageAtlas) ?*Growth {
+        acquire();
+        defer lock.unlock();
+        var it = head;
+        while (it) |g| : (it = g.next) if (g.owner == owner) return g;
+        return null;
+    }
+
+    fn link(self: *Growth) void {
+        acquire();
+        defer lock.unlock();
+        self.next = head;
+        head = self;
+    }
+
+    fn unlink(owner: *const ImageAtlas) ?*Growth {
+        acquire();
+        defer lock.unlock();
+        var slot = &head;
+        while (slot.*) |g| : (slot = &g.next) if (g.owner == owner) {
+            slot.* = g.next;
+            return g;
+        };
+        return null;
+    }
+
+    fn freePixels(self: *Growth) void {
+        self.gpa.free(self.pixels);
+        self.pixels = &.{};
+    }
+
+    fn destroy(self: *Growth) void {
+        self.freePixels();
+        self.gpa.destroy(self);
+    }
+};
+
+/// Content-addressed RGBA8 shelf texture atlas.
+/// Duplicate image uploads deduplicate by 64-bit FNV-1a content hash.
+///
+/// An atlas made with `.{}` or `reset` is fixed at 512x512 and never allocates.
+/// One made with `initGrowable` starts at the same size and doubles either side, up
+/// to `MAX_IMAGE_ATLAS_DIM`, when an upload does not fit. Growth keeps every entry's
+/// texel rectangle, so entries and instances built earlier stay valid.
 pub const ImageAtlas = struct {
+    /// Texels while the atlas is 512x512. Use `texels` to read an atlas that may have grown.
     pixels: [IMG_ATLAS_W * IMG_ATLAS_H * 4]u8 = @splat(0),
+    /// Replaces `pixels` once the atlas has grown.
+    grown: ?[]u8 = null,
+    /// Live texture size in texels. Always powers of two.
+    width: u32 = IMG_ATLAS_W,
+    height: u32 = IMG_ATLAS_H,
     entries: [MAX_IMAGES]ImageEntry = @splat(.{}),
     entry_count: u32 = 0,
     shelf_x: u32 = IMG_PADDING,
     shelf_y: u32 = IMG_PADDING,
     shelf_h: u32 = 0,
+    /// Finished shelves above the current one. Their free right ends take later images,
+    /// which matters most after the atlas widens.
+    closed: [MAX_IMAGES]Shelf = @splat(.{}),
+    closed_count: u32 = 0,
     generation: u32 = 1,
+
+    const Shelf = struct { x: u32 = 0, y: u32 = 0, h: u32 = 0 };
+
+    /// Where one image goes, and the atlas size that spot needs.
+    const Placement = struct {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        spot: union(enum) { current, new_shelf, closed: u32 },
+
+        /// Prefers less memory, then the spot that keeps the packed area shorter.
+        fn betterThan(self: Placement, other: Placement) bool {
+            const area = self.width * self.height;
+            const other_area = other.width * other.height;
+            return area < other_area or (area == other_area and self.y < other.y);
+        }
+    };
 
     // Starts past the default field value so a fresh atlas's first mutation is observable.
     var next_img_atlas_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(2);
@@ -224,7 +315,40 @@ pub const ImageAtlas = struct {
         return advanceGeneration(&next_img_atlas_gen, self.generation);
     }
 
+    /// Initializes raw storage as an empty 512x512 atlas that grows with `gpa`.
+    /// Keep the atlas at one address, and call `deinit` before freeing it.
+    /// On failure the storage is untouched.
+    pub fn initGrowable(self: *ImageAtlas, gpa: Allocator) Allocator.Error!void {
+        const growth = try gpa.create(Growth);
+        growth.* = .{ .owner = self, .gpa = gpa };
+        if (Growth.unlink(self)) |old| old.destroy();
+        growth.link();
+        self.reset();
+    }
+
+    /// Frees everything a growable atlas allocated. A fixed atlas owns nothing, so there it is optional.
+    pub fn deinit(self: *ImageAtlas) void {
+        if (Growth.unlink(self)) |growth| growth.destroy();
+        self.* = undefined;
+    }
+
+    /// Live straight RGBA8 texels, `width * height * 4` bytes in rows of `width * 4`.
+    /// Valid until the next upload, `reset` or `deinit`.
+    pub fn texels(self: *const ImageAtlas) []const u8 {
+        return self.grown orelse &self.pixels;
+    }
+
+    fn texelsMut(self: *ImageAtlas) []u8 {
+        return self.grown orelse &self.pixels;
+    }
+
+    /// Empties the atlas. A grown atlas frees its texels, returns to 512x512 and can grow again.
     pub fn reset(self: *ImageAtlas) void {
+        if (Growth.find(self)) |growth| growth.freePixels();
+        self.grown = null;
+        self.width = IMG_ATLAS_W;
+        self.height = IMG_ATLAS_H;
+        self.closed_count = 0;
         @memset(&self.pixels, 0);
         for (&self.entries) |*e| e.occupied = false;
         self.entry_count = 0;
@@ -240,7 +364,7 @@ pub const ImageAtlas = struct {
         hi: usize,
         weight: f32,
 
-        fn init(coord: f32, comptime size: usize) LinearAxis {
+        fn init(coord: f32, size: usize) LinearAxis {
             // Atlas UVs measure from texel edges. Clamp the footprint at the outermost centers.
             const p = @min(@max(coord - 0.5, 0.0), @as(f32, @floatFromInt(size - 1)));
             const lo: usize = @intFromFloat(p);
@@ -248,25 +372,24 @@ pub const ImageAtlas = struct {
         }
     };
 
-    /// Borrows two rows of ImageAtlas.pixels without copying them. Keep
+    /// Borrows two rows of ImageAtlas.texels without copying them. Keep
     /// the atlas alive at the same address and its pixels unchanged until
     /// the last sample. Reacquire the row after a reset or upload.
     pub const LinearRow = struct {
-        const Row = [IMG_ATLAS_W * 4]u8;
         const Rgba = @Vector(4, f32);
 
-        top: *const Row,
-        bottom: *const Row,
+        top: []const u8,
+        bottom: []const u8,
         weight: f32,
 
-        fn horizontal(row: *const Row, x: LinearAxis) Rgba {
+        fn horizontal(row: []const u8, x: LinearAxis) Rgba {
             const a: Rgba = @floatFromInt(@as(@Vector(4, u8), row[x.lo * 4 ..][0..4].*));
             const b: Rgba = @floatFromInt(@as(@Vector(4, u8), row[x.hi * 4 ..][0..4].*));
             return a + (b - a) * @as(Rgba, @splat(x.weight));
         }
 
         pub fn sample(self: LinearRow, u: f32) theme.Color {
-            const x = LinearAxis.init(u, IMG_ATLAS_W);
+            const x = LinearAxis.init(u, self.top.len / 4);
             const a = horizontal(self.top, x);
             const b = horizontal(self.bottom, x);
             const rgba = a + (b - a) * @as(Rgba, @splat(self.weight));
@@ -277,11 +400,12 @@ pub const ImageAtlas = struct {
     /// Prepare the vertical taps once per scanline. Both coordinates are in atlas texels.
     /// The returned LinearRow borrows this atlas for the duration of sampling.
     pub fn linearRow(self: *const ImageAtlas, v: f32) LinearRow {
-        const y = LinearAxis.init(v, IMG_ATLAS_H);
-        const stride = IMG_ATLAS_W * 4;
+        const y = LinearAxis.init(v, self.height);
+        const stride = @as(usize, self.width) * 4;
+        const px = self.texels();
         return .{
-            .top = self.pixels[y.lo * stride ..][0..stride],
-            .bottom = self.pixels[y.hi * stride ..][0..stride],
+            .top = px[y.lo * stride ..][0..stride],
+            .bottom = px[y.hi * stride ..][0..stride],
             .weight = y.weight,
         };
     }
@@ -307,7 +431,78 @@ pub const ImageAtlas = struct {
         return null;
     }
 
-    pub fn uploadRgba(self: *ImageAtlas, width: u16, height: u16, rgba: []const u8) !*const ImageEntry {
+    /// Texels kept free on each outer side of an image. An image too large to leave
+    /// that margin runs edge to edge, where samplers clamp anyway.
+    fn margin(size: u32) u32 {
+        return if (size + IMG_PADDING * 2 > MAX_IMAGE_ATLAS_DIM) 0 else IMG_PADDING;
+    }
+
+    /// Finds a spot for a `w`x`h` image if the atlas were `width`x`height`.
+    fn placeIn(self: *const ImageAtlas, width: u32, height: u32, w: u32, h: u32) ?Placement {
+        const mx = margin(w);
+        const my = margin(h);
+        var p: Placement = .{ .x = mx, .y = my, .width = width, .height = height, .spot = .current };
+        if (self.entry_count > 0) {
+            if (self.shelf_x + w + mx <= width) {
+                p.x = self.shelf_x;
+                p.y = self.shelf_y;
+            } else {
+                p.y = self.shelf_y + self.shelf_h + IMG_PADDING;
+                p.spot = .new_shelf;
+            }
+        }
+        if (p.x + w + mx <= width and p.y + h + my <= height) return p;
+        for (self.closed[0..self.closed_count], 0..) |shelf, i| {
+            if (h > shelf.h or shelf.x + w + mx > width) continue;
+            return .{ .x = shelf.x, .y = shelf.y, .width = width, .height = height, .spot = .{ .closed = @intCast(i) } };
+        }
+        return null;
+    }
+
+    /// Finds the smallest power-of-two size, from the current one up, that takes the image.
+    fn placeGrowing(self: *const ImageAtlas, w: u32, h: u32) ?Placement {
+        var best: ?Placement = null;
+        var height = self.height;
+        while (height <= MAX_IMAGE_ATLAS_DIM) : (height *= 2) {
+            var width = self.width;
+            while (width <= MAX_IMAGE_ATLAS_DIM) : (width *= 2) {
+                const p = self.placeIn(width, height, w, h) orelse continue;
+                if (best == null or p.betterThan(best.?)) best = p;
+            }
+        }
+        return best;
+    }
+
+    /// Moves the texels into a larger zeroed buffer at unchanged coordinates.
+    fn growTo(self: *ImageAtlas, growth: *Growth, width: u32, height: u32) Allocator.Error!void {
+        assert(width >= self.width and height >= self.height);
+        const stride = @as(usize, width) * 4;
+        const old_stride = @as(usize, self.width) * 4;
+        const next = try growth.gpa.alloc(u8, stride * height);
+        @memset(next, 0);
+        const old = self.texels();
+        for (0..self.height) |row| @memcpy(next[row * stride ..][0..old_stride], old[row * old_stride ..][0..old_stride]);
+        growth.freePixels();
+        growth.pixels = next;
+        self.grown = next;
+        self.width = width;
+        self.height = height;
+    }
+
+    pub const UploadError = error{
+        InvalidImageDimensions,
+        InvalidImageStride,
+        InvalidImageBuffer,
+        ImageTooLarge,
+        ImageAtlasEntriesFull,
+        ImageAtlasPixelsFull,
+        OutOfMemory,
+    };
+
+    /// Copies one image into the atlas, growing a growable atlas if needed. The returned entry
+    /// stays valid until `reset`. Any error leaves the atlas unchanged. `ImageTooLarge` means the
+    /// image can never fit, and only a growable atlas can return `OutOfMemory`.
+    pub fn uploadRgba(self: *ImageAtlas, width: u16, height: u16, rgba: []const u8) UploadError!*const ImageEntry {
         const row_bytes = std.math.mul(usize, @as(usize, width), 4) catch return error.InvalidImageDimensions;
         return self.uploadRgbaStrided(width, height, rgba, row_bytes);
     }
@@ -318,11 +513,12 @@ pub const ImageAtlas = struct {
         height: u16,
         rgba: []const u8,
         src_stride_bytes: usize,
-    ) !*const ImageEntry {
+    ) UploadError!*const ImageEntry {
         if (width == 0 or height == 0) return error.InvalidImageDimensions;
         const w_u32: u32 = width;
         const h_u32: u32 = height;
-        if (w_u32 + IMG_PADDING * 2 > IMG_ATLAS_W or h_u32 + IMG_PADDING * 2 > IMG_ATLAS_H) {
+        if (w_u32 > MAX_IMAGE_ATLAS_DIM or h_u32 > MAX_IMAGE_ATLAS_DIM) return error.ImageTooLarge;
+        if ((w_u32 + IMG_PADDING * 2 > self.width or h_u32 + IMG_PADDING * 2 > self.height) and Growth.find(self) == null) {
             return error.ImageTooLarge;
         }
         const row_bytes = std.math.mul(usize, @as(usize, width), 4) catch return error.InvalidImageDimensions;
@@ -335,61 +531,63 @@ pub const ImageAtlas = struct {
         if (self.lookupByHashAndSize(hash, width, height)) |existing| return existing;
         if (self.entry_count >= MAX_IMAGES) return error.ImageAtlasEntriesFull;
 
-        var cur_x = self.shelf_x;
-        var cur_y = self.shelf_y;
-        var cur_h = self.shelf_h;
-        if (@as(u64, cur_x) + @as(u64, w_u32) + @as(u64, IMG_PADDING) > IMG_ATLAS_W) {
-            cur_x = IMG_PADDING;
-            cur_y = std.math.add(u32, cur_y, std.math.add(u32, cur_h, IMG_PADDING) catch return error.ImageAtlasPixelsFull) catch return error.ImageAtlasPixelsFull;
-            cur_h = 0;
+        const place = self.placeIn(self.width, self.height, w_u32, h_u32) orelse grow: {
+            const growth = Growth.find(self) orelse return error.ImageAtlasPixelsFull;
+            const p = self.placeGrowing(w_u32, h_u32) orelse return error.ImageAtlasPixelsFull;
+            try self.growTo(growth, p.width, p.height);
+            break :grow p;
+        };
+        const ax = place.x;
+        const ay = place.y;
+        const next_x = ax + w_u32 + IMG_PADDING;
+        switch (place.spot) {
+            .closed => |i| self.closed[i].x = next_x,
+            .current, .new_shelf => {
+                if (place.spot == .new_shelf) {
+                    self.closed[self.closed_count] = .{ .x = self.shelf_x, .y = self.shelf_y, .h = self.shelf_h };
+                    self.closed_count += 1;
+                    self.shelf_h = 0;
+                }
+                self.shelf_x = next_x;
+                self.shelf_y = ay;
+                self.shelf_h = @max(self.shelf_h, h_u32);
+            },
         }
-        if (@as(u64, cur_y) + @as(u64, h_u32) + @as(u64, IMG_PADDING) > IMG_ATLAS_H) {
-            return error.ImageAtlasPixelsFull;
-        }
 
-        const ax = cur_x;
-        const ay = cur_y;
-        const dst_last_row = std.math.add(usize, @as(usize, ay), @as(usize, height - 1)) catch return error.ImageAtlasPixelsFull;
-        const dst_last_px = std.math.add(usize, std.math.mul(usize, dst_last_row, @as(usize, IMG_ATLAS_W)) catch return error.ImageAtlasPixelsFull, @as(usize, ax) + @as(usize, width)) catch return error.ImageAtlasPixelsFull;
-        const dst_end_bytes = std.math.mul(usize, dst_last_px, 4) catch return error.ImageAtlasPixelsFull;
-        if (dst_end_bytes > self.pixels.len) return error.ImageAtlasPixelsFull;
-
-        self.shelf_x = cur_x + w_u32 + IMG_PADDING;
-        self.shelf_y = cur_y;
-        self.shelf_h = if (h_u32 > cur_h) h_u32 else cur_h;
-
+        const px = self.texelsMut();
+        const atlas_w: usize = self.width;
         var row: u32 = 0;
         while (row < height) : (row += 1) {
-            const dst_off: usize = (@as(usize, ay + row) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
+            const dst_off: usize = (@as(usize, ay + row) * atlas_w + @as(usize, ax)) * 4;
             const src_off: usize = @as(usize, row) * src_stride_bytes;
-            @memcpy(self.pixels[dst_off..][0..row_bytes], rgba[src_off..][0..row_bytes]);
+            @memcpy(px[dst_off..][0..row_bytes], rgba[src_off..][0..row_bytes]);
         }
 
         // Extrude 1px border texels into the padding gutter to prevent bilinear edge bleed.
         if (ay > 0) {
-            const top_src: usize = (@as(usize, ay) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
-            const top_dst: usize = (@as(usize, ay - 1) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
-            @memcpy(self.pixels[top_dst..][0..row_bytes], self.pixels[top_src..][0..row_bytes]);
+            const top_src: usize = (@as(usize, ay) * atlas_w + @as(usize, ax)) * 4;
+            const top_dst: usize = (@as(usize, ay - 1) * atlas_w + @as(usize, ax)) * 4;
+            @memcpy(px[top_dst..][0..row_bytes], px[top_src..][0..row_bytes]);
         }
-        if (ay + height < IMG_ATLAS_H) {
-            const bot_src: usize = (@as(usize, ay + height - 1) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
-            const bot_dst: usize = (@as(usize, ay + height) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
-            @memcpy(self.pixels[bot_dst..][0..row_bytes], self.pixels[bot_src..][0..row_bytes]);
+        if (ay + height < self.height) {
+            const bot_src: usize = (@as(usize, ay + height - 1) * atlas_w + @as(usize, ax)) * 4;
+            const bot_dst: usize = (@as(usize, ay + height) * atlas_w + @as(usize, ax)) * 4;
+            @memcpy(px[bot_dst..][0..row_bytes], px[bot_src..][0..row_bytes]);
         }
         const y_start: u32 = if (ay > 0) ay - 1 else ay;
-        const y_end: u32 = if (ay + height < IMG_ATLAS_H) ay + height + 1 else ay + height;
+        const y_end: u32 = if (ay + height < self.height) ay + height + 1 else ay + height;
         var gy: u32 = y_start;
         while (gy < y_end) : (gy += 1) {
-            const row_base: usize = @as(usize, gy) * @as(usize, IMG_ATLAS_W);
+            const row_base: usize = @as(usize, gy) * atlas_w;
             if (ax > 0) {
                 const l_src = (row_base + @as(usize, ax)) * 4;
                 const l_dst = (row_base + @as(usize, ax - 1)) * 4;
-                @memcpy(self.pixels[l_dst..][0..4], self.pixels[l_src..][0..4]);
+                @memcpy(px[l_dst..][0..4], px[l_src..][0..4]);
             }
-            if (ax + width < IMG_ATLAS_W) {
+            if (ax + width < self.width) {
                 const r_src = (row_base + @as(usize, ax + width - 1)) * 4;
                 const r_dst = (row_base + @as(usize, ax + width)) * 4;
-                @memcpy(self.pixels[r_dst..][0..4], self.pixels[r_src..][0..4]);
+                @memcpy(px[r_dst..][0..4], px[r_src..][0..4]);
             }
         }
 
@@ -691,4 +889,241 @@ test "FittedImageQuad.toInstanceWithBlend encodes multiply flag without altering
     try std.testing.expectEqual(normal.clip_rect, multiplied.clip_rect);
     try std.testing.expectEqual(normal.shadow_offset_x, multiplied.shadow_offset_x);
     multiplied.assertValid();
+}
+
+/// Shared by the image tests in other files. Empty outside test builds.
+pub const test_support = if (@import("builtin").is_test) struct {
+    /// Opaque RGBA8 image whose texels name their own coordinates.
+    pub fn coordinateImage(gpa: Allocator, width: u32, height: u32) ![]u8 {
+        const px = try gpa.alloc(u8, @as(usize, width) * height * 4);
+        for (0..height) |y| for (0..width) |x| {
+            px[(y * width + x) * 4 ..][0..4].* = .{ @truncate(x), @truncate(y), @truncate((x >> 8) << 4 | (y >> 8)), 255 };
+        };
+        return px;
+    }
+} else struct {};
+const coordinateImage = test_support.coordinateImage;
+
+/// Checks that `entry` holds exactly `src` and that its outer texels repeat into the gutter.
+fn expectResident(atlas: *const ImageAtlas, entry: ImageEntry, src: []const u8) !void {
+    const px = atlas.texels();
+    const stride = @as(usize, atlas.width) * 4;
+    const row_bytes = @as(usize, entry.w) * 4;
+    try std.testing.expectEqual(stride * atlas.height, px.len);
+    try std.testing.expect(@as(u32, entry.x) + entry.w <= atlas.width and @as(u32, entry.y) + entry.h <= atlas.height);
+    for (0..entry.h) |row| {
+        const off = (entry.y + row) * stride + @as(usize, entry.x) * 4;
+        const want = src[row * row_bytes ..][0..row_bytes];
+        try std.testing.expect(std.mem.eql(u8, want, px[off..][0..row_bytes]));
+        if (entry.x > 0) try std.testing.expectEqualSlices(u8, want[0..4], px[off - 4 ..][0..4]);
+        if (@as(u32, entry.x) + entry.w < atlas.width) try std.testing.expectEqualSlices(u8, want[row_bytes - 4 ..], px[off + row_bytes ..][0..4]);
+    }
+}
+
+test "growable ImageAtlas keeps small icons at 512x512 without allocating texels" {
+    var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const atlas = try std.testing.allocator.create(ImageAtlas);
+    defer std.testing.allocator.destroy(atlas);
+    try atlas.initGrowable(counted.allocator());
+    defer atlas.deinit();
+    const idle = counted.allocated_bytes;
+
+    for (0..MAX_IMAGES) |i| {
+        const icon: [32 * 32]u32 = @splat(@as(u32, @intCast(i)) | 0xFF000000);
+        _ = try atlas.uploadRgba(32, 32, std.mem.sliceAsBytes(&icon));
+    }
+    try std.testing.expectEqual(MAX_IMAGES, atlas.entry_count);
+    try std.testing.expectEqual([2]u32{ 512, 512 }, .{ atlas.width, atlas.height });
+    try std.testing.expect(atlas.grown == null);
+    try std.testing.expectEqual(idle, counted.allocated_bytes);
+    try std.testing.expectEqual(@as([*]const u8, &atlas.pixels), atlas.texels().ptr);
+}
+
+test "growable ImageAtlas takes three screenshots and keeps earlier entries byte-identical" {
+    const gpa = std.testing.allocator;
+    const sizes = [_][2]u16{ .{ 1664, 936 }, .{ 2016, 1400 }, .{ 3840, 2160 } };
+    var shots: [sizes.len][]u8 = undefined;
+    var made: usize = 0;
+    defer for (shots[0..made]) |shot| gpa.free(shot);
+    for (sizes) |size| {
+        shots[made] = try coordinateImage(gpa, size[0], size[1]);
+        made += 1;
+    }
+    const icon_a = try coordinateImage(gpa, 48, 48);
+    defer gpa.free(icon_a);
+    const icon_b = try coordinateImage(gpa, 508, 20);
+    defer gpa.free(icon_b);
+
+    var counted = std.testing.FailingAllocator.init(gpa, .{});
+    const atlas = try gpa.create(ImageAtlas);
+    defer gpa.destroy(atlas);
+    try atlas.initGrowable(counted.allocator());
+    defer atlas.deinit();
+    const idle = counted.allocated_bytes - counted.freed_bytes;
+
+    const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
+    for (orders) |order| {
+        const a = (try atlas.uploadRgba(48, 48, icon_a)).*;
+        const b = (try atlas.uploadRgba(508, 20, icon_b)).*;
+        try std.testing.expect(atlas.grown == null);
+        for (order) |i| {
+            const before = atlas.generation;
+            const entries = atlas.entry_count;
+            const entry = (try atlas.uploadRgba(sizes[i][0], sizes[i][1], shots[i])).*;
+            try std.testing.expectEqual(sizes[i], .{ entry.w, entry.h });
+            // One image stays one entry, and it is one new texture generation.
+            try std.testing.expectEqual(entries + 1, atlas.entry_count);
+            try std.testing.expect(atlas.generation != before);
+            try std.testing.expect(std.math.isPowerOfTwo(atlas.width) and std.math.isPowerOfTwo(atlas.height));
+            try std.testing.expectEqual(@as(usize, atlas.width) * atlas.height * 4, counted.allocated_bytes - counted.freed_bytes - idle);
+        }
+        try std.testing.expectEqual([2]u32{ 4096, 4096 }, .{ atlas.width, atlas.height });
+        try expectResident(atlas, a, icon_a);
+        try expectResident(atlas, b, icon_b);
+        for (sizes, shots) |size, shot| {
+            const again = (try atlas.uploadRgba(size[0], size[1], shot)).*;
+            try expectResident(atlas, again, shot);
+        }
+        try std.testing.expectEqual(@as(u32, 5), atlas.entry_count);
+
+        // Reset returns the memory and the first size.
+        atlas.reset();
+        try std.testing.expectEqual(idle, counted.allocated_bytes - counted.freed_bytes);
+        try std.testing.expectEqual([2]u32{ 512, 512 }, .{ atlas.width, atlas.height });
+        try std.testing.expect(std.mem.allEqual(u8, atlas.texels(), 0));
+    }
+
+    // Entries never move, so this order strands the space beside the first screenshot.
+    const first = (try atlas.uploadRgba(sizes[0][0], sizes[0][1], shots[0])).*;
+    const second = (try atlas.uploadRgba(sizes[2][0], sizes[2][1], shots[2])).*;
+    try std.testing.expectError(error.ImageAtlasPixelsFull, atlas.uploadRgba(sizes[1][0], sizes[1][1], shots[1]));
+    try expectResident(atlas, first, shots[0]);
+    try expectResident(atlas, second, shots[2]);
+}
+
+test "growable ImageAtlas picks the smallest size that fits" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(ImageAtlas);
+    defer gpa.destroy(atlas);
+    try atlas.initGrowable(gpa);
+    defer atlas.deinit();
+    const Case = struct { image: [2]u16, atlas: [2]u32 };
+    for ([_]Case{
+        .{ .image = .{ 508, 508 }, .atlas = .{ 512, 512 } },
+        .{ .image = .{ 509, 8 }, .atlas = .{ 1024, 512 } },
+        .{ .image = .{ 8, 509 }, .atlas = .{ 512, 1024 } },
+        .{ .image = .{ 1664, 936 }, .atlas = .{ 2048, 1024 } },
+        .{ .image = .{ 2016, 1400 }, .atlas = .{ 2048, 2048 } },
+        .{ .image = .{ 3840, 2160 }, .atlas = .{ 4096, 4096 } },
+        // The last sizes have no room for a gutter, so they run to the texture edge.
+        .{ .image = .{ 4093, 8 }, .atlas = .{ 4096, 512 } },
+        .{ .image = .{ 4096, 8 }, .atlas = .{ 4096, 512 } },
+        .{ .image = .{ 8, 4096 }, .atlas = .{ 512, 4096 } },
+        .{ .image = .{ 4096, 4096 }, .atlas = .{ 4096, 4096 } },
+    }) |case| {
+        atlas.reset();
+        const src = try coordinateImage(gpa, case.image[0], case.image[1]);
+        defer gpa.free(src);
+        const entry = (try atlas.uploadRgba(case.image[0], case.image[1], src)).*;
+        try std.testing.expectEqual(case.atlas, .{ atlas.width, atlas.height });
+        try expectResident(atlas, entry, src);
+    }
+}
+
+test "growable ImageAtlas reuses the space beside finished shelves" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(ImageAtlas);
+    defer gpa.destroy(atlas);
+    try atlas.initGrowable(gpa);
+    defer atlas.deinit();
+    const Item = struct { size: [2]u16, at: [2]u16 };
+    var kept: [5]struct { ImageEntry, []u8 } = undefined;
+    var count: usize = 0;
+    defer for (kept[0..count]) |k| gpa.free(k[1]);
+    for ([_]Item{
+        .{ .size = .{ 400, 200 }, .at = .{ 2, 2 } },
+        .{ .size = .{ 300, 250 }, .at = .{ 2, 204 } },
+        // These two widen the atlas, which extends both shelves to the right.
+        .{ .size = .{ 500, 300 }, .at = .{ 304, 204 } },
+        .{ .size = .{ 900, 100 }, .at = .{ 806, 204 } },
+        .{ .size = .{ 600, 180 }, .at = .{ 404, 2 } },
+    }) |item| {
+        const src = try coordinateImage(gpa, item.size[0], item.size[1]);
+        kept[count] = .{ undefined, src };
+        count += 1;
+        kept[count - 1][0] = (try atlas.uploadRgba(item.size[0], item.size[1], src)).*;
+        const e = kept[count - 1][0];
+        try std.testing.expectEqual(item.at, .{ e.x, e.y });
+    }
+    for (kept) |k| try expectResident(atlas, k[0], k[1]);
+}
+
+test "ImageAtlas rejects oversized, unplaceable and unallocatable images without touching entries" {
+    const gpa = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(gpa, .{});
+    const atlas = try gpa.create(ImageAtlas);
+    defer gpa.destroy(atlas);
+    try atlas.initGrowable(failing.allocator());
+    defer atlas.deinit();
+    const icon = try coordinateImage(gpa, 40, 40);
+    defer gpa.free(icon);
+    const big = try coordinateImage(gpa, 4097, 600);
+    defer gpa.free(big);
+    const entry = (try atlas.uploadRgba(40, 40, icon)).*;
+
+    // Once at 512x512 and once grown.
+    for (0..2) |round| {
+        const before = try gpa.create(ImageAtlas);
+        defer gpa.destroy(before);
+        before.* = atlas.*;
+        try std.testing.expectError(error.ImageTooLarge, atlas.uploadRgba(4097, 600, big));
+        try std.testing.expectError(error.ImageTooLarge, atlas.uploadRgba(600, 4097, big));
+        try std.testing.expectError(error.ImageTooLarge, atlas.uploadRgba(65535, 65535, big));
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, atlas.uploadRgba(4000, 600, big[0 .. 4000 * 600 * 4]));
+        failing.fail_index = std.math.maxInt(usize);
+        // Fits an empty atlas, but not beside the icon.
+        const tall = try gpa.alloc(u8, 4096 * 4096 * 4);
+        defer gpa.free(tall);
+        @memset(tall, 7);
+        try std.testing.expectError(error.ImageAtlasPixelsFull, atlas.uploadRgba(4096, 4096, tall));
+
+        try std.testing.expectEqual(before.grown, atlas.grown);
+        try std.testing.expect(std.mem.eql(u8, &before.pixels, &atlas.pixels));
+        try std.testing.expectEqual(before.generation, atlas.generation);
+        try std.testing.expectEqual(before.entries, atlas.entries);
+        try std.testing.expectEqual(
+            .{ before.width, before.height, before.entry_count, before.shelf_x, before.shelf_y, before.shelf_h, before.closed_count },
+            .{ atlas.width, atlas.height, atlas.entry_count, atlas.shelf_x, atlas.shelf_y, atlas.shelf_h, atlas.closed_count },
+        );
+        try expectResident(atlas, entry, icon);
+        if (round == 0) _ = try atlas.uploadRgba(1000, 600, big[0 .. 1000 * 600 * 4]);
+    }
+}
+
+test "a fixed ImageAtlas never grows, even where a growable one lived" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(ImageAtlas);
+    defer gpa.destroy(atlas);
+    try atlas.initGrowable(gpa);
+    const wide = try coordinateImage(gpa, 600, 4);
+    defer gpa.free(wide);
+    _ = try atlas.uploadRgba(600, 4, wide);
+    atlas.deinit();
+
+    atlas.reset();
+    try std.testing.expectError(error.ImageTooLarge, atlas.uploadRgba(600, 4, wide));
+    const page = try coordinateImage(gpa, 508, 508);
+    defer gpa.free(page);
+    _ = try atlas.uploadRgba(508, 508, page);
+    try std.testing.expectError(error.ImageAtlasPixelsFull, atlas.uploadRgba(4, 4, page[0..64]));
+
+    // A growable atlas survives reassignment and repeated initialization without leaking.
+    try atlas.initGrowable(gpa);
+    _ = try atlas.uploadRgba(600, 4, wide);
+    atlas.* = .{};
+    _ = try atlas.uploadRgba(600, 4, wide);
+    try atlas.initGrowable(gpa);
+    try std.testing.expectEqual(@as(u32, 512), atlas.width);
+    atlas.deinit();
 }

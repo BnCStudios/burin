@@ -1774,7 +1774,8 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
     if (std.mem.eql(u8, name, "textureDimensions")) {
         if (args.len != 1) return error.InvalidCall;
         if (args[0] == .tex_image) {
-            return .{ .vec2 = .{ @floatFromInt(image_atlas_mod.IMG_ATLAS_W), @floatFromInt(image_atlas_mod.IMG_ATLAS_H) } };
+            const w, const h = if (ctx.image_atlas) |ia| .{ ia.width, ia.height } else .{ image_atlas_mod.IMG_ATLAS_W, image_atlas_mod.IMG_ATLAS_H };
+            return .{ .vec2 = .{ @floatFromInt(w), @floatFromInt(h) } };
         }
         return .{ .vec2 = .{ @floatFromInt(atlas_mod.ATLAS_W), @floatFromInt(atlas_mod.ATLAS_H) } };
     }
@@ -1798,8 +1799,8 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         if (args[0] == .tex_image) {
             if (!std.math.isFinite(uv[0]) or !std.math.isFinite(uv[1])) return error.InvalidCall;
             if (ctx.image_atlas) |ia| {
-                const u = std.math.clamp(uv[0], 0.0, 1.0) * image_atlas_mod.IMG_ATLAS_W;
-                const v = std.math.clamp(uv[1], 0.0, 1.0) * image_atlas_mod.IMG_ATLAS_H;
+                const u = std.math.clamp(uv[0], 0.0, 1.0) * @as(f32, @floatFromInt(ia.width));
+                const v = std.math.clamp(uv[1], 0.0, 1.0) * @as(f32, @floatFromInt(ia.height));
                 return .{ .vec4 = ia.linearRow(v).sample(u) };
             }
             return .{ .vec4 = .{ 0.0, 0.0, 0.0, 0.0 } };
@@ -1860,6 +1861,35 @@ test "wgsl_eval rejects unterminated block comment and deep nesting without over
     pos += suffix.len;
 
     try std.testing.expectError(error.NestingTooDeep, prog.parseInto(deep_buf[0..pos]));
+}
+
+test "image texture builtins normalize by the live size of a grown atlas" {
+    const gpa = std.testing.allocator;
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    try ia.initGrowable(gpa);
+    defer ia.deinit();
+    const src = try image_atlas_mod.test_support.coordinateImage(gpa, 1200, 40);
+    defer gpa.free(src);
+    const entry = try ia.uploadRgba(1200, 40, src);
+    const ctx: EvalContext = .{
+        .viewport_w = 16,
+        .viewport_h = 16,
+        .atlas_w = 16,
+        .atlas_h = 16,
+        .instances = &.{},
+        .image_atlas = ia,
+    };
+    const size = (try evalBuiltin("textureDimensions", &.{.tex_image}, &ctx)).?.vec2;
+    try std.testing.expectEqual([2]f32{ 2048, 512 }, size);
+    const uv = [2]f32{
+        (@as(f32, @floatFromInt(entry.x)) + 1100.5) / size[0],
+        (@as(f32, @floatFromInt(entry.y)) + 30.5) / size[1],
+    };
+    const got = (try evalBuiltin("textureSampleLevel", &.{ .tex_image, .sampler_ref, .{ .vec2 = uv }, .{ .f32 = 0 } }, &ctx)).?.vec4;
+    for (src[(30 * 1200 + 1100) * 4 ..][0..4], 0..) |want, i| {
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(want)) / 255.0, got[i], 1e-5);
+    }
 }
 
 test "image textureSampleLevel filters normalized UVs and clamps at atlas edges" {

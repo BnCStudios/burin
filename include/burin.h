@@ -437,11 +437,14 @@ const uint8_t    *burin_atlas_pixels_r8(
 );
 
 /* =========================================================================
- * Fixed-Capacity RGBA8 Image Atlas C-ABI (matches src/image_atlas.zig)
+ * RGBA8 Image Atlas C-ABI (matches src/image_atlas.zig)
  * ========================================================================= */
 
+/* Size of an empty atlas. Uploads that do not fit double either side up to BURIN_IMAGE_ATLAS_MAX_DIM,
+ * so read the live size from burin_image_atlas_pixels_rgba. */
 #define BURIN_IMAGE_ATLAS_W 512U
 #define BURIN_IMAGE_ATLAS_H 512U
+#define BURIN_IMAGE_ATLAS_MAX_DIM 4096U
 
 /* Texel rectangle inside the image atlas (not normalized). */
 typedef struct BurinImageRegion {
@@ -464,14 +467,17 @@ static_assert(sizeof(BurinImageRegion) == 8, "BurinImageRegion must be 8 bytes")
 BurinImageAtlasHandle *burin_image_atlas_create(void);
 void                   burin_image_atlas_destroy(BurinImageAtlasHandle *atlas);
 
-/* Clears every image in place and advances the generation. Previously returned regions become stale. */
+/* Clears every image, returns the atlas to BURIN_IMAGE_ATLAS_W x BURIN_IMAGE_ATLAS_H, frees any grown
+ * texture and advances the generation. Previously returned regions become stale. */
 void                   burin_image_atlas_reset(BurinImageAtlasHandle *atlas);
 
 /* Uploads tightly packed straight RGBA8 rgba[0 .. width * height * 4] and writes its texel
  * rectangle to *out_region. Identical content and size returns the existing region without
- * advancing the generation.
- * Returns 0 on success, -1 on NULL atlas/rgba/out_region, -2 on invalid or oversized dimensions,
- * -3 when rgba_len is too short, or -4 when the atlas is full. Nothing is modified on failure. */
+ * advancing the generation. The atlas grows when the image does not fit; regions returned earlier
+ * keep their texel coordinates.
+ * Returns 0 on success, -1 on NULL atlas/rgba/out_region, -2 on zero dimensions or a side above
+ * BURIN_IMAGE_ATLAS_MAX_DIM, -3 when rgba_len is too short, -4 when the atlas is full at its largest
+ * size, or -5 when it could not allocate the larger texture. Nothing is modified on failure. */
 int32_t                burin_image_atlas_upload_rgba(
     BurinImageAtlasHandle *atlas,
     uint32_t               width,
@@ -481,9 +487,9 @@ int32_t                burin_image_atlas_upload_rgba(
     BurinImageRegion      *out_region
 );
 
-/* Borrowed pointer to the straight RGBA8 atlas texture (BURIN_IMAGE_ATLAS_W * BURIN_IMAGE_ATLAS_H * 4
- * bytes), valid until the next upload, reset, or destroy of that atlas. out_width, out_height, and
- * out_generation are optional. Cache by atlas identity and generation.
+/* Borrowed pointer to the straight RGBA8 atlas texture (*out_width * *out_height * 4 bytes in rows of
+ * *out_width * 4), valid until the next upload, reset, or destroy of that atlas. The size changes only
+ * together with the generation. out_width, out_height, and out_generation are optional. Cache by atlas identity and generation.
  * Serialize mutations and destruction against reads. Copy bytes before asynchronous GPU use.
  * Returns NULL on NULL atlas. */
 const uint8_t         *burin_image_atlas_pixels_rgba(

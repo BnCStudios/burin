@@ -1992,6 +1992,42 @@ test "image quads preserve 1:1 texels and filter straight RGBA through the atlas
     try std.testing.expectEqualSlices(u8, &@as([pixels.len]u8, @splat(0)), &pixels);
 }
 
+test "grown ImageAtlas draws each screenshot as one exact quad beside its icons" {
+    const gpa = std.testing.allocator;
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    try ia.initGrowable(gpa);
+    defer ia.deinit();
+    const icon = try image_atlas_mod.test_support.coordinateImage(gpa, 24, 16);
+    defer gpa.free(icon);
+    const icon_entry = (try ia.uploadRgba(24, 16, icon)).*;
+    // Built before the atlas grows, and drawn unchanged afterwards.
+    const icon_quad = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 24, 16 }, &icon_entry, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+
+    for ([_][2]u16{ .{ 1664, 936 }, .{ 2016, 1400 } }) |size| {
+        const w: u32 = size[0];
+        const h: u32 = size[1];
+        const src = try image_atlas_mod.test_support.coordinateImage(gpa, w, h);
+        defer gpa.free(src);
+        const entry = (try ia.uploadRgba(size[0], size[1], src)).*;
+        const out = try gpa.alloc(u8, src.len);
+        defer gpa.free(out);
+        var fb = Framebuffer.init(w, h, out);
+        for ([_]image_atlas_mod.ImageFit{ .stretch, .contain, .cover }) |fit| {
+            const quad = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, @floatFromInt(w), @floatFromInt(h) }, &entry, fit).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+            rasterizeWithAtlases(&fb, &.{quad}, @splat(0), null, ia, null);
+            // Every source texel lands on its own pixel: no clipping, seam or neighbor bleed.
+            try std.testing.expect(std.mem.eql(u8, src, out));
+        }
+
+        var small: [24 * 16 * 4]u8 = undefined;
+        var small_fb = Framebuffer.init(24, 16, &small);
+        rasterizeWithAtlases(&small_fb, &.{icon_quad}, @splat(0), null, ia, null);
+        try std.testing.expectEqualSlices(u8, icon, &small);
+    }
+    try std.testing.expect(ia.width > 2016 and ia.height > 1400);
+}
+
 test "8x8 gradient sprite magnified to 20x20 interpolates between texel centers" {
     const ia = try std.testing.allocator.create(image_atlas_mod.ImageAtlas);
     defer std.testing.allocator.destroy(ia);

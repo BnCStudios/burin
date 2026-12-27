@@ -526,10 +526,13 @@ static int image_uses_multiply(const BurinInstance *instance) {
     }
 }
 
+/* Matches the bound atlas's live size, or nil when nothing readable is bound. */
 - (id<MTLTexture>)makeImageAtlasTexture {
+    uint32_t w = 0U, h = 0U;
+    if (!burin_desktop_image_texels_sized(&_imageBinding, &w, &h, NULL)) return nil;
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                 width:BURIN_IMAGE_ATLAS_W
-                                                                                height:BURIN_IMAGE_ATLAS_H
+                                                                                 width:w
+                                                                                height:h
                                                                              mipmapped:NO];
     return [self.device newTextureWithDescriptor:d];
 }
@@ -537,25 +540,26 @@ static int image_uses_multiply(const BurinInstance *instance) {
 /* The transparent fallback only when unbound. A bound atlas without a texture for ringIdx returns
  * nil and leaves that slot's upload key pending, so the caller drops the frame and retries. */
 - (id<MTLTexture>)imageTexForRing:(uint32_t)ringIdx {
-    uint32_t gen = 0U;
-    const uint8_t *texels = burin_desktop_image_texels(&_imageBinding, &gen);
+    uint32_t gen = 0U, w = 0U, h = 0U;
+    const uint8_t *texels = burin_desktop_image_texels_sized(&_imageBinding, &w, &h, &gen);
     if (!texels) return self.emptyImageTex;
     if (ringIdx >= BURIN_MACOS_FRAME_RING || !self.device) return nil;
     id<MTLTexture> tex = _imageTexs[ringIdx];
     if (tex && _imageTexEpochs[ringIdx] == _imageBinding.epoch && _imageTexGens[ringIdx] == gen) {
         return tex;
     }
-    if (!tex) {
+    // The atlas may have grown, been reset to its first size, or been rebound since.
+    if (!tex || tex.width != w || tex.height != h) {
         tex = [self makeImageAtlasTexture];
         if (!tex) return nil;
         _imageTexs[ringIdx] = tex;
     }
     // The frame semaphore admitted ringIdx, so its previous command buffer no longer samples tex
     // (the same guarantee _instanceBufs and _cpuFrameTexs rely on).
-    [tex replaceRegion:MTLRegionMake2D(0, 0, BURIN_IMAGE_ATLAS_W, BURIN_IMAGE_ATLAS_H)
+    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
            mipmapLevel:0
              withBytes:texels
-           bytesPerRow:(NSUInteger)BURIN_IMAGE_ATLAS_W * 4U];
+           bytesPerRow:(NSUInteger)w * 4U];
     _imageTexEpochs[ringIdx] = _imageBinding.epoch;
     _imageTexGens[ringIdx] = gen;
     return tex;

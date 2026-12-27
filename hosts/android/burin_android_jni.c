@@ -1144,13 +1144,20 @@ static void burin_android_view_release_image_atlas(
     }
 }
 
-#define BURIN_ANDROID_IMAGE_ATLAS_BYTES ((size_t)BURIN_IMAGE_ATLAS_W * (size_t)BURIN_IMAGE_ATLAS_H * 4U)
+/* RGBA8 bytes a snapshot of the bound atlas needs at its live size, or 0 when unbound or unreadable.
+ * At most 64 MiB, so it always fits a jint. */
+static size_t burin_android_image_atlas_bytes(const BurinAndroidSession *s) {
+    uint32_t w = 0U, h = 0U;
+    if (!s || !s->image_atlas || !burin_image_atlas_pixels_rgba(s->image_atlas, &w, &h, NULL)) return 0U;
+    if (w > BURIN_IMAGE_ATLAS_MAX_DIM || h > BURIN_IMAGE_ATLAS_MAX_DIM) return 0U;
+    return (size_t)w * (size_t)h * 4U;
+}
 
 /* Snapshots the bound image atlas into dst when (binding, generation) differs from the caller's last
  * copy, writing out_meta = {width, height, generation, binding} together with the bytes. width == 0
  * means unbound: sample an empty texture. Returns 1 if changed, 0 if unchanged, -1 on invalid input
  * or an unreadable bound atlas (never reported as unbound), or -2 if dst cannot hold
- * BURIN_ANDROID_IMAGE_ATLAS_BYTES. Nothing is written on failure. */
+ * burin_android_image_atlas_bytes(s). Nothing is written on failure. */
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((unused))
 #endif
@@ -1173,9 +1180,9 @@ static int burin_android_copy_image_atlas_if_changed(
     }
     uint32_t w = 0U, h = 0U, gen = 0U;
     const uint8_t *px = burin_image_atlas_pixels_rgba(s->image_atlas, &w, &h, &gen);
-    if (!px || w == 0U || h == 0U || w > BURIN_IMAGE_ATLAS_W || h > BURIN_IMAGE_ATLAS_H) return -1;
+    if (!px || w == 0U || h == 0U || w > BURIN_IMAGE_ATLAS_MAX_DIM || h > BURIN_IMAGE_ATLAS_MAX_DIM) return -1;
     if (last_binding == s->image_atlas_binding && last_generation == gen) return 0;
-    if (!dst || dst_cap < BURIN_ANDROID_IMAGE_ATLAS_BYTES) return -2;
+    if (!dst || dst_cap < (size_t)w * (size_t)h * 4U) return -2;
     memcpy(dst, px, (size_t)w * (size_t)h * 4U);
     out_meta[0] = w;
     out_meta[1] = h;
@@ -2415,7 +2422,7 @@ JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeReleaseImageAtlas
 }
 
 /* Returns 1 with out_meta = {width, height, generation, binding} (width 0 = unbound), 0 if unchanged,
- * -1 on invalid input, or -BURIN_ANDROID_IMAGE_ATLAS_BYTES when out_direct_buf is NULL or too small. */
+ * -1 on invalid input, or minus the byte count the live atlas needs when out_direct_buf is NULL or too small. */
 JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyImageAtlasIfChanged(
     JNIEnv *env,
     jobject thiz,
@@ -2441,7 +2448,7 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyImageAtlasIfC
     uint32_t meta[4] = { 0U, 0U, 0U, 0U };
     int rc = burin_android_copy_image_atlas_if_changed(
         s, (uint32_t)last_binding, (uint32_t)last_gen, dst, cap, meta);
-    if (rc == -2) return -(jint)BURIN_ANDROID_IMAGE_ATLAS_BYTES;
+    if (rc == -2) return -(jint)burin_android_image_atlas_bytes(s);
     if (rc == 1) {
         jint jmeta[4] = { (jint)meta[0], (jint)meta[1], (jint)meta[2], (jint)meta[3] };
         (*env)->SetIntArrayRegion(env, out_meta, 0, 4, jmeta);

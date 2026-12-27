@@ -1351,8 +1351,8 @@ static int android_near(const uint8_t a[4], const uint8_t b[4]) {
 }
 
 static int test_image_atlas_binding(void) {
-    static uint8_t snapshot[BURIN_ANDROID_IMAGE_ATLAS_BYTES];
-    static uint8_t scratch[BURIN_ANDROID_IMAGE_ATLAS_BYTES];
+    static uint8_t snapshot[BURIN_IMAGE_ATLAS_W * BURIN_IMAGE_ATLAS_H * 4U];
+    static uint8_t scratch[BURIN_IMAGE_ATLAS_W * BURIN_IMAGE_ATLAS_H * 4U];
     uint8_t red[4 * 4 * 4], blue[4 * 4 * 4], green[4 * 4 * 4];
     android_fill_texels(red, 16U, 255U, 0U, 0U, 255U);
     android_fill_texels(blue, 16U, 0U, 0U, 255U, 128U);
@@ -1438,9 +1438,33 @@ static int test_image_atlas_binding(void) {
     BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, 0U, 0U, scratch, sizeof(scratch), lost) == 1);
     BURIN_CHECK(lost[2] == gen_b && memcmp(scratch + red_off, opaque_green, 4) == 0);
 
+    /* A bound atlas that grows asks for a larger snapshot and keeps earlier texels in place. */
+    enum { SHOT_W = 1200, SHOT_H = 700 };
+    const size_t shot_len = (size_t)SHOT_W * SHOT_H * 4U;
+    uint8_t *shot = malloc(shot_len);
+    BURIN_CHECK(shot != NULL);
+    memset(shot, 0x5AU, shot_len);
+    BurinImageRegion rs = {0};
+    BURIN_CHECK(burin_image_atlas_upload_rgba(b, SHOT_W, SHOT_H, shot, shot_len, &rs) == 0);
+    uint32_t grown[4] = { 7U, 7U, 7U, 7U };
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, lost[3], lost[2], scratch, sizeof(scratch), grown) == -2);
+    const size_t grown_len = burin_android_image_atlas_bytes(s);
+    BURIN_CHECK(grown_len == 2048U * 1024U * 4U && grown[0] == 7U);
+    uint8_t *large = malloc(grown_len);
+    BURIN_CHECK(large != NULL);
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, lost[3], lost[2], large, grown_len, grown) == 1);
+    BURIN_CHECK(grown[0] == 2048U && grown[1] == 1024U && grown[3] == lost[3]);
+    BURIN_CHECK(memcmp(large + ((size_t)(rg.y + 1U) * 2048U + rg.x + 1U) * 4U, opaque_green, 4) == 0);
+    BURIN_CHECK(memcmp(large + ((size_t)(rs.y + SHOT_H - 1U) * 2048U + rs.x) * 4U, shot, SHOT_W * 4U) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(android_rgba_at(s, 32U, 32U, px) == 0 && android_near(px, opaque_green));
+    free(large);
+    free(shot);
+
     /* Unbind publishes an empty texture without bytes, then settles. */
     uint32_t empty[4] = { 7U, 7U, 7U, 7U };
     BURIN_CHECK(burin_android_session_set_image_atlas(s, NULL) == 0);
+    BURIN_CHECK(burin_android_image_atlas_bytes(s) == 0U);
     BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, lost[3], lost[2], NULL, 0U, empty) == 1);
     BURIN_CHECK(empty[0] == 0U && empty[1] == 0U && empty[2] == 0U && empty[3] != lost[3]);
     BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, empty[3], 0U, NULL, 0U, empty) == 0);

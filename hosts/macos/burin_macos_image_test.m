@@ -16,7 +16,8 @@
     } \
 } while (0)
 
-#define ATLAS_BYTES ((size_t)BURIN_IMAGE_ATLAS_W * (size_t)BURIN_IMAGE_ATLAS_H * 4U)
+/* Holds the largest atlas these tests grow to. */
+#define READBACK_BYTES ((size_t)1024 * 512 * 4)
 
 @interface BurinMetalView (ImageAtlasTest)
 - (MTLRenderPassDescriptor *)test_pass;
@@ -138,21 +139,23 @@
 }
 @end
 
-static uint8_t g_readback[ATLAS_BYTES];
+static uint8_t g_readback[READBACK_BYTES];
 
 static const uint8_t *read_texture(id<MTLTexture> tex) {
-    CHECK(tex.width == BURIN_IMAGE_ATLAS_W && tex.height == BURIN_IMAGE_ATLAS_H);
+    CHECK(tex.width * tex.height * 4U <= READBACK_BYTES);
     [tex getBytes:g_readback
-      bytesPerRow:(NSUInteger)BURIN_IMAGE_ATLAS_W * 4U
-       fromRegion:MTLRegionMake2D(0, 0, BURIN_IMAGE_ATLAS_W, BURIN_IMAGE_ATLAS_H)
+      bytesPerRow:tex.width * 4U
+       fromRegion:MTLRegionMake2D(0, 0, tex.width, tex.height)
       mipmapLevel:0];
     return g_readback;
 }
 
 static int texture_matches_atlas(id<MTLTexture> tex, const BurinImageAtlasHandle *atlas) {
-    const uint8_t *src = burin_image_atlas_pixels_rgba(atlas, NULL, NULL, NULL);
+    uint32_t w = 0U, h = 0U;
+    const uint8_t *src = burin_image_atlas_pixels_rgba(atlas, &w, &h, NULL);
     CHECK(src != NULL);
-    return memcmp(read_texture(tex), src, ATLAS_BYTES) == 0;
+    CHECK(tex.width == w && tex.height == h);
+    return memcmp(read_texture(tex), src, (size_t)w * h * 4U) == 0;
 }
 
 static void scribble(id<MTLTexture> tex) {
@@ -182,7 +185,7 @@ static BurinImageRegion upload_solid(BurinImageAtlasHandle *atlas, uint8_t r, ui
 }
 
 static int texel_is(id<MTLTexture> tex, BurinImageRegion r, uint8_t red, uint8_t g, uint8_t b, uint8_t a) {
-    const uint8_t *p = read_texture(tex) + ((size_t)r.y * BURIN_IMAGE_ATLAS_W + r.x) * 4U;
+    const uint8_t *p = read_texture(tex) + ((size_t)r.y * tex.width + r.x) * 4U;
     return p[0] == red && p[1] == g && p[2] == b && p[3] == a;
 }
 
@@ -443,6 +446,20 @@ int main(int argc, char **argv) {
         id<MTLTexture> t0c = [view imageTexForRing:0];
         CHECK(t0c != t0 && t0c != empty);
         CHECK(texture_matches_atlas(t0c, c));
+
+        /* Growth replaces the slot's texture with one of the live size. Reset shrinks it again. */
+        static uint8_t wide[700 * 4 * 4];
+        memset(wide, 0xA5, sizeof(wide));
+        BurinImageRegion rw;
+        CHECK(burin_image_atlas_upload_rgba(c, 700U, 4U, wide, sizeof(wide), &rw) == 0);
+        id<MTLTexture> grown = [view imageTexForRing:0];
+        CHECK(grown != nil && grown != t0c && grown.width == 1024U && grown.height == 512U);
+        CHECK(texture_matches_atlas(grown, c));
+        CHECK(texel_is(grown, rw, 0xA5U, 0xA5U, 0xA5U, 0xA5U));
+        burin_image_atlas_reset(c);
+        id<MTLTexture> shrunk = [view imageTexForRing:0];
+        CHECK(shrunk != grown && shrunk.width == BURIN_IMAGE_ATLAS_W);
+        CHECK(texture_matches_atlas(shrunk, c));
 
         /* Surface teardown drops the borrow before the caller frees the atlas. */
         clear_surface_slot(&g_surfaces[0], 0);

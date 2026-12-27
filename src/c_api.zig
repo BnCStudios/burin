@@ -25,7 +25,8 @@ pub const EtchHandle = opaque {};
 /// Stable C-ABI handle for a multi-weight HiDPI glyph atlas (zero-I/O TTF slice + host glyph upload seam).
 pub const BurinAtlasHandle = opaque {};
 
-/// Stable C-ABI handle for a fixed-capacity 512x512 straight RGBA8 `ImageAtlas`.
+/// Stable C-ABI handle for a straight RGBA8 `ImageAtlas`. C-owned atlases start at
+/// 512x512 and grow up to 4096x4096.
 /// Handles from `burin_image_atlas_create` are C-owned and must be released with
 /// `burin_image_atlas_destroy`. Handles from `borrowImageAtlas` are read-only borrows.
 pub const BurinImageAtlasHandle = opaque {};
@@ -497,7 +498,10 @@ pub export fn burin_atlas_pixels_r8(
 /// Allocates a C-owned image atlas. Release with `burin_image_atlas_destroy`.
 pub export fn burin_image_atlas_create() ?*BurinImageAtlasHandle {
     const a = std.heap.page_allocator.create(image_atlas_mod.ImageAtlas) catch return null;
-    a.reset();
+    a.initGrowable(std.heap.page_allocator) catch {
+        std.heap.page_allocator.destroy(a);
+        return null;
+    };
     return @ptrCast(a);
 }
 
@@ -505,10 +509,12 @@ pub export fn burin_image_atlas_create() ?*BurinImageAtlasHandle {
 pub export fn burin_image_atlas_destroy(handle: ?*BurinImageAtlasHandle) void {
     const h = handle orelse return;
     const a: *image_atlas_mod.ImageAtlas = @ptrCast(@alignCast(h));
+    a.deinit();
     std.heap.page_allocator.destroy(a);
 }
 
-/// Clears every image in place and advances the generation. Previously returned regions become stale.
+/// Clears every image, returns the atlas to 512x512 and advances the generation.
+/// Previously returned regions become stale.
 pub export fn burin_image_atlas_reset(handle: ?*BurinImageAtlasHandle) void {
     const h = handle orelse return;
     const a: *image_atlas_mod.ImageAtlas = @ptrCast(@alignCast(h));
@@ -517,8 +523,9 @@ pub export fn burin_image_atlas_reset(handle: ?*BurinImageAtlasHandle) void {
 
 /// Uploads tightly packed straight RGBA8 `rgba[0 .. width * height * 4]` and writes its texel rect
 /// to `out_region`. Identical content and size returns the existing region without bumping the generation.
-/// Returns 0 on success, -1 on null input, -2 on invalid dims, -3 on short buffer, -4 on atlas full.
-/// The atlas and `out_region` are unchanged on failure.
+/// Grows the atlas when the image does not fit. Regions returned earlier stay valid.
+/// Returns 0 on success, -1 on null input, -2 on invalid dims, -3 on short buffer, -4 on atlas full
+/// at its largest size, -5 on failed allocation. The atlas and `out_region` are unchanged on failure.
 pub export fn burin_image_atlas_upload_rgba(
     handle: ?*BurinImageAtlasHandle,
     width: u32,
@@ -530,7 +537,7 @@ pub export fn burin_image_atlas_upload_rgba(
     const h = handle orelse return -1;
     const src = rgba orelse return -1;
     const dst = out_region orelse return -1;
-    if (width == 0 or height == 0 or width > image_atlas_mod.IMG_ATLAS_W or height > image_atlas_mod.IMG_ATLAS_H) return -2;
+    if (width == 0 or height == 0 or width > image_atlas_mod.MAX_IMAGE_ATLAS_DIM or height > image_atlas_mod.MAX_IMAGE_ATLAS_DIM) return -2;
     const needed: usize = @as(usize, width) * @as(usize, height) * 4;
     if (rgba_len < needed) return -3;
     const a: *image_atlas_mod.ImageAtlas = @ptrCast(@alignCast(h));
@@ -538,6 +545,7 @@ pub export fn burin_image_atlas_upload_rgba(
         error.InvalidImageDimensions, error.ImageTooLarge, error.InvalidImageStride => return -2,
         error.InvalidImageBuffer => return -3,
         error.ImageAtlasEntriesFull, error.ImageAtlasPixelsFull => return -4,
+        error.OutOfMemory => return -5,
     };
     dst.* = .{ .x = entry.x, .y = entry.y, .w = entry.w, .h = entry.h };
     return 0;
@@ -554,10 +562,10 @@ pub export fn burin_image_atlas_pixels_rgba(
 ) ?[*]const u8 {
     const h = handle orelse return null;
     const ia: *const image_atlas_mod.ImageAtlas = @ptrCast(@alignCast(h));
-    if (out_width) |pw| pw.* = image_atlas_mod.IMG_ATLAS_W;
-    if (out_height) |ph| ph.* = image_atlas_mod.IMG_ATLAS_H;
+    if (out_width) |pw| pw.* = ia.width;
+    if (out_height) |ph| ph.* = ia.height;
     if (out_generation) |pg| pg.* = ia.generation;
-    return &ia.pixels;
+    return ia.texels().ptr;
 }
 
 const METAL_UBER_SHADER_Z: [:0]const u8 = shader_gen.comptimeEmit(.native_metal) ++ "\x00";
@@ -2209,9 +2217,9 @@ test "c abi image atlas uploads, dedups, and rejects bad input without mutation"
     try std.testing.expectEqual(@as(i32, -1), burin_image_atlas_upload_rgba(h, 2, 2, &texels, texels.len, null));
     try std.testing.expectEqual(@as(i32, -2), burin_image_atlas_upload_rgba(h, 0, 2, &texels, texels.len, &untouched));
     try std.testing.expectEqual(@as(i32, -2), burin_image_atlas_upload_rgba(h, std.math.maxInt(u32), 2, &texels, texels.len, &untouched));
-    // In-bounds width that cannot fit beside the padding gutter.
-    const wide_row: [image_atlas_mod.IMG_ATLAS_W * 4]u8 = @splat(0x80);
-    try std.testing.expectEqual(@as(i32, -2), burin_image_atlas_upload_rgba(h, image_atlas_mod.IMG_ATLAS_W, 1, &wide_row, wide_row.len, &untouched));
+    // One texel past the largest atlas.
+    const wide_row: [(image_atlas_mod.MAX_IMAGE_ATLAS_DIM + 1) * 4]u8 = @splat(0x80);
+    try std.testing.expectEqual(@as(i32, -2), burin_image_atlas_upload_rgba(h, image_atlas_mod.MAX_IMAGE_ATLAS_DIM + 1, 1, &wide_row, wide_row.len, &untouched));
     try std.testing.expectEqual(@as(i32, -3), burin_image_atlas_upload_rgba(h, 2, 2, &texels, texels.len - 1, &untouched));
     try std.testing.expectEqual(BurinImageRegion{ .x = 7, .y = 7, .w = 7, .h = 7 }, untouched);
     _ = burin_image_atlas_pixels_rgba(h, null, null, &gen_after);
@@ -2224,6 +2232,32 @@ test "c abi image atlas uploads, dedups, and rejects bad input without mutation"
     _ = burin_image_atlas_pixels_rgba(h, null, null, &gen_after);
     try std.testing.expect(gen_after != gen);
     try std.testing.expectEqual(@as(?[*]const u8, null), burin_image_atlas_pixels_rgba(null, null, null, null));
+}
+
+test "c abi image atlas grows for a screenshot and returns to 512x512 on reset" {
+    const gpa = std.testing.allocator;
+    const h = burin_image_atlas_create() orelse return error.TestUnexpectedResult;
+    defer burin_image_atlas_destroy(h);
+    const icon = [_]u8{ 10, 20, 30, 255 };
+    var icon_region: BurinImageRegion = undefined;
+    try std.testing.expectEqual(@as(i32, 0), burin_image_atlas_upload_rgba(h, 1, 1, &icon, icon.len, &icon_region));
+
+    const shot = try image_atlas_mod.test_support.coordinateImage(gpa, 1664, 936);
+    defer gpa.free(shot);
+    var region: BurinImageRegion = undefined;
+    try std.testing.expectEqual(@as(i32, 0), burin_image_atlas_upload_rgba(h, 1664, 936, shot.ptr, shot.len, &region));
+    var w: u32 = 0;
+    var ht: u32 = 0;
+    var gen: u32 = 0;
+    const px = burin_image_atlas_pixels_rgba(h, &w, &ht, &gen) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual([2]u32{ 2048, 1024 }, .{ w, ht });
+    try std.testing.expectEqualSlices(u8, &icon, px[(@as(usize, icon_region.y) * w + icon_region.x) * 4 ..][0..4]);
+    const last = (@as(usize, region.y + region.h - 1) * w + region.x + region.w - 1) * 4;
+    try std.testing.expectEqualSlices(u8, shot[shot.len - 4 ..], px[last..][0..4]);
+
+    burin_image_atlas_reset(h);
+    _ = burin_image_atlas_pixels_rgba(h, &w, &ht, null);
+    try std.testing.expectEqual([2]u32{ 512, 512 }, .{ w, ht });
 }
 
 test "c abi borrowImageAtlas projects a Zig atlas without copying into the image raster path" {
