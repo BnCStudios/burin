@@ -156,10 +156,16 @@ test "pages link the stylesheet where the site has it, and fonts resolve from th
         var files = tmp.dir.iterate();
         try t.expectEqual(null, try files.next(t.io));
     }
-    for ([_][]const u8{ "/", "/assets/", "site.css", "/../site.css" }) |path| {
+    const Bad = struct { []const u8, anyerror };
+    for ([_]Bad{
+        .{ "/", error.ExpectedStylesheetPath },                 .{ "/assets/", error.ExpectedStylesheetPath },
+        .{ "/assets/site.html", error.ExpectedStylesheetPath }, .{ "site.css", error.InvalidPath },
+        .{ "/../site.css", error.InvalidPath },
+    }) |case| {
+        const path, const expected = case;
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
-        try t.expectError(error.InvalidPath, generate(alloc, t.io, tmp.dir, false, .{ .navigation = true, .styles = .{ .linked = path } }));
+        try t.expectError(expected, generate(alloc, t.io, tmp.dir, false, .{ .navigation = true, .styles = .{ .linked = path } }));
     }
     // Styles inside a page resolve from the page itself.
     for ([_]bool{ false, true }) |portable| {
