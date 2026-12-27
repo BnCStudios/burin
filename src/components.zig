@@ -779,9 +779,11 @@ fn authority(text: Text) !void {
         try port(text[colon + 1 ..]);
         host = text[0..colon];
     }
+    var buffer: [253]u8 = undefined;
+    host = try plainHost(&buffer, host);
     // One final dot marks a fully qualified name.
     if (std.mem.endsWith(u8, host, ".")) host = host[0 .. host.len - 1];
-    if (host.len == 0 or host.len > 253) return error.InvalidPath;
+    if (host.len == 0) return error.InvalidPath;
     var labels = std.mem.splitScalar(u8, host, '.');
     while (labels.next()) |label| {
         if (label.len == 0 or label.len > 63) return error.InvalidPath;
@@ -790,36 +792,55 @@ fn authority(text: Text) !void {
     }
     try ip4(host);
 }
-/// Browsers turn these characters into ASCII or drop them, such as fullwidth,
-/// superscript and circled digits, styled letters and invisible marks.
+/// The host with fullwidth ASCII and the three other dots in plain form, as
+/// browsers read it. DNS allows 253 bytes.
+fn plainHost(buffer: *[253]u8, host: Text) !Text {
+    var len: usize = 0;
+    var it = (try std.unicode.Utf8View.init(host)).iterator();
+    while (it.nextCodepointSlice()) |raw| {
+        const cp = try std.unicode.utf8Decode(raw);
+        const ascii = [1]u8{switch (cp) {
+            0x3002, 0xff61 => '.',
+            0xff01...0xff5e => @intCast(cp - 0xfee0),
+            else => 0,
+        }};
+        const bytes = if (ascii[0] == 0) raw else &ascii;
+        if (bytes.len > buffer.len - len) return error.InvalidPath;
+        @memcpy(buffer[len..][0..bytes.len], bytes);
+        len += bytes.len;
+    }
+    return buffer[0..len];
+}
+/// Blocks with other characters that browsers turn into digits or drop, such
+/// as superscript and circled digits, styled letters and invisible marks.
 const folded = [_][2]u21{
     .{ 0xaa, 0xaa },       .{ 0xad, 0xad },       .{ 0xb2, 0xb3 },       .{ 0xb9, 0xb9 },       .{ 0x2e3, 0x2e3 },
     .{ 0x34f, 0x34f },     .{ 0x115f, 0x1160 },   .{ 0x17b4, 0x17b5 },   .{ 0x180b, 0x180f },   .{ 0x1d2c, 0x1dbf },
     .{ 0x200b, 0x200b },   .{ 0x2060, 0x218f },   .{ 0x2460, 0x24ff },   .{ 0x3164, 0x3164 },   .{ 0x3200, 0x33ff },
-    .{ 0xa7f2, 0xa7f3 },   .{ 0xfb00, 0xfb06 },   .{ 0xfe00, 0xfe0f },   .{ 0xfeff, 0xffef },   .{ 0x1bca0, 0x1bca3 },
-    .{ 0x1ccd6, 0x1ccf9 }, .{ 0x1d173, 0x1d17a }, .{ 0x1d400, 0x1d7ff }, .{ 0x1f100, 0x1f16b }, .{ 0x1f190, 0x1f190 },
-    .{ 0x1fbf0, 0x1fbf9 }, .{ 0xe0100, 0xe01ef },
+    .{ 0xa7f2, 0xa7f3 },   .{ 0xfb00, 0xfb06 },   .{ 0xfe00, 0xfe0f },   .{ 0xfeff, 0xfeff },   .{ 0xffa0, 0xffa0 },
+    .{ 0x1bca0, 0x1bca3 }, .{ 0x1ccd6, 0x1ccf9 }, .{ 0x1d173, 0x1d17a }, .{ 0x1d400, 0x1d7ff }, .{ 0x1f100, 0x1f16b },
+    .{ 0x1f190, 0x1f190 }, .{ 0x1fbf0, 0x1fbf9 }, .{ 0xe0100, 0xe01ef },
 };
-/// The part of a host after its last dot. Browsers know three other dots.
-fn lastLabel(host: Text) !Text {
-    var start: usize = 0;
-    var it = (try std.unicode.Utf8View.init(host)).iterator();
-    while (it.nextCodepoint()) |cp| switch (cp) {
-        '.', 0x3002, 0xff0e, 0xff61 => start = it.i,
-        else => {},
-    };
-    return host[start..];
+/// Whether a label holds such characters and nothing that rules a number out.
+fn hidesNumber(label: Text) !bool {
+    var found = false;
+    var it = (try std.unicode.Utf8View.init(label)).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x80) {
+            if (!std.ascii.isHex(@intCast(cp)) and cp != 'x' and cp != 'X') return false;
+        } else for (folded) |range| {
+            if (cp >= range[0] and cp <= range[1]) break;
+        } else return false;
+        found = found or cp >= 0x80;
+    }
+    return found;
 }
 /// Browsers read a host as an IPv4 address when its last label is a number.
 /// It has up to four parts, and the last one fills the bytes that remain.
 fn ip4(host: Text) !void {
-    const last = try lastLabel(host);
-    if (last.len == 0) return error.InvalidPath;
-    // Such a label could hide a number, and no top-level domain needs one.
-    var it = (try std.unicode.Utf8View.init(last)).iterator();
-    while (it.nextCodepoint()) |cp| for (folded) |range| {
-        if (cp >= range[0] and cp <= range[1]) return error.InvalidPath;
-    };
+    var labels = std.mem.splitBackwardsScalar(u8, host, '.');
+    const last = labels.first();
+    if (try hidesNumber(last)) return error.InvalidPath;
     const decimal = for (last) |ch| {
         if (!std.ascii.isDigit(ch)) break false;
     } else true;
@@ -3141,12 +3162,12 @@ test "an https:// address of media or metadata needs a well-formed host and a fi
     };
     const bad_ip = [_]Text{ "https://[1:2:3:4:5:6:7]/a.png", "https://[1:2:3:4:5:6:7:8:9]/a.png", "https://[1::2::3]/a.png", "https://[:::]/a.png", "https://[1:2:3:4::5:6:7:8]/a.png", "https://[12345::]/a.png", "https://[:1]/a.png" };
     const bad_number = [_]Text{
-        "https://999.999.999.999/a.png",                      "https://256.0.0.1/a.png",            "https://1.2.3.256/a.png",       "https://1.2.3.4.5/a.png",                     "https://1.2.65536/a.png",
-        "https://4294967296/a.png",                           "https://1.2.3.08/a.png",             "https://a.org.1/a.png",         "https://1.2.3.0x100/a.png",                   "https://999.999.999.999.:443/a.png",
+        "https://999.999.999.999/a.png",      "https://256.0.0.1/a.png",                     "https://1.2.3.256/a.png",            "https://1.2.3.4.5/a.png",                            "https://1.2.65536/a.png",
+        "https://4294967296/a.png",           "https://1.2.3.08/a.png",                      "https://a.org.1/a.png",              "https://1.2.3.0x100/a.png",                          "https://999.999.999.999.:443/a.png",
         "https://99999999999999999999/a.png",
-        // Browsers fold these into the same numbers.
-                        "https://999.999.999.\u{ff14}/a.png", "https://1.2.3.25\u{ad}6/a.png", "https://1.2.3.\u{1d7d7}\u{b9}\u{2460}/a.png", "https://1.2.3.0\u{2179}100/a.png",
-        "https://999\u{3002}999\u{ff0e}999\u{ff61}999/a.png", "https://1.2.3.256\u{3002}/a.png",
+        // Browsers fold these into the same numbers and signs.
+        "https://a\u{ff20}b.org/a.png",                "https://a\u{3002}\u{3002}org/a.png", "https://a.org\u{ff1a}443/a.png",                     "https://999.999.999.\u{ff14}/a.png",
+        "https://1.2.3.25\u{ad}6/a.png",      "https://1.2.3.\u{1d7d7}\u{b9}\u{2460}/a.png", "https://1.2.3.0\u{2179}100/a.png",   "https://999\u{3002}999\u{ff0e}999\u{ff61}999/a.png", "https://1.2.3.256\u{3002}/a.png",
     };
     const bad_mapped = [_]Text{
         "https://[::ffff:192.0.2.256]/a.png", "https://[::ffff:192.0.2]/a.png",        "https://[::ffff:192.0.2.1.1]/a.png",   "https://[::ffff:192.0.2.01]/a.png",
@@ -3160,15 +3181,17 @@ test "an https:// address of media or metadata needs a well-formed host and a fi
         try t.expectEqual(@as(?anyerror, error.InvalidPath), result);
     };
     for ([_]Text{
-        "https://localhost/a.png",                                 "https://a.org./a.png",                     "https://a-b.my_cdn.org:8443/a.png",                 "https://a.org?id=1",
-        "https://127.0.0.1/a.png",                                 "https://[2001:db8::1]/a.png",              "https://[::1]:8443/a.png",                          "https://[1:2:3:4:5:6:7:8]/a.png",
-        "https://[fe80::]/a.png",                                  "https://b\u{fc}cher.example/\u{fc}.png",   "https://a.org/a%20b.png?u=https://b.org/x@y:z#t=1", "https://" ++ long[1..] ++ ".org/a.png",
-        "https://\u{4f8b}\u{3048}.\u{30c6}\u{30b9}\u{30c8}/a.png", "https://\u{4f8b}\u{3048}\u{3002}jp/a.png", "https://\u{ff11}\u{2764}\u{fe0f}.org/a.png",        "https://a.\u{440}\u{444}/a.png",
+        "https://localhost/a.png",                                 "https://a.org./a.png",                       "https://a-b.my_cdn.org:8443/a.png",                 "https://a.org?id=1",
+        "https://127.0.0.1/a.png",                                 "https://[2001:db8::1]/a.png",                "https://[::1]:8443/a.png",                          "https://[1:2:3:4:5:6:7:8]/a.png",
+        "https://[fe80::]/a.png",                                  "https://b\u{fc}cher.example/\u{fc}.png",     "https://a.org/a%20b.png?u=https://b.org/x@y:z#t=1", "https://" ++ long[1..] ++ ".org/a.png",
+        "https://\u{4f8b}\u{3048}.\u{30c6}\u{30b9}\u{30c8}/a.png", "https://\u{4f8b}\u{3048}\u{3002}jp/a.png",   "https://\u{ff11}\u{2764}\u{fe0f}.org/a.png",        "https://a.\u{440}\u{444}/a.png",
+        "https://example.\u{ff43}\u{ff4f}\u{ff4d}/a.png",          "https://8\u{3002}8\u{ff0e}8\u{ff61}8/a.png", "https://1.2.3.\u{ff14}/a.png",                      "https://example.org\u{3002}/a.png",
+        "https://a.b\u{e9}/a.png",                                 "https://a.\u{2460}z/a.png",
         // Browsers read every one of these as an IPv4 address or as a name.
-        "https://255.255.255.255/a.png",                           "https://127.0.0.1.:443/a.png",             "https://127.1/a.png",                               "https://4294967295/a.png",
-        "https://0x7f.0.0.017/a.png",                              "https://1.2.3.4.org/a.png",                "https://999.999.999.a9/a.png",                      "https://a.0xg/a.png",
-        "https://[::ffff:192.0.2.1]/a.png",                        "https://[::192.0.2.1]:8443/a.png",         "https://[64:ff9b::255.255.255.255]/a.png",          "https://[1:2:3:4:5:6:0.0.0.0]/a.png",
-        "https://[1:2:3:4:5::1.2.3.4]/a.png",
+                         "https://255.255.255.255/a.png",                     "https://127.0.0.1.:443/a.png",
+        "https://127.1/a.png",                                     "https://4294967295/a.png",                   "https://0x7f.0.0.017/a.png",                        "https://1.2.3.4.org/a.png",
+        "https://999.999.999.a9/a.png",                            "https://a.0xg/a.png",                        "https://[::ffff:192.0.2.1]/a.png",                  "https://[::192.0.2.1]:8443/a.png",
+        "https://[64:ff9b::255.255.255.255]/a.png",                "https://[1:2:3:4:5:6:0.0.0.0]/a.png",        "https://[1:2:3:4:5::1.2.3.4]/a.png",
     }) |good| for (try Fixture.all(good)) |result| {
         errdefer std.debug.print("rejected {s}\n", .{good});
         try t.expectEqual(@as(?anyerror, null), result);
