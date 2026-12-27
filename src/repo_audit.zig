@@ -197,6 +197,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         }
         if (std.mem.eql(u8, name, "root.zig") or
             std.mem.eql(u8, name, "materials.zig") or
+            std.mem.startsWith(u8, name, "image_codec/") or
             std.mem.eql(u8, name, "fx.zig") or
             std.mem.startsWith(u8, name, "box_paint/") or
             std.mem.eql(u8, name, "grid_morph.zig") or
@@ -1239,6 +1240,7 @@ test "core Burin and burin_mesh cannot import each other" {
 
 test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {
     try std.testing.expectEqualStrings("zig build test-mesh", mapPathToTarget("src/mesh/packet.zig").?);
+    try std.testing.expectEqualStrings("zig build test", mapPathToTarget("src/image_codec/png.zig").?);
     try std.testing.expectEqualStrings("zig build mesh-parity", mapPathToTarget("hosts/web/burin_mesh.mjs").?);
     try std.testing.expectEqualStrings("zig build mesh-shaders", mapPathToTarget("shaders/mesh/mesh.hlsl").?);
     try std.testing.expectEqualStrings("zig build test", mapPathToTarget("src/box_paint/box_ring.zig").?);

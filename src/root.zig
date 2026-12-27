@@ -31,6 +31,7 @@ pub const ttf = @import("ttf.zig");
 pub const drag_drop = @import("drag_drop.zig");
 pub const atlas = @import("atlas.zig");
 pub const image_atlas = @import("image_atlas.zig");
+pub const image_codec = @import("image_codec/root.zig");
 pub const contracts = @import("contracts.zig");
 pub const scroll = @import("scroll.zig");
 pub const input = @import("input.zig");
@@ -120,6 +121,7 @@ test {
     _ = drag_drop;
     _ = atlas;
     _ = image_atlas;
+    _ = image_codec;
     _ = contracts;
     _ = scroll;
     _ = input;
