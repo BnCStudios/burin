@@ -6,6 +6,19 @@ Instead of spinning up a browser or GPU to test an interface, Burin runs the ent
 
 **[Browse demos and runnable examples](examples/README.md)** · [Live four-view demo](https://william-bncrocks.github.io/burin/) · [Etch viewers and input](examples/README.md#etch-compositor-and-transport) · [Preview one UI at different sizes](examples/README.md#browser-previews)
 
+## One file, every target
+
+Write an app once in a single Zig file. The build command picks where it runs.
+
+```sh
+zig build new-app -- apps/hello.zig        # write a portable app file
+zig build run-app -Dapp=apps/hello.zig     # open it in a native window
+zig build web-app -Dapp=apps/hello.zig     # write a website to zig-out/web-app
+zig build test-app -Dapp=apps/hello.zig    # check layout, clicks, contrast and motion
+```
+
+The file has no window, HTML or JavaScript code. See the [template guide](examples/templates/workspace.md).
+
 Try the [Zig authoring lab](examples/authoring/README.md) to compare poster designs, replay a layout failure, or get a tested example from the CLI.
 
 Use [native HTML forms](examples/native_forms.md) to render a labeled POST form from Zig and submit Draft or Send with JavaScript disabled.

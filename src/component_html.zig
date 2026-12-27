@@ -1,6 +1,7 @@
 const std = @import("std");
 const html = @import("html.zig");
 const ui = @import("components.zig");
+const split_compare = @import("split_compare.zig");
 const Writer = std.Io.Writer;
 const Text = []const u8;
 
@@ -190,6 +191,32 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
             },
             .audio => |aud| try audioNode(out, item, aud),
             .audio_deck => |deck| try audioDeckNode(out, item, deck),
+            .split_compare => |split| {
+                const at = split_compare.nearestStop(if (state) |s| s.splitPosition(split) else split.position);
+                try out.writeAll("<div class=\"column\"");
+                try item.attributeStyle(out);
+                try out.writeAll(" role=\"radiogroup\"");
+                try attribute(out, "aria-label", split.label);
+                try out.writeAll("><div data-burin-wipe>");
+                for (0..split_compare.stops) |i| {
+                    const stop = i * split_compare.step;
+                    try out.print("<input type=\"radio\" form=\"\" name=\"burin-split-{d}\" value=\"{d}\" aria-label=\"{d}% ", .{ split.id, stop, stop });
+                    try escape(out, split.before.label);
+                    try out.writeAll(if (stop == at) "\" checked>" else "\">");
+                }
+                for (split.plates()) |plate| {
+                    try out.writeAll("<div class=\"column\">");
+                    try nodes(out, plate.content, state, cursor);
+                    try out.writeAll("</div>");
+                }
+                try out.writeAll("<span></span></div><div class=\"row\" data-burin-wipe-labels>");
+                for (split.plates()) |plate| {
+                    try out.writeAll("<small>");
+                    try escape(out, plate.label);
+                    try out.writeAll("</small>");
+                }
+                try out.writeAll("</div></div>");
+            },
             .caption => |s| try element(out, item, "small", s),
             .card => |items| {
                 try out.writeAll("<article");
@@ -790,6 +817,10 @@ fn writeStylesheet(app: ui.App, out: *Writer, surface: bool) !void {
             try hoverDeclarations(out, entry[0], hover);
         }
     }
+    const compares = for (app.pages) |page| {
+        if (split_compare.uses(page.children)) break true;
+    } else split_compare.uses(app.panel);
+    if (compares) try split_compare.writeStyles(out, (app.tokens orelse ui.Tokens{}).accent);
     try checkboxLabel(app, out, null, .{});
     for (app.navigation) |l| try linkStyle(app, out, l, .{});
     for (app.pages, 0..) |page, index| {
@@ -833,6 +864,7 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
             .fragment => |f| try styles(app, out, f.children, cursor),
             .form => |form| try styles(app, out, form.children, cursor),
             .disclosure => |disclosure| try styles(app, out, disclosure.children, cursor),
+            .split_compare => |split| for (split.plates()) |plate| try styles(app, out, plate.content, cursor),
             else => {},
         }
     }
@@ -888,6 +920,7 @@ fn slideChoices(out: *Writer, key: Cursor, n: usize, children: []const ui.Node, 
             .fragment => |f| try slideChoices(out, key, n, f.children, cursor),
             .form => |form| try slideChoices(out, key, n, form.children, cursor),
             .disclosure => |disclosure| try slideChoices(out, key, n, disclosure.children, cursor),
+            .split_compare => |split| for (split.plates()) |plate| try slideChoices(out, key, n, plate.content, cursor),
             else => {},
         }
     }

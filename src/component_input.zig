@@ -6,6 +6,7 @@ const a11y = @import("a11y.zig");
 const shell = @import("shell.zig");
 const mobile = @import("mobile.zig");
 const control_lookup = @import("component_control.zig");
+const split_compare = @import("split_compare.zig");
 
 const Kind = enum { field, command };
 
@@ -45,7 +46,7 @@ const Controls = struct {
                 if (d.id != 0) self.add(d.id, .command);
                 if (d.id == 0 or self.state.isOpen(d)) self.walk(d.children);
             },
-            inline .link, .embed => |link| self.add(link.id, .command),
+            inline .link, .embed, .split_compare => |control| self.add(control.id, .command),
             inline .submit, .palette_button => |button| self.add(button.id, .command),
             else => {},
         };
@@ -83,6 +84,8 @@ pub const Input = struct {
     drag_contact: ?u32 = null,
     drag_page: usize = 0,
     drag_last_y: ?f32 = null,
+    /// Comparison that owns the pointer, or the touch contact, until release.
+    wipe: ?struct { id: u32, contact: ?u32 } = null,
 
     touch_x: f32 = 0,
     touch_y: f32 = 0,
@@ -151,12 +154,22 @@ pub const Input = struct {
         return null;
     }
 
+    /// Move the wipe of a comparison under a pointer. False for other controls.
+    fn wipeTo(self: *Input, id: u32, x: f32) !bool {
+        const item = self.surface.findById(id) orelse return false;
+        if (self.state.splitAt(self.app, id) == null) return false;
+        try self.state.setSplit(self.app, id, split_compare.percentAt(item.rect, x));
+        self.syncFocus();
+        return true;
+    }
+
     fn release(self: *Input, x: f32, y: f32, contact: ?u32) !ui.Effect {
         const down = self.press orelse return .none;
         if (down.touch != contact) return .none;
         self.press = null;
         const up = self.hit(x, y, contact) orelse return .none;
         if (!std.meta.eql(down, up)) return .none;
+        if (try self.wipeTo(up.id, x)) return .none;
         return self.activate(up.id);
     }
 
@@ -240,7 +253,12 @@ pub const Input = struct {
     pub fn desktop(self: *Input, event: shell.DesktopEvent) !ui.Effect {
         if (self.surface.component_width) |w| self.state.setViewportWidth(self.app, w);
         switch (event) {
-            .pointer_move => |p| self.pointer = .{ p.x, p.y },
+            .pointer_move => |p| {
+                self.pointer = .{ p.x, p.y };
+                if (self.wipe) |held| if (held.contact == null) {
+                    if (!try self.wipeTo(held.id, p.x)) self.wipe = null;
+                };
+            },
             .scroll_wheel => |s| if (self.scroll_state) |scrolls| {
                 if (scrolls.page != self.state.page) return .none;
                 const moved = if (s.node_id != 0 and scrolls.get(s.node_id) != null)
@@ -256,20 +274,41 @@ pub const Input = struct {
             .pointer_down => |p| if (p.button == 0) {
                 self.pointer = .{ p.x, p.y };
                 self.press = self.hit(p.x, p.y, null);
+                self.wipe = null;
+                if (self.press) |down| if (try self.wipeTo(down.id, p.x)) {
+                    self.press = null;
+                    self.wipe = .{ .id = down.id, .contact = null };
+                };
             },
             .pointer_up => |p| if (p.button == 0) {
                 self.pointer = .{ p.x, p.y };
+                if (self.wipe) |held| if (held.contact == null) {
+                    self.wipe = null;
+                    _ = try self.wipeTo(held.id, p.x);
+                    return .none;
+                };
                 return self.release(p.x, p.y, null);
             },
             .tab_key => |key| self.tab(key.shift),
             .text_input, .ime_commit, .clipboard_paste => |bytes| return self.edit(bytes),
             .backspace => return self.edit(null),
-            .key_chord => |key| if (key.key == .backspace and key.mods == 0) return self.edit(null),
+            .key_chord => |key| if (key.mods == 0) {
+                if (key.key == .backspace) return self.edit(null);
+                if (self.state.splitAt(self.app, self.state.focus)) |at| try self.state.setSplit(self.app, self.state.focus, switch (key.key) {
+                    .arrow_left => split_compare.nudge(at, false),
+                    .arrow_right => split_compare.nudge(at, true),
+                    .home => 0,
+                    .end => 100,
+                    else => return .none,
+                });
+            },
             .focus_changed => |change| if (!change.focused) {
                 self.press = null;
+                self.wipe = null;
             },
             .resize, .close_requested => {
                 self.press = null;
+                self.wipe = null;
                 self.pointer = null;
             },
             else => {},
@@ -285,6 +324,7 @@ pub const Input = struct {
         if (!device.shouldTick()) {
             self.drag_contact = null;
             self.press = null;
+            self.wipe = null;
             return .none;
         }
         // A move can allocate a new slot after lifecycle cleanup.
@@ -304,6 +344,11 @@ pub const Input = struct {
         const phase: mobile.TouchPhase = @fromBackingInt(@intCast(point.phase));
         const x = point.logical_x;
         const y = point.logical_y;
+        if (self.wipe) |held| if (held.contact == point.touch_id) {
+            if (phase == .ended or phase == .cancelled) self.wipe = null;
+            if (phase != .cancelled) _ = try self.wipeTo(held.id, x);
+            return .none;
+        };
         if (phase == .began) {
             if (device.active_touch_count == 1) {
                 self.drag_contact = point.touch_id;
@@ -315,6 +360,15 @@ pub const Input = struct {
             }
             return .none;
         }
+        // A sideways drag belongs to the comparison, any other one to the page.
+        if (self.press) |down| if (phase == .moved and self.drag_last_y == null and down.touch == point.touch_id and
+            @abs(x - self.touch_x) > @max(drag_threshold, @abs(y - self.touch_y)) and try self.wipeTo(down.id, x))
+        {
+            self.press = null;
+            self.drag_contact = null;
+            self.wipe = .{ .id = down.id, .contact = point.touch_id };
+            return .none;
+        };
         if (self.drag_contact == point.touch_id) {
             if (phase == .cancelled or phase == .ended) self.drag_contact = null;
             if (self.scroll_state) |scrolls| {

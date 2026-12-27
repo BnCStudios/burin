@@ -144,6 +144,9 @@ pub const AudioDeck = struct {
         if (self.target_lufs_tenth) |v| if (v < -1200 or v > 0) return error.InvalidAudioMetadata;
     }
 };
+/// Two plates and a wipe between them, for visual A/B comparisons.
+pub const SplitCompare = split_compare.SplitCompare;
+const split_compare = @import("split_compare.zig");
 /// Ordinary push control that opens the command palette. Place and style it
 /// anywhere, any number of times. Requires App.commands and cannot itself be
 /// a command target. Apps without one keep keyboard access to the palette.
@@ -236,6 +239,7 @@ pub const Node = union(enum) {
     figure: Figure,
     audio: Audio,
     audio_deck: AudioDeck,
+    split_compare: SplitCompare,
     palette_button: PaletteButton,
     embed: Embed,
     action: Action,
@@ -626,7 +630,7 @@ pub fn nodeRole(node: Node) Role {
         .divider, .image, .figure, .audio => .text,
         .audio_deck => .card,
         .palette_button, .action => .submit,
-        .list, .fragment, .embed => .column,
+        .list, .fragment, .embed, .split_compare => .column,
         .list_row => .row,
         inline else => |_, tag| @field(Role, @tagName(tag)),
     };
@@ -954,7 +958,8 @@ const Check = struct {
                     if (d.id != 0 and !self.ids.add(d.id)) return error.InvalidId;
                     try self.walkIds(d.children);
                 },
-                inline .link, .textarea, .input, .select, .checkbox, .submit, .palette_button, .embed, .action => |c| {
+                // Plates hold no IDs of their own.
+                inline .link, .textarea, .input, .select, .checkbox, .submit, .palette_button, .embed, .action, .split_compare => |c| {
                     if (!self.ids.add(c.id)) return error.InvalidId;
                 },
                 .heading, .title, .text, .caption, .alert, .status, .badge, .divider, .hidden, .image, .figure, .audio, .audio_deck => {},
@@ -1000,6 +1005,18 @@ const Check = struct {
             },
             .audio => |aud| try aud.check(),
             .audio_deck => |deck| try deck.check(),
+            .split_compare => |split| {
+                try self.add(split.id, split.label);
+                // The wipe shares the bounded edit entries.
+                self.fields += 1;
+                if (self.fields > max_fields) return error.TooManyFields;
+                for (split.plates()) |plate| {
+                    try name(plate.label);
+                    try self.walk(plate.content, depth + 1, scope);
+                }
+                // After the walk, which rejects endless wrapper chains.
+                try split.check();
+            },
             .fragment => |f| {
                 try validateFragment(f.id);
                 var body = scope;
@@ -1393,6 +1410,21 @@ pub const State = struct {
         const hit = self.locate(app, id, self.viewport_width) orelse return null;
         return if (hit.gated) !hit.closed else null;
     }
+    /// Wipe of a comparison in percent from the left.
+    pub fn splitPosition(self: *const State, split: SplitCompare) u8 {
+        return std.fmt.parseInt(u8, self.edited(split.id) orelse return split.position, 10) catch split.position;
+    }
+    /// Null unless the current projection contains this comparison.
+    pub fn splitAt(self: *const State, app: App, id: u32) ?u8 {
+        const hit = self.visible(app, id) orelse return null;
+        return if (hit.node == .split_compare) self.splitPosition(hit.node.split_compare) else null;
+    }
+    pub fn setSplit(self: *State, app: App, id: u32, percent: u8) !void {
+        if (self.splitAt(app, id) == null) return error.UnknownControl;
+        if (percent > 100) return error.InvalidPosition;
+        var text: [3]u8 = undefined;
+        try self.store(id, std.fmt.bufPrint(&text, "{d}", .{percent}) catch unreachable);
+    }
     // Controls inside a closed identified disclosure are absent.
     fn lookup(self: *const State, app: App, id: u32, width: ?f32) ?Control {
         const hit = self.locate(app, id, width) orelse return null;
@@ -1532,6 +1564,12 @@ pub const State = struct {
             },
             .disclosure => |d| {
                 try self.store(id, if (self.isOpen(d)) "" else "open");
+                return .none;
+            },
+            // Without a pointer position, show an even split and then each plate.
+            .split_compare => |split| {
+                const at = self.splitPosition(split);
+                try self.setSplit(app, id, if (at < 50) 50 else if (at < 100) 100 else 0);
                 return .none;
             },
             .submit => |b| {

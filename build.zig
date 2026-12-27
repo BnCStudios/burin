@@ -620,6 +620,9 @@ pub fn build(b: *std.Build) void {
         componentModule(b, b.path("examples/tasks.zig"), "tests/components_session_etch.zig", b.graph.host, optimize),
         componentModule(b, b.path("examples/tasks.zig"), "tests/filtered_rows.zig", b.graph.host, optimize),
         componentModule(b, b.path("tests/components_empty_select.zig"), "tests/empty_select.zig", b.graph.host, optimize),
+        b.createModule(.{ .root_source_file = b.path("src/split_compare.zig"), .target = b.graph.host, .optimize = optimize }),
+        b.createModule(.{ .root_source_file = b.path("src/host.zig"), .target = b.graph.host, .optimize = optimize }),
+        b.createModule(.{ .root_source_file = b.path("scripts/new_app.zig"), .target = b.graph.host, .optimize = optimize }),
     }) |m| {
         tests_ui.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
@@ -668,6 +671,8 @@ pub fn build(b: *std.Build) void {
         const install_page = b.addInstallFileWithDir(page, .{ .custom = "web/studies" }, name);
         study_step.dependOn(&install_page.step);
     }
+
+    addAppSteps(b, target, optimize);
 
     const run_step = b.step("run", "Run the headless Burin demo");
     const run_cmd = b.addRunArtifact(exe);
@@ -2219,6 +2224,61 @@ pub fn installInstanceHeader(artifact: *std.Build.Step.Compile, burin_dep: *std.
     artifact.installHeader(burin_dep.path("include/burin_instance.h"), "burin_instance.h");
 }
 
+/// One portable file, chosen with -Dapp, and the build step picks where it runs.
+fn addAppSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const source = b.option([]const u8, "app", "Portable app file for run-app, web-app, test-app and build-app") orelse "examples/templates/workspace.zig";
+    const assets = b.option([]const u8, "app-assets", "Directory with the images and fonts that -Dapp shows");
+    const app = appPath(b, source);
+
+    const native = appHost(b, app, std.fs.path.stem(source), target, optimize);
+    const run = b.addRunArtifact(native);
+    run.stdio = .inherit;
+    if (assets) |dir| {
+        run.addArg("--assets");
+        run.addDirectoryArg(appPath(b, dir));
+    }
+    b.step("run-app", "Open -Dapp in a native window").dependOn(&run.step);
+    b.step("build-app", "Install the native -Dapp for -Dtarget in zig-out/bin").dependOn(&b.addInstallArtifact(native, .{}).step);
+
+    const site = b.addWriteFiles();
+    // Assets can sit beside the app, whose source is not part of the site.
+    if (assets) |dir| _ = site.addCopyDirectory(appPath(b, dir), "", .{ .exclude_extensions = &.{".zig"} });
+    _ = site.addCopyDirectory(componentSite(b, source, "./", optimize), "", .{});
+    b.step("web-app", "Write -Dapp as a website with client Wasm to zig-out/web-app")
+        .dependOn(&b.addInstallDirectory(.{ .source_dir = site.getDirectory(), .install_dir = .{ .custom = "web-app" }, .install_subdir = "" }).step);
+
+    const test_step = b.step("test-app", "Check layout, clicks, contrast and motion of -Dapp without a window");
+    const screens = b.addRunArtifact(componentScreens(b, app, source, optimize));
+    test_step.dependOn(&screens.step);
+    const checks = b.addRunArtifact(appHost(b, app, "check-app", b.graph.host, optimize));
+    checks.addArg("--check");
+    test_step.dependOn(&checks.step);
+
+    const scaffold = b.createModule(.{ .root_source_file = b.path("scripts/new_app.zig"), .target = b.graph.host, .optimize = optimize });
+    const create = b.addRunArtifact(b.addExecutable(.{ .name = "new-app", .root_module = scaffold }));
+    create.setCwd(b.path("."));
+    create.stdio = .inherit;
+    create.addFileArg(b.path("examples/templates/workspace.zig"));
+    create.addPassthruArgs();
+    b.step("new-app", "Write a new portable app file (-- PATH.zig)").dependOn(&create.step);
+}
+
+/// Apps may live outside this checkout.
+fn appPath(b: *std.Build, path: []const u8) std.Build.LazyPath {
+    return if (std.fs.path.isAbsolute(path)) .{ .cwd_relative = path } else b.path(path);
+}
+
+/// The desktop program of an app. It draws on the CPU, so it is always optimized.
+fn appHost(b: *std.Build, app: std.Build.LazyPath, name: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const linux = target.result.os.tag == .linux;
+    var query = target.query;
+    // Linux loads libX11 through libc, which the default musl target links statically.
+    if (linux and query.abi == null and target.result.abi.isMusl()) query.abi = .gnu;
+    const m = componentModule(b, app, "scripts/app_host.zig", b.resolveTargetQuery(query), if (optimize == .debug) .ReleaseSafe else optimize);
+    if (linux) m.link_libc = true;
+    return b.addExecutable(.{ .name = name, .root_module = m, .linkage = if (linux) .dynamic else null });
+}
+
 fn componentScreens(b: *std.Build, source: std.Build.LazyPath, name: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
     const m = componentModule(b, source, "examples/component_screens.zig", b.graph.host, optimize);
     const opts = b.addOptions();
@@ -2242,7 +2302,7 @@ fn componentModule(b: *std.Build, source: std.Build.LazyPath, entry: []const u8,
 
 /// Pages, styles, router and Wasm of an app in one directory, as `navigation` installs them.
 fn componentSite(b: *std.Build, source: []const u8, base: []const u8, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
-    const app = b.path(source);
+    const app = appPath(b, source);
     const views = b.addExecutable(.{ .name = "views", .root_module = componentModule(b, app, "src/component_wasm.zig", b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }), .ReleaseSmall) });
     views.entry = .disabled;
     views.rdynamic = true;
