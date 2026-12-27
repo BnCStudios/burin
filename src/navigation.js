@@ -1198,6 +1198,7 @@
     status.setAttribute("role", "status");
     status.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
     const timers = new WeakMap();
+    let announced = null;
     async function copy(button) {
         const text = button.dataset.burinCopy;
         try {
@@ -1211,9 +1212,11 @@
         relabel(button, true);
         if (!status.isConnected) document.body.append(status);
         status.textContent = button.dataset.burinActiveLabel;
+        announced = button;
         timers.set(button, setTimeout(() => {
             relabel(button, false);
-            status.textContent = "";
+            // Another button may have announced its copy since.
+            if (announced === button) status.textContent = "";
         }, 2000));
     }
     function copySelection(button, text) {
@@ -1274,9 +1277,11 @@
     document.addEventListener("keydown", event => {
         // A dialog above the page handles its own Escape.
         if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.target.closest?.("dialog[open]")) return;
-        // An open overlay can be hidden at this width. It keeps its state, and the key goes to the one on show.
+        // An open overlay can be hidden at this width or in a slide that does not show.
+        // It keeps its state, and the key goes to the one on show.
+        const onShow = box => box?.getClientRects().length && getComputedStyle(box).visibility === "visible";
         const details = Array.from(document.querySelectorAll("details[data-burin-overlay][open]"))
-            .filter(node => isOpen(node) && node.querySelector(":scope > [data-burin-box]")?.getClientRects().length).at(-1);
+            .filter(node => isOpen(node) && onShow(node.querySelector(":scope > [data-burin-box]"))).at(-1);
         if (!details) return;
         event.preventDefault();
         close(details);

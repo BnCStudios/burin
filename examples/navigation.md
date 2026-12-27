@@ -288,7 +288,8 @@ The server handles POST requests, validates submitted values and persists change
 
 The same options set the page's `icon`, `color_scheme` and opaque `theme_color`.
 An app module can export them for its generated site. The build writes the
-stylesheet to the path in `.styles.linked`.
+stylesheet to the path in `.styles.linked`. It refuses a path that a page needs
+or that lies in `_burin/` with `error.StylesheetCollision`.
 
 ```zig
 pub const document_options: ui.web.DocumentOptions = .{

@@ -15,7 +15,7 @@ pub const Styles = union(enum) {
     embedded,
 };
 
-const shared_styles = "/_burin/components.css";
+const shared_styles = ui.default_stylesheet;
 
 /// Order matters: a browser prefers the first of two.
 pub const ColorScheme = enum {

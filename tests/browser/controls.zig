@@ -179,6 +179,18 @@ fn copying(browser: *loupe.Browser, url: []const u8) !void {
         try tab.clickAnyway("id(3)");
         try tab.run("settled()", .{});
         try tab.is("written.length === 3 && id(3).disabled && id(3).textContent === 'Copy never'", .{});
+        // Two copies share the announcement. The first one's end leaves the second's alone.
+        try tab.run("() => { Object.assign(id(2).dataset, { burinLabel: 'Copy plain', burinActiveLabel: 'Plain copied' }); }", .{});
+        try tab.click("id(1)");
+        try tab.until("one('[role=status]').textContent === 'Copied'", .{});
+        try tab.run("skipTime(1500)", .{});
+        try tab.click("id(2)");
+        try tab.until("one('[role=status]').textContent === 'Plain copied'", .{});
+        try tab.run("skipTime(1000)", .{});
+        try tab.until("id(1).textContent === 'Copy key'", .{});
+        try tab.is("id(2).textContent === 'Plain copied' && one('[role=status]').textContent === 'Plain copied'", .{});
+        try tab.run("skipTime(1000)", .{});
+        try tab.until("id(2).textContent === 'Copy plain' && one('[role=status]').textContent === ''", .{});
         try tab.noErrors();
     }
     {
@@ -302,6 +314,15 @@ fn hiddenOverlay(tab: *Tab, url: []const u8) !void {
     try tab.press("Escape");
     try tab.until("!" ++ wide ++ ".open", .{});
     try tab.is("window.kept === false", .{});
+    // A slide that does not show has its size and only lacks visibility.
+    try tab.run("() => { const twin = " ++ wide ++ ".cloneNode(true); one('summary', twin).dataset.burinId = 42; twin.open = true; twin.style.visibility = 'hidden'; " ++ wide ++ ".after(twin); }", .{});
+    try tab.click("id(41)");
+    try tab.until("shown(one('[data-burin-box]', " ++ wide ++ "))", .{});
+    try tab.is("one('[data-burin-box]', id(42).parentElement).getClientRects().length === 1", .{});
+    try tab.press("Escape");
+    try tab.until("!" ++ wide ++ ".open", .{});
+    try tab.press("Escape");
+    try tab.is("window.kept === true && id(42).parentElement.open", .{});
 }
 
 fn withoutScripts(browser: *loupe.Browser, url: []const u8) !void {

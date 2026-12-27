@@ -788,24 +788,71 @@ fn authority(text: Text) !void {
         // Browsers encode an international name themselves.
         for (label) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch < 0x80) return error.InvalidPath;
     }
+    try ip4(host);
 }
-/// Eight groups of hex digits, or fewer around one double colon.
+/// Browsers read a host as an IPv4 address when its last label is a number.
+/// It has up to four parts, and the last one fills the bytes that remain.
+fn ip4(host: Text) !void {
+    var labels = std.mem.splitBackwardsScalar(u8, host, '.');
+    const last = labels.first();
+    const decimal = for (last) |ch| {
+        if (!std.ascii.isDigit(ch)) break false;
+    } else true;
+    if (!decimal and ipNumber(last) == null) return;
+    var parts = std.mem.splitScalar(u8, host, '.');
+    var bytes: u6 = 4;
+    while (parts.next()) |part| : (bytes -= 1) {
+        if (bytes == 0) return error.InvalidPath;
+        const value = ipNumber(part) orelse return error.InvalidPath;
+        const bits = if (parts.peek() == null) 8 * bytes else 8;
+        if (value >> bits != 0) return error.InvalidPath;
+    }
+}
+/// A leading 0x marks a hexadecimal number and any other leading 0 an octal one.
+fn ipNumber(text: Text) ?u64 {
+    const base: u8, const digits = if (std.ascii.startsWithIgnoreCase(text, "0x"))
+        .{ 16, text[2..] }
+    else if (std.mem.startsWith(u8, text, "0"))
+        .{ 8, text[1..] }
+    else
+        .{ 10, text };
+    var value: u64 = 0;
+    for (digits) |ch| value = value *| base +| (std.fmt.charToDigit(ch, base) catch return null);
+    return value;
+}
+/// Eight groups of hex digits, or fewer around one double colon. A dotted
+/// IPv4 address can stand for the last two groups.
 fn ip6(text: Text) !void {
     const gap = std.mem.find(u8, text, "::") orelse {
-        if (try hexGroups(text) != 8) return error.InvalidPath;
+        if (try hexGroups(text, true) != 8) return error.InvalidPath;
         return;
     };
-    if (try hexGroups(text[0..gap]) + try hexGroups(text[gap + 2 ..]) > 7) return error.InvalidPath;
+    if (try hexGroups(text[0..gap], false) + try hexGroups(text[gap + 2 ..], true) > 7) return error.InvalidPath;
 }
-fn hexGroups(text: Text) !usize {
+fn hexGroups(text: Text, is_end: bool) !usize {
     if (text.len == 0) return 0;
     var count: usize = 0;
     var groups = std.mem.splitScalar(u8, text, ':');
     while (groups.next()) |group| : (count += 1) {
+        if (is_end and groups.peek() == null and std.mem.findScalar(u8, group, '.') != null) {
+            try dottedQuad(group);
+            return count + 2;
+        }
         if (group.len == 0 or group.len > 4) return error.InvalidPath;
         for (group) |ch| if (!isHexDigit(ch)) return error.InvalidPath;
     }
     return count;
+}
+/// Inside an IPv6 address browsers take four plain decimal bytes only.
+fn dottedQuad(text: Text) !void {
+    var count: usize = 0;
+    var parts = std.mem.splitScalar(u8, text, '.');
+    while (parts.next()) |part| : (count += 1) {
+        if (part.len == 0 or (part.len > 1 and part[0] == '0')) return error.InvalidPath;
+        for (part) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidPath;
+        _ = std.fmt.parseInt(u8, part, 10) catch return error.InvalidPath;
+    }
+    if (count != 4) return error.InvalidPath;
 }
 fn port(digits: Text) !void {
     if (digits.len == 0) return error.InvalidPath;
@@ -1257,6 +1304,9 @@ const Check = struct {
     }
 };
 
+/// Where documents link their stylesheet unless an app chooses another path.
+pub const default_stylesheet = "/_burin/components.css";
+
 /// Preserve route case for navigation, but never write two pages to the
 /// same file when deploying the static fallback on case-insensitive hosts.
 pub fn staticName(path: Text) Text {
@@ -1268,13 +1318,25 @@ pub fn validateStatic(app: App) !void {
     for (app.pages, 0..) |page, i| {
         const output = staticName(page.path);
         if (!std.mem.endsWith(u8, output, ".html") or std.ascii.startsWithIgnoreCase(output, "_burin/")) return error.ExpectedStaticHtmlPath;
-        for (app.pages[0..i]) |prior| {
-            const other = staticName(prior.path);
-            const n = @min(other.len, output.len);
-            if (!std.ascii.eqlIgnoreCase(other[0..n], output[0..n])) continue;
-            if (other.len == output.len or (if (other.len > n) other[n] else output[n]) == '/') return error.DuplicatePage;
-        }
+        for (app.pages[0..i]) |prior| if (outputsCollide(staticName(prior.path), output)) return error.DuplicatePage;
     }
+}
+/// Whether two files of a site cannot exist together: both have one name, or
+/// one needs a directory where the other is a file. Some systems ignore case.
+fn outputsCollide(a: Text, b: Text) bool {
+    const n = @min(a.len, b.len);
+    if (!std.ascii.eqlIgnoreCase(a[0..n], b[0..n])) return false;
+    return a.len == b.len or (if (a.len > n) a[n] else b[n]) == '/';
+}
+/// Check where a static site puts its linked stylesheet. No page may need that
+/// file, and `_burin/` holds only Burin's own files.
+pub fn validateStaticStylesheet(app: App, path: Text) !void {
+    try local(path);
+    if (path[path.len - 1] == '/') return error.InvalidPath;
+    if (std.mem.eql(u8, path, default_stylesheet)) return;
+    const output = path[1..];
+    if (outputsCollide(output, "_burin")) return error.StylesheetCollision;
+    for (app.pages) |page| if (outputsCollide(staticName(page.path), output)) return error.StylesheetCollision;
 }
 
 pub fn validate(app: App) !void {
@@ -3052,16 +3114,31 @@ test "an https:// address of media or metadata needs a well-formed host and a fi
         "https://[a.org]/a.png", "https://::1/a.png",    "https://[fe80::1%eth0]/a.png", "https://" ++ long ++ ".org/a.png",
     };
     const bad_ip = [_]Text{ "https://[1:2:3:4:5:6:7]/a.png", "https://[1:2:3:4:5:6:7:8:9]/a.png", "https://[1::2::3]/a.png", "https://[:::]/a.png", "https://[1:2:3:4::5:6:7:8]/a.png", "https://[12345::]/a.png", "https://[:1]/a.png" };
+    const bad_number = [_]Text{
+        "https://999.999.999.999/a.png",      "https://256.0.0.1/a.png", "https://1.2.3.256/a.png", "https://1.2.3.4.5/a.png",   "https://1.2.65536/a.png",
+        "https://4294967296/a.png",           "https://1.2.3.08/a.png",  "https://a.org.1/a.png",   "https://1.2.3.0x100/a.png", "https://999.999.999.999.:443/a.png",
+        "https://99999999999999999999/a.png",
+    };
+    const bad_mapped = [_]Text{
+        "https://[::ffff:192.0.2.256]/a.png", "https://[::ffff:192.0.2]/a.png",        "https://[::ffff:192.0.2.1.1]/a.png",   "https://[::ffff:192.0.2.01]/a.png",
+        "https://[::ffff:192.0..1]/a.png",    "https://[::ffff:192.0.2.+1]/a.png",     "https://[::ffff:192.0.2.1:1]/a.png",   "https://[192.0.2.1::]/a.png",
+        "https://[192.0.2.1]/a.png",          "https://[1:2:3:4:5:6:7:1.2.3.4]/a.png", "https://[1:2:3:4:5:6::1.2.3.4]/a.png",
+    };
     const bad_port = [_]Text{ "https://a.org:/a.png", "https://a.org:x/a.png", "https://a.org:+1/a.png", "https://a.org:65536/a.png", "https://[::1]:/a.png" };
     const bad_path = [_]Text{ "https://a.org/a\\b.png", "https://a.org/a%2.png", "https://a.org/a%zz.png", "https://a.org/a.png%", "https://a.org/\x7f.png" };
-    for (no_host ++ no_file ++ bad_host ++ bad_ip ++ bad_port ++ bad_path) |bad| for (try Fixture.all(bad)) |result| {
+    for (no_host ++ no_file ++ bad_host ++ bad_ip ++ bad_number ++ bad_mapped ++ bad_port ++ bad_path) |bad| for (try Fixture.all(bad)) |result| {
         errdefer std.debug.print("accepted {s}\n", .{bad});
         try t.expectEqual(@as(?anyerror, error.InvalidPath), result);
     };
     for ([_]Text{
-        "https://localhost/a.png", "https://a.org./a.png",                   "https://a-b.my_cdn.org:8443/a.png",                 "https://a.org?id=1",
-        "https://127.0.0.1/a.png", "https://[2001:db8::1]/a.png",            "https://[::1]:8443/a.png",                          "https://[1:2:3:4:5:6:7:8]/a.png",
-        "https://[fe80::]/a.png",  "https://b\u{fc}cher.example/\u{fc}.png", "https://a.org/a%20b.png?u=https://b.org/x@y:z#t=1", "https://" ++ long[1..] ++ ".org/a.png",
+        "https://localhost/a.png",            "https://a.org./a.png",                   "https://a-b.my_cdn.org:8443/a.png",                 "https://a.org?id=1",
+        "https://127.0.0.1/a.png",            "https://[2001:db8::1]/a.png",            "https://[::1]:8443/a.png",                          "https://[1:2:3:4:5:6:7:8]/a.png",
+        "https://[fe80::]/a.png",             "https://b\u{fc}cher.example/\u{fc}.png", "https://a.org/a%20b.png?u=https://b.org/x@y:z#t=1", "https://" ++ long[1..] ++ ".org/a.png",
+        // Browsers read every one of these as an IPv4 address or as a name.
+        "https://255.255.255.255/a.png",      "https://127.0.0.1.:443/a.png",           "https://127.1/a.png",                               "https://4294967295/a.png",
+        "https://0x7f.0.0.017/a.png",         "https://1.2.3.4.org/a.png",              "https://999.999.999.a9/a.png",                      "https://a.0xg/a.png",
+        "https://[::ffff:192.0.2.1]/a.png",   "https://[::192.0.2.1]:8443/a.png",       "https://[64:ff9b::255.255.255.255]/a.png",          "https://[1:2:3:4:5:6:0.0.0.0]/a.png",
+        "https://[1:2:3:4:5::1.2.3.4]/a.png",
     }) |good| for (try Fixture.all(good)) |result| {
         errdefer std.debug.print("rejected {s}\n", .{good});
         try t.expectEqual(@as(?anyerror, null), result);

@@ -60,6 +60,12 @@ pub fn main(init: std.process.Init) !void {
 /// Writes every page, their stylesheet and the host scripts below `dir`.
 fn generate(alloc: Allocator, io: std.Io, dir: std.Io.Dir, portable: bool, site_options: ui.web.DocumentOptions) !void {
     var options = site_options;
+    const css_path = switch (options.styles) {
+        .linked => |path| path,
+        .embedded => ui.default_stylesheet,
+    };
+    // Before the first file, so that a refused site leaves nothing behind.
+    try ui.validateStaticStylesheet(app, css_path);
     var surface = ui.usesSurface(app.panel);
     const panel_audio = usesAudio(app.panel);
     var site_uses_audio = panel_audio;
@@ -96,11 +102,7 @@ fn generate(alloc: Allocator, io: std.Io, dir: std.Io.Dir, portable: bool, site_
     var css: std.Io.Writer.Allocating = .init(alloc);
     defer css.deinit();
     try ui.web.stylesheet(app, &css.writer);
-    // The pages link this path, which `documentWithOptions` has checked.
-    const css_name = switch (options.styles) {
-        .linked => |path| path[1..],
-        .embedded => "_burin/components.css",
-    };
+    const css_name = css_path[1..];
     const styles = if (portable) try rebaseFonts(alloc, css.written(), try rootFrom(alloc, css_name)) else css.written();
     try save(io, dir, css_name, styles);
     if (surface) {
@@ -125,6 +127,8 @@ test "pages link the stylesheet where the site has it, and fonts resolve from th
         .{ .styles = (ui.web.DocumentOptions{}).styles, .file = default_name, .font = "./../fonts/fixture.woff2" },
         .{ .styles = .{ .linked = "/assets/site.css" }, .file = "assets/site.css", .font = "./../fonts/fixture.woff2" },
         .{ .styles = .{ .linked = "/assets/css/site.css" }, .file = "assets/css/site.css", .font = "./../../fonts/fixture.woff2" },
+        // Beside a page, and named almost like one.
+        .{ .styles = .{ .linked = "/nested/page.html.css" }, .file = "nested/page.html.css", .font = "./../fonts/fixture.woff2" },
         .{ .styles = .{ .linked = "/site.css" }, .file = "site.css", .font = "./fonts/fixture.woff2" },
     }) |case| for ([_]bool{ false, true }) |portable| {
         var tmp = t.tmpDir(.{});
@@ -140,6 +144,23 @@ test "pages link the stylesheet where the site has it, and fonts resolve from th
             try t.expect(std.mem.find(u8, html, link) != null);
         }
     };
+    // A path that a page, a script or the Wasm needs is refused before any output.
+    for ([_][]const u8{
+        "/index.html", "/INDEX.html",           "/nested/page.html",  "/nested",                "/plain.html/site.css",
+        "/_burin",     "/_burin/surface-v1.js", "/_burin/views.wasm", "/_BURIN/components.css", "/_burin/components.css/a.css",
+    }) |path| {
+        errdefer std.debug.print("accepted {s}\n", .{path});
+        var tmp = t.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try t.expectError(error.StylesheetCollision, generate(alloc, t.io, tmp.dir, false, .{ .navigation = true, .styles = .{ .linked = path } }));
+        var files = tmp.dir.iterate();
+        try t.expectEqual(null, try files.next(t.io));
+    }
+    for ([_][]const u8{ "/", "/assets/", "site.css", "/../site.css" }) |path| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try t.expectError(error.InvalidPath, generate(alloc, t.io, tmp.dir, false, .{ .navigation = true, .styles = .{ .linked = path } }));
+    }
     // Styles inside a page resolve from the page itself.
     for ([_]bool{ false, true }) |portable| {
         var tmp = t.tmpDir(.{});
