@@ -23,6 +23,8 @@ pub fn navigationAsset(path: []const u8) ?Asset {
 pub const Document = struct {
     title: []const u8,
     stylesheet: ?[]const u8 = null,
+    manifest: ?[]const u8 = null,
+    module_scripts: []const []const u8 = &.{},
     navigation: bool = false,
     fragments: bool = false,
     /// Host script for embedded pages and browser actions.
@@ -43,6 +45,11 @@ pub const Document = struct {
         );
         try escape(out, self.title);
         try out.writeAll("</title>");
+        if (self.manifest) |href| {
+            try out.writeAll("<link rel=\"agent-manifest\"");
+            try attribute(out, "href", href);
+            try out.writeAll(">");
+        }
         if (self.stylesheet) |href| {
             try out.writeAll("<link rel=\"stylesheet\"");
             try attribute(out, "href", href);
@@ -53,6 +60,11 @@ pub const Document = struct {
         if (self.fragments) try out.writeAll("<script defer src=\"" ++ fragments_path ++ "\"></script>");
         if (self.surface) try out.writeAll("<script defer src=\"" ++ surface_path ++ "\"></script>");
         if (self.audio) try out.writeAll("<script defer src=\"" ++ audio_path ++ "\"></script>");
+        for (self.module_scripts) |src| {
+            try out.writeAll("<script type=\"module\"");
+            try attribute(out, "src", src);
+            try out.writeAll("></script>");
+        }
     }
 
     pub fn openBody(_: Document, out: *Writer) !void {

@@ -54,6 +54,12 @@ pub const DocumentOptions = struct {
     color_scheme: ?ColorScheme = null,
     /// Color for the browser's own bars, as an opaque 0xRRGGBBAA.
     theme_color: ?u32 = null,
+    /// Optional override for the stylesheet href (allows relative paths like "./_burin/components.css").
+    stylesheet_href: ?Text = null,
+    /// Optional `<link rel="agent-manifest" href="...">`.
+    manifest_href: ?Text = null,
+    /// Optional `<script type="module" src="...">` entries.
+    module_scripts: []const Text = &.{},
 
     /// Fails before any output.
     fn check(self: DocumentOptions) !void {
@@ -108,12 +114,14 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         .audio = options.audio,
         // A visit or fragment can bring a button to a page that had none.
         .controls = usesControls(app),
-        .stylesheet = if (shared) shared_styles else null,
+        .stylesheet = options.stylesheet_href orelse (if (shared) shared_styles else null),
+        .manifest = options.manifest_href,
+        .module_scripts = options.module_scripts,
     };
     try doc.openHead(out);
     try options.head(out);
     // The marker lets a client update find a stylesheet at another address.
-    if (!shared) if (linked) |path| {
+    if (options.stylesheet_href == null and !shared) if (linked) |path| {
         try out.writeAll("<link rel=\"stylesheet\" data-burin-styles");
         try attribute(out, "href", path);
         try out.writeAll(">");
