@@ -36,7 +36,7 @@ for (const file of files) {
     const body = decoder.decode(bytes(app.body_ptr(), len));
     const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));
     const root = "./" + "../".repeat(name.split("/").length - 1);
-    const rebased = body.replace(/ (href|action|src)="\/([^"]*)"/g,
+    const rebased = body.replace(/ (href|action|src|poster)="\/([^"]*)"/g,
         (_, attr, rest) => ' ' + attr + '="' + root + (/^(\?|$)/.test(rest) ? "index.html" : "") + rest + '"');
     const escaped = title.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");

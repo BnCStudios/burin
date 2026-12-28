@@ -194,6 +194,7 @@ jobs:
           zig build verify-wasm -Dcomponent-app=examples/visibility.zig -Dsluice=false -j2
           zig build verify-wasm -Dcomponent-app=examples/slides.zig -Dsluice=false -j2
           zig build verify-wasm -Dcomponent-app=examples/surface.zig -Dsluice=false -j2
+          zig build verify-wasm -Dcomponent-app=tests/controls_routed_site.zig -Dsluice=false -j2
           zig build navigation verify-wasm -Dcomponent-app=examples/tasks.zig -Dout-dir=tasks -Doptimize=ReleaseSmall -Dsluice=false -j2
           zig build navigation verify-wasm -Dcomponent-app=tests/session_disclosures.zig -Dout-dir=disclosures -Doptimize=ReleaseSmall -Dsluice=false -j2
           node tests/session_post.mjs zig-out/disclosures/_burin/views.wasm
