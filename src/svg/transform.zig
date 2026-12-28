@@ -52,6 +52,20 @@ pub const Matrix = struct {
         };
     }
 
+    /// The most this lengthens anything: its larger singular value. Infinite or
+    /// NaN if the matrix is, or if it does not fit.
+    pub fn largestScale(self: Matrix) f32 {
+        const a: f64 = self.a;
+        const b: f64 = self.b;
+        const c: f64 = self.c;
+        const d: f64 = self.d;
+        const first = a * a + b * b;
+        const second = c * c + d * d;
+        const mixed = 2.0 * (a * c + b * d);
+        const spread = first - second;
+        return @floatCast(@sqrt((first + second + @sqrt(spread * spread + mixed * mixed)) * 0.5));
+    }
+
     pub fn translate(tx: f32, ty: f32) Matrix {
         return .{ .e = tx, .f = ty };
     }

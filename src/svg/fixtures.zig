@@ -66,22 +66,6 @@ pub const unchanged = [_]Fixture{
         ,
     },
     .{
-        .name = "clips-and-reuse",
-        .sha256 = "440c34bee0bb659b3fbf03e79d4206fed328fedda49e4457672fb86075580fd6",
-        .source =
-        \\<svg width="64" height="64" viewBox="0 0 32 32" preserveAspectRatio="xMinYMax slice">
-        \\ <defs>
-        \\  <clipPath id="c"><polygon points="2,2 30,6 26,30 4,24"/></clipPath>
-        \\  <g id="tile"><rect width="6" height="6" fill="currentColor"/><rect x="2" y="2" width="6" height="6" fill="#0008"/></g>
-        \\ </defs>
-        \\ <rect width="32" height="32" fill="#eee" clip-path="url(#c)"/>
-        \\ <g color="crimson" transform="translate(3 4) scale(1.25)"><use href="#tile"/><use href="#tile" x="9.5" y="2.25"/></g>
-        \\ <g opacity="0.5" transform="matrix(.8 .6 -.6 .8 20 14)"><use href="#tile" color="blue"/></g>
-        \\ <rect x="1" y="20" width="30" height="8" fill="green" clip-path="url(#c)"/>
-        \\</svg>
-        ,
-    },
-    .{
         .name = "dashes",
         .sha256 = "b13b57a3f159fa7e5481c82ad674ba3ea703dacdd09e5795e6b70c5c6df3fe32",
         .source =
@@ -92,38 +76,15 @@ pub const unchanged = [_]Fixture{
         \\</svg>
         ,
     },
-    .{
-        // Sines, cosines and tangents: circles, arcs, rounded corners and turns.
-        .name = "trigonometry",
-        .sha256 = "52ab2940557d0b6ef48401bdfd6941162a574200a3e3d7a4c2e8e54d9602a88a",
-        .source =
-        \\<svg width="128" height="128" viewBox="0 0 64 64">
-        \\ <circle cx="14" cy="14" r="11.5" fill="#d42"/>
-        \\ <ellipse cx="44" cy="14" rx="17" ry="9" fill="#24d" transform="rotate(17 44 14)"/>
-        \\ <rect x="4" y="30" width="24" height="18" rx="6" ry="4" fill="#2a4"/>
-        \\ <path fill="#a2a" d="M34 40A12 8 33 1 1 52 46A20 20 0 0 0 34 40Z"/>
-        \\ <g transform="translate(6 50) skewX(21) skewY(-7)"><rect width="14" height="9" fill="#555"/></g>
-        \\ <g transform="rotate(231.5) translate(-70 -10)"><rect width="10" height="12" fill="#c80"/></g>
-        \\</svg>
-        ,
-    },
-    .{
-        .name = "icon",
-        .sha256 = "6552723234459e69fcb590c8f94b85aecc78bba47dc8dbe568a5133ee11dd1be",
-        .source =
-        \\<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24">
-        \\ <path style="fill:#0080ff;fill-opacity:0.5" d="M12 2a10 10 0 100 20 10 10 0 000-20zm-1 15l-5-5 1.4-1.4 3.6 3.6 7.6-7.6L20 8z"/>
-        \\</svg>
-        ,
-    },
 };
 
 /// These differ from that package because they use something it got wrong.
 pub const fixed = [_]Fixture{
     .{
-        // Discs wound against the segments and cut holes into them.
+        // Discs wound against the segments and cut holes into them, and had twelve
+        // sides at every size.
         .name = "round-strokes",
-        .sha256 = "fc61e02bf6defbcd6d0096e2c10d82c001d5dfee9fcb12fa29972ef1c2481553",
+        .sha256 = "93989141d4c336d0e611062dc9d09bfb2253d329718cf35a3d3a309be4934a0b",
         .source =
         \\<svg width="64" height="64">
         \\ <path d="M10 50V14H50L30 58" fill="none" stroke="#135" stroke-width="12" stroke-linejoin="round" stroke-linecap="round"/>
@@ -143,6 +104,49 @@ pub const fixed = [_]Fixture{
         \\ <path d="M8 36H28V56H8V36Z" fill="none" stroke="#262" stroke-width="6"/>
         \\ <clipPath id="c"><rect x="34" y="34" width="12" height="28"/></clipPath>
         \\ <g clip-path="url(#c)"><g transform="translate(6 0)"><rect x="32" y="36" width="24" height="24" fill="#22c"/></g></g>
+        \\</svg>
+        ,
+    },
+    .{
+        // Crimson was black, and a translucent group showed its children through each other.
+        .name = "clips-and-reuse",
+        .sha256 = "102c260e4b8e62719095f8dc4ed2b47442df115dab4f2ebf6f1527e146497bb4",
+        .source =
+        \\<svg width="64" height="64" viewBox="0 0 32 32" preserveAspectRatio="xMinYMax slice">
+        \\ <defs>
+        \\  <clipPath id="c"><polygon points="2,2 30,6 26,30 4,24"/></clipPath>
+        \\  <g id="tile"><rect width="6" height="6" fill="currentColor"/><rect x="2" y="2" width="6" height="6" fill="#0008"/></g>
+        \\ </defs>
+        \\ <rect width="32" height="32" fill="#eee" clip-path="url(#c)"/>
+        \\ <g color="crimson" transform="translate(3 4) scale(1.25)"><use href="#tile"/><use href="#tile" x="9.5" y="2.25"/></g>
+        \\ <g opacity="0.5" transform="matrix(.8 .6 -.6 .8 20 14)"><use href="#tile" color="blue"/></g>
+        \\ <rect x="1" y="20" width="30" height="8" fill="green" clip-path="url(#c)"/>
+        \\</svg>
+        ,
+    },
+    .{
+        // Its arc was flattened for half the size.
+        // Sines, cosines and tangents: circles, arcs, rounded corners and turns.
+        .name = "trigonometry",
+        .sha256 = "36301ae03e960df8cedf9aa9512e70623b719d51a51c2c5e2cc1c8e142981680",
+        .source =
+        \\<svg width="128" height="128" viewBox="0 0 64 64">
+        \\ <circle cx="14" cy="14" r="11.5" fill="#d42"/>
+        \\ <ellipse cx="44" cy="14" rx="17" ry="9" fill="#24d" transform="rotate(17 44 14)"/>
+        \\ <rect x="4" y="30" width="24" height="18" rx="6" ry="4" fill="#2a4"/>
+        \\ <path fill="#a2a" d="M34 40A12 8 33 1 1 52 46A20 20 0 0 0 34 40Z"/>
+        \\ <g transform="translate(6 50) skewX(21) skewY(-7)"><rect width="14" height="9" fill="#555"/></g>
+        \\ <g transform="rotate(231.5) translate(-70 -10)"><rect width="10" height="12" fill="#c80"/></g>
+        \\</svg>
+        ,
+    },
+    .{
+        // Its arcs were flattened for half the size.
+        .name = "icon",
+        .sha256 = "f8a6a81b5ba129cdd4cc055fcbf9b61871a6428937647ca2de306ecd08ccba9a",
+        .source =
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24">
+        \\ <path style="fill:#0080ff;fill-opacity:0.5" d="M12 2a10 10 0 100 20 10 10 0 000-20zm-1 15l-5-5 1.4-1.4 3.6 3.6 7.6-7.6L20 8z"/>
         \\</svg>
         ,
     },

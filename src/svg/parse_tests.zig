@@ -105,6 +105,42 @@ test "colors that are not colors" {
     try std.testing.expectEqual(svg.Color{ .r = 255, .g = 0, .b = 0, .a = 68 }, svg.parseColor("#f004").?);
 }
 
+test "color names and functions of CSS" {
+    const cases = .{
+        .{ "crimson", 220, 20, 60, 255 },
+        .{ "LightBlue", 173, 216, 230, 255 },
+        .{ "rebeccapurple", 102, 51, 153, 255 },
+        .{ "transparent", 0, 0, 0, 0 },
+        .{ "rgb(1 2 3 / 50%)", 1, 2, 3, 128 },
+        .{ "rgba(1, 2, 3, 50%)", 1, 2, 3, 128 },
+        .{ "rgba(1, 2, 3, 0.2)", 1, 2, 3, 51 },
+        .{ "hsl(120 100% 50%)", 0, 255, 0, 255 },
+        .{ "hsla(240, 100%, 50%, .5)", 0, 0, 255, 128 },
+    };
+    inline for (cases) |c| {
+        try std.testing.expectEqual(svg.Color{ .r = c[1], .g = c[2], .b = c[3], .a = c[4] }, svg.parseColor(c[0]).?);
+    }
+}
+
+test "only comments and instructions follow the root" {
+    for ([_][]const u8{
+        "<svg/><svg/>",
+        "<svg></svg> <g id='a'/>",
+        "<svg/>text",
+        "<svg/>\n .",
+        "<svg/> &amp; <!-- a -->",
+        "<svg/><!-- a -->b",
+        "<svg/><![CDATA[a]]>",
+        "<svg/><!DOCTYPE svg>",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        try std.testing.expectError(error.MalformedXml, xml.parse(gpa, source, .{}));
+    }
+    var doc = try xml.parse(gpa, "<!-- a --><svg/> \r\n\t<!-- <b/> --><?c <d/> ?>\n", .{});
+    defer doc.deinit();
+    try std.testing.expectEqual(@as(usize, 1), doc.nodes.len);
+}
+
 test "xml entities" {
     var doc = try xml.parse(gpa,
         \\<svg a="&#65;&#x42;&quot;&apos;" b="&foo; & &; &#xD800;" c="&&&amp;"/>
