@@ -256,6 +256,39 @@ For an existing UI, pass viewport profiles to `burin.ui_explorer.WidthSweep.init
 
 ## CLI Commands
 
+### Inspect and compare images
+
+Build the standalone image tools with `zig build -j2 -Dsluice=false cli`.
+The executable at `zig-out/bin/burin` reads PNG and baseline JPEG by content
+and writes PNG. Run `burin img --help` for the full syntax.
+
+```bash
+burin img info before.png --json
+burin img crop before.png detail.png --x 12 --y 8 --w 128 --h 96
+burin img crop before.png wide.png --aspect 16:9
+burin img resize wide.png thumb.png --w 320 --h 180
+burin img diff before.png after.png --grid 4x4 --threshold 3 --out heatmap.png --json
+burin img sheet review.png --cols 2 --pad 8 before.png after.png
+```
+
+- `info` hashes the original file bytes with SHA-256. An opaque image has alpha
+  255 everywhere. `alpha_zero_pixels` counts fully transparent pixels.
+- Crop coordinates start at the top left. An aspect crop keeps one full
+  dimension, rounds the other to the nearest pixel and centers the result.
+  Resize uses bilinear interpolation in premultiplied linear light.
+- `diff` requires equal dimensions. A positive mean means the second image is
+  brighter. Deltas are percentages of full-scale linear sRGB luminance over
+  black. The grid defaults to 4×4, capped by the image dimensions. It reports
+  zero-based cells whose signed mean has magnitude greater than the threshold
+  (default 3%). The maximum channel difference and the black-to-red-to-yellow
+  heatmap use absolute RGBA byte differences. Opaque overlap is intersection
+  over union of pixels with alpha 255, or 100% for two empty masks.
+- Sheets fill rows from left to right. Each tile is centered at its original
+  size in a cell sized to the largest width and height. Padding between cells
+  is transparent and defaults to zero.
+
+### Build and test
+
 ```bash
 # Run all unit, C-ABI, parity, and simulation tests + Win32 C11 host check
 zig build audit -j2 --summary all
