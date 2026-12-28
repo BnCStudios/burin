@@ -20,6 +20,7 @@ pub const Tokens = struct {
 };
 /// An extra `data-` attribute for HTML. The name omits that prefix, uses only
 /// [a-z0-9_-] and cannot be `burin` or start with `burin-`, which hosts reserve.
+/// Each name can appear once per component.
 pub const DataAttr = struct {
     name: Text,
     value: Text,
@@ -1034,7 +1035,10 @@ fn checkActions(nodes: []const Node, page: Page, panel: []const Node) error{ Unk
 }
 
 fn checkDataAttrs(attrs: []const DataAttr) !void {
-    for (attrs) |attr| try attr.check();
+    for (attrs, 0..) |attr, i| {
+        try attr.check();
+        for (attrs[0..i]) |prior| if (std.mem.eql(u8, prior.name, attr.name)) return error.DuplicateDataAttr;
+    }
 }
 
 fn validateFragment(id: Text) !void {
@@ -3298,4 +3302,8 @@ test "data attributes need a safe unreserved name and valid text on every node t
     for ([_]Text{ "", "burin", "burin-id", "burin-reload", "Upper", "a b", "a=\"", "a\x00", "\xc3\xa9" }) |bad|
         try check(&.{ .{ .name = "ok", .value = "" }, .{ .name = bad, .value = "" } }, error.InvalidDataAttr);
     for ([_]Text{ "\x00", "a\x00b", "\xff" }) |bad| try check(&.{.{ .name = "x", .value = bad }}, error.InvalidText);
+    // A browser keeps only the first of two.
+    for ([_]Text{ "first", "second" }) |value|
+        try check(&.{ .{ .name = "testid", .value = "first" }, .{ .name = "other", .value = "" }, .{ .name = "testid", .value = value } }, error.DuplicateDataAttr);
+    try check(&.{ .{ .name = "testid", .value = "same" }, .{ .name = "testid-2", .value = "same" } }, null);
 }

@@ -108,7 +108,7 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
     const surface = ui.usesSurface(page.children) or ui.usesSurface(app.panel);
     // A local update replaces the workspace, which would reload the embed.
     if (surface and options.session) return error.SurfaceInSession;
-    if (options.styles == .linked) try ui.local(options.styles.linked);
+    if (options.stylesheet_href == null and options.styles == .linked) try ui.local(options.styles.linked);
     const linked: ?Text = options.stylesheet_href orelse if (options.styles == .linked) options.styles.linked else null;
     const shared = options.stylesheet_href == null and linked != null and std.mem.eql(u8, linked.?, shared_styles);
     const doc: html.Document = .{
@@ -522,7 +522,7 @@ fn writeDataAttrs(out: *Writer, attrs: []const ui.DataAttr) !void {
         try out.writeAll(" data-");
         try out.writeAll(a.name);
         try out.writeAll("=\"");
-        try escape(out, a.value);
+        try escapeExact(out, a.value);
         try out.writeAll("\"");
     }
 }
@@ -705,16 +705,20 @@ fn attribute(out: *Writer, comptime name: Text, value: Text) !void {
     try out.writeAll("\"");
 }
 
-/// Keeps carriage returns, which the HTML parser turns into newlines.
 fn exactAttribute(out: *Writer, comptime name: Text, value: Text) !void {
     try out.writeAll(" " ++ name ++ "=\"");
+    try escapeExact(out, value);
+    try out.writeAll("\"");
+}
+
+/// Keeps carriage returns, which the HTML parser turns into newlines.
+fn escapeExact(out: *Writer, value: Text) !void {
     var lines = std.mem.splitScalar(u8, value, '\r');
     try escape(out, lines.first());
     while (lines.next()) |line| {
         try out.writeAll("&#13;");
         try escape(out, line);
     }
-    try out.writeAll("\"");
 }
 
 fn escape(out: *Writer, value: Text) !void {
@@ -2514,13 +2518,22 @@ test "data_attrs emit escaped and never collide with or break out of the markup"
         .{ .name = "ok", .value = "1" },
     } }, true);
     try std.testing.expectEqualStrings("<a href=\"/\" data-burin-id=\"7\" data-burin-nav data-ok=\"1\">Go</a>", out.buffered());
+
+    // The HTML parser would turn a bare carriage return into a newline.
+    out.end = 0;
+    try writeDataAttrs(&out, &.{
+        .{ .name = "cr", .value = "a\rb" },
+        .{ .name = "crlf", .value = "\"a\r\n&b\r" },
+        .{ .name = "lf", .value = "a\nb" },
+    });
+    try std.testing.expectEqualStrings(" data-cr=\"a&#13;b\" data-crlf=\"&quot;a&#13;\n&amp;b&#13;\" data-lf=\"a\nb\"", out.buffered());
 }
 
 test "a stylesheet override carries the marker that client updates replace" {
     const t = std.testing;
     const app: ui.App = .{ .name = "Head", .pages = &.{.{ .path = "/", .title = "Head", .children = &.{} }} };
     var buf: [4096]u8 = undefined;
-    for ([_]Styles{ .{ .linked = shared_styles }, .{ .linked = "/other.css" }, .embedded }) |source|
+    for ([_]Styles{ .{ .linked = shared_styles }, .{ .linked = "/other.css" }, .{ .linked = "" }, .embedded }) |source|
         for ([_]Text{ "./custom.css", shared_styles }) |href| {
             var out = Writer.fixed(&buf);
             try documentWithOptions(app, &.{}, &out, .{ .navigation = true, .styles = source, .stylesheet_href = href });
@@ -2530,6 +2543,10 @@ test "a stylesheet override carries the marker that client updates replace" {
             try t.expectEqual(1, std.mem.count(u8, out.buffered(), "rel=\"stylesheet\""));
             try t.expect(std.mem.find(u8, out.buffered(), "<style") == null);
         };
+    // Without an override the linked path still has to be valid.
+    var out = Writer.fixed(&buf);
+    try t.expectError(error.InvalidPath, documentWithOptions(app, &.{}, &out, .{ .styles = .{ .linked = "" } }));
+    try t.expectEqual(0, out.buffered().len);
 }
 
 test "documents validate the stylesheet override, manifest and module scripts before output" {
