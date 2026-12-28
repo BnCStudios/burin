@@ -44,7 +44,7 @@ fn lightRows(view: *const View, shadow_size: u32) [3][4]f32 {
     const rz = if (horizontal > 0) -nx / horizontal else 0;
     const up: Vec3 = .{ ny * rz, sumOfProducts(nz, rx, -nx, rz), -ny * rx };
     var focus: Vec3 = undefined;
-    for (&focus, view.eye, view.forward) |*out, eye, forward| out.* = @mulAdd(f32, forward, view.focus_distance, eye);
+    for (&focus, view.eye, view.forward) |*out, eye, forward| out.* = forward * view.focus_distance + eye;
     const visible = if (view.ortho_half_height > 0) view.ortho_half_height else view.focus_distance * view.tan_half_fov;
     const span = @max(21, @min(31, 1.95 * visible));
     const texel = 2 * span / @as(f32, @floatFromInt(shadow_size));
@@ -57,13 +57,13 @@ fn lightRows(view: *const View, shadow_size: u32) [3][4]f32 {
     };
 }
 
-// These fuse explicitly, in the order Clang contracts the same C expressions.
-// A C host built for a CPU with FMA therefore gets bit-identical rows.
+// Each product and sum rounds separately, so every target computes the same rows.
+// A C host must compile the same expressions with -ffp-contract=off to match them.
 fn sumOfProducts(a: f32, b: f32, c: f32, d: f32) f32 {
-    return @mulAdd(f32, a, b, c * d);
+    return a * b + c * d;
 }
 fn dot(a: Vec3, b: Vec3) f32 {
-    return @mulAdd(f32, a[2], b[2], sumOfProducts(a[0], b[0], a[1], b[1]));
+    return a[2] * b[2] + sumOfProducts(a[0], b[0], a[1], b[1]);
 }
 
 /// One instanced draw.

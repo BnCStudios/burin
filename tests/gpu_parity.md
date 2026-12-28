@@ -17,8 +17,8 @@ a native OpenGL ES 3 context and records the Mesa software renderer. For a
 device run, inspect the recorded GL vendor, renderer and version. A GLES3
 driver run through ANGLE tests its translation layer. It does not test an
 Android surface or a WebGL context. On macOS with ANGLE, set `C_INCLUDE_PATH`
-to the Khronos header root and set both `LIBRARY_PATH` and `BURIN_ANGLE_DIR`
-to the directory containing its EGL and GLESv2 dynamic libraries.
+to the Khronos header root, set `LIBRARY_PATH` to the directory containing its
+EGL and GLESv2 dynamic libraries and pass that directory as `--angle-dir PATH`.
 
 On machines without Zig, copy a target-native build of this driver from
 `zig build-exe tests/gpu_parity.zig` with the matching `-target`. Its

@@ -370,11 +370,60 @@ static void test_image_atlas_setter_rejects_without_side_effects(void) {
     CHECK(find_surface(7U) == NULL);
 }
 
+static int g_backdrop_calls = 0;
+static int g_backdrop_low_power = -1;
+static int g_backdrop_solid = -1;
+
+static void record_backdrop(void *user, uint32_t surface_id, int focused, int low_power, int solid) {
+    (void)user;
+    (void)focused;
+    CHECK(surface_id == 7U);
+    ++g_backdrop_calls;
+    g_backdrop_low_power = low_power;
+    g_backdrop_solid = solid;
+}
+
+static void test_low_power_mode_updates_open_surfaces(void) {
+    memset(&g_wl, 0, sizeof(g_wl));
+    g_callbacks.on_backdrop_state = record_backdrop;
+    BurinDesktopSurfaceConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 16U;
+    cfg.height = 8U;
+    cfg.backdrop_material = BURIN_MATERIAL_LINUX_XDG_BLUR;
+
+    CHECK(burin_linux_is_low_power_mode_active() == 0);
+    CHECK(burin_linux_create_surface_window(7U, &cfg) == BURIN_LINUX_OK);
+    LinuxSurfaceSlot *slot = find_surface(7U);
+    CHECK(slot != NULL);
+    CHECK(g_backdrop_calls == 1 && g_backdrop_low_power == 0 && g_backdrop_solid == 0);
+
+    slot->needs_redraw = 0;
+    burin_linux_set_low_power_mode(2);
+    CHECK(burin_linux_is_low_power_mode_active() == 1);
+    CHECK(slot->using_solid_fallback == 1 && slot->needs_redraw == 1);
+    CHECK(g_backdrop_calls == 2 && g_backdrop_low_power == 1 && g_backdrop_solid == 1);
+
+    /* Repeating the current state changes nothing. */
+    slot->needs_redraw = 0;
+    burin_linux_set_low_power_mode(1);
+    CHECK(g_backdrop_calls == 2 && slot->needs_redraw == 0);
+
+    burin_linux_set_low_power_mode(0);
+    CHECK(burin_linux_is_low_power_mode_active() == 0);
+    CHECK(slot->using_solid_fallback == 0 && slot->needs_redraw == 1);
+    CHECK(g_backdrop_calls == 3 && g_backdrop_low_power == 0 && g_backdrop_solid == 0);
+
+    CHECK(burin_linux_destroy_surface_window(7U) == BURIN_LINUX_OK);
+    memset(&g_callbacks, 0, sizeof(g_callbacks));
+}
+
 int main(void) {
     test_clipboard_nonblocking_fast_and_utf8_cap();
     test_clipboard_overall_deadline_and_cancel();
     test_shm_allocation_hardening_and_recovery();
     test_image_atlas_setter_rejects_without_side_effects();
-    printf("burin-linux-wayland-test: PASS (nonblocking clipboard + hardened shm allocation + image atlas binding)\n");
+    test_low_power_mode_updates_open_surfaces();
+    printf("burin-linux-wayland-test: PASS (nonblocking clipboard + hardened shm allocation + image atlas binding + low-power mode)\n");
     return 0;
 }

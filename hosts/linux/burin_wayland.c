@@ -392,6 +392,7 @@ static LinuxHotkeySlot           g_hotkeys[16];
 static BurinDesktopHostCallbacks g_callbacks;
 static void                     *g_user_data = NULL;
 static WaylandRuntime            g_wl;
+static int                       g_low_power_mode = 0;
 
 static uint8_t g_clipboard_utf8[BURIN_LINUX_CLIPBOARD_MAX_BYTES];
 static size_t  g_clipboard_len = 0;
@@ -567,8 +568,24 @@ static LinuxSurfaceSlot *alloc_surface(uint32_t surface_id) {
 }
 
 int burin_linux_is_low_power_mode_active(void) {
-    const char *env = getenv("BURIN_LOW_POWER_MODE");
-    return (env && env[0] == '1') ? 1 : 0;
+    return g_low_power_mode;
+}
+
+void burin_linux_set_low_power_mode(int active) {
+    active = active ? 1 : 0;
+    if (g_low_power_mode == active) return;
+    g_low_power_mode = active;
+    for (size_t i = 0; i < BURIN_DESKTOP_MAX_SURFACES; ++i) {
+        LinuxSurfaceSlot *slot = &g_surfaces[i];
+        if (!slot->alive) continue;
+        burin_linux_apply_backdrop(
+            slot->surface_id,
+            slot->cfg.backdrop_material,
+            slot->dark_mode,
+            slot->cfg.solid_tint_abgr,
+            slot->force_solid_fallback
+        );
+    }
 }
 
 void burin_linux_set_dark_mode(uint32_t surface_id, int dark_mode) {
@@ -2519,7 +2536,14 @@ int burin_linux_host_run(
 }
 
 #ifndef BURIN_LINUX_HOST_NO_MAIN
-int main(void) {
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--low-power-mode") != 0) {
+            fprintf(stderr, "usage: %s [--low-power-mode]\n", argv[0]);
+            return 2;
+        }
+        burin_linux_set_low_power_mode(1);
+    }
     return burin_linux_host_run(NULL, NULL);
 }
 #endif
