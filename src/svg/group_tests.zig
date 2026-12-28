@@ -122,6 +122,8 @@ test "display none hides a subtree" {
         "<rect width='40' height='40' display='none'/>",
         "<rect width='40' height='40' style='display: none'/>",
         "<rect width='40' height='40' display='inline' style='display:none'/>",
+        "<rect width='40' height='40' display='none' style='display:nonsense'/>",
+        "<rect width='40' height='40' style='display:none; display:; display:0'/>",
         "<g display='none'><g display='inline'><rect width='40' height='40' display='block'/></g></g>",
         "<defs>" ++ "<g id='a'>" ++ rect ++ "</g></defs><use href='#a' display='none'/>",
         "<defs>" ++ "<g id='a' display='none'>" ++ rect ++ "</g></defs><use href='#a'/>",
@@ -131,6 +133,9 @@ test "display none hides a subtree" {
 
     inline for (.{
         "<rect width='40' height='40' display='none' style='display:inline'/>",
+        "<rect width='40' height='40' display='none' style='display:Block'/>",
+        "<rect width='40' height='40' display='none' style='display:initial'/>",
+        "<rect width='40' height='40' display='nonsense'/>",
         // A clip path is used although it is not displayed itself.
         "<g display='none'><clipPath id='c' display='none'>" ++ rect ++ "</clipPath></g><rect width='40' height='40' clip-path='url(#c)'/>",
     }) |body| try expectPixels(comptime document(body), &.{.{ 20, 20, solid }});

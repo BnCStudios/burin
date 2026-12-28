@@ -218,7 +218,7 @@ pub const Presentation = struct {
         if (std.ascii.eqlIgnoreCase(name, "color")) {
             if (parseColorIn(val, self.color)) |c| self.color = c;
         } else if (std.ascii.eqlIgnoreCase(name, "display")) {
-            self.displayed = !std.ascii.eqlIgnoreCase(val, "none");
+            if (parseDisplay(val)) |v| self.displayed = v;
         } else if (std.ascii.eqlIgnoreCase(name, "visibility")) {
             if (parseVisibility(val)) |v| self.visible = v;
         } else if (std.ascii.eqlIgnoreCase(name, "fill")) {
@@ -442,7 +442,10 @@ pub const Size = struct {
 
     /// SVG's reference for a length with no direction: the diagonal over root two.
     pub fn diagonal(self: Size) f32 {
-        return @sqrt((self.width * self.width + self.height * self.height) * 0.5);
+        // The square of a large size only fits into double precision.
+        const w: f64 = self.width;
+        const h: f64 = self.height;
+        return @floatCast(@sqrt((w * w + h * h) * 0.5));
     }
 };
 
@@ -728,6 +731,23 @@ fn parseDashLength(word: []const u8) ?Length {
     else
         .{ .value = val * (unitSize(unit) orelse return null) };
     return if (std.math.isFinite(out.value)) out else null;
+}
+
+/// Whether something with this `display` is there, or null for no such value.
+fn parseDisplay(val: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(val, "none")) return false;
+    // What is `inherit` has a parent that is displayed.
+    const shown = [_][]const u8{
+        "inline",             "block",               "contents",            "flow-root",     "inline-block",
+        "flex",               "inline-flex",         "grid",                "inline-grid",   "list-item",
+        "table",              "inline-table",        "table-row",           "table-cell",    "table-row-group",
+        "table-header-group", "table-footer-group",  "table-column",        "table-caption", "table-column-group",
+        "run-in",             "flow",                "math",                "ruby",          "ruby-base",
+        "ruby-text",          "ruby-base-container", "ruby-text-container", "compact",       "marker",
+        "inherit",            "initial",             "unset",               "revert",        "revert-layer",
+    };
+    for (shown) |keyword| if (std.ascii.eqlIgnoreCase(val, keyword)) return true;
+    return null;
 }
 
 /// Whether something of this `visibility` shows, or null for no such value.

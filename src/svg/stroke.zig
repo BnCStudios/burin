@@ -1,6 +1,7 @@
 const std = @import("std");
 const path = @import("path.zig");
 const svg = @import("svg.zig");
+const transform = @import("transform.zig");
 const trig = @import("trig.zig");
 const Work = @import("work.zig").Work;
 
@@ -44,8 +45,8 @@ pub fn expandStroke(
     for (subpaths) |sp| {
         if (!sp.drawn or sp.points.len == 0) continue;
         if (sp.points.len == 1) {
-            // Without a direction, the caps follow the x axis.
-            if (pattern == null or pattern.?.drawing()) try self.dot(sp.points[0], .{ .x = 1.0, .y = 0.0 });
+            // Without any direction, the caps follow the x axis.
+            if (pattern == null or pattern.?.drawing()) try self.dot(sp.points[0], sp.start_direction orelse .{ .x = 1.0, .y = 0.0 });
         } else if (pattern) |start| {
             try self.dash(sp, start, @min(plimits.max_total_points, dash_points_left), &dash_points_left);
         } else {
@@ -65,7 +66,9 @@ fn withoutRepeatedStart(sp: path.Subpath, least: f32) path.Subpath {
         while (len > 2 and @abs(sp.points[len - 1].x - first.x) < least and
             @abs(sp.points[len - 1].y - first.y) < least) len -= 1;
     }
-    return .{ .points = sp.points[0..len], .closed = sp.closed };
+    var out = sp;
+    out.points = sp.points[0..len];
+    return out;
 }
 
 /// A place in a dash pattern.
@@ -125,6 +128,9 @@ const Stroker = struct {
     out: std.ArrayList(path.Subpath) = .empty,
     /// The dash being drawn.
     dash_points: std.ArrayList(path.Point) = .empty,
+    /// Where it sets off and where it goes.
+    dash_start: path.Point = undefined,
+    dash_end: path.Point = undefined,
     points_left: usize,
     hw: f32,
     /// Lengths up to this are none.
@@ -158,7 +164,7 @@ const Stroker = struct {
             const p1 = sp.points[(si + 1) % sp.points.len];
             const dx = p1.x - p0.x;
             const dy = p1.y - p0.y;
-            const seg_len = @sqrt(dx * dx + dy * dy);
+            const seg_len = transform.length(dx, dy);
             // Dashes cannot be counted along a segment without end.
             if (seg_len < self.least or !std.math.isFinite(seg_len)) continue;
             const along: path.Point = .{ .x = dx / seg_len, .y = dy / seg_len };
@@ -174,6 +180,11 @@ const Stroker = struct {
                     const needed: usize = if (self.dash_points.items.len == 0) 2 else 1;
                     if (needed > max_points - produced) return error.PointLimitExceeded;
                     produced += needed;
+                    if (needed == 2) {
+                        const at_start = si == 0 and pos == 0.0 and !sp.closed;
+                        self.dash_start = if (at_start) sp.start_direction orelse along else along;
+                    }
+                    self.dash_end = along;
                     if (needed == 2) try self.dash_points.append(self.allocator, .{ .x = p0.x + dx * t0, .y = p0.y + dy * t0 });
                     if (step > self.least) try self.dash_points.append(self.allocator, .{ .x = p0.x + dx * t1, .y = p0.y + dy * t1 });
                 }
@@ -181,22 +192,28 @@ const Stroker = struct {
                 pos += step;
                 pattern.rest -= step;
                 if (pattern.rest <= self.least) {
-                    if (pattern.drawing()) try self.endDash(along);
+                    if (pattern.drawing()) try self.endDash();
                     pattern.next();
                 }
             }
         }
-        // Its direction only matters to a dash without length, which has ended.
-        try self.endDash(.{ .x = 1.0, .y = 0.0 });
+        if (!sp.closed) if (sp.end_direction) |u| {
+            self.dash_end = u;
+        };
+        try self.endDash();
         total_left.* -= produced;
     }
 
-    fn endDash(self: *Stroker, along: path.Point) Error!void {
+    fn endDash(self: *Stroker) Error!void {
         const points = self.dash_points.items;
         switch (points.len) {
             0 => return,
-            1 => try self.dot(points[0], along),
-            else => try self.line(.{ .points = points, .closed = false }),
+            1 => try self.dot(points[0], self.dash_start),
+            else => try self.line(.{
+                .points = points,
+                .start_direction = self.dash_start,
+                .end_direction = self.dash_end,
+            }),
         }
         self.dash_points.clearRetainingCapacity();
     }
@@ -233,20 +250,38 @@ const Stroker = struct {
             const p1 = sp.points[(i + 1) % sp.points.len];
             const dx = p1.x - p0.x;
             const dy = p1.y - p0.y;
-            const len = @sqrt(dx * dx + dy * dy);
+            const len = transform.length(dx, dy);
             if (len < self.least) continue;
 
             const first = !sp.closed and i == 0;
             const last = !sp.closed and i + 1 == seg_count;
-            const ext0: f32 = if (first and self.cap == .square) self.hw else 0.0;
-            const ext1: f32 = if (last and self.cap == .square) self.hw else 0.0;
-            try self.segment(p0, p1, .{ .x = dx / len, .y = dy / len }, ext0, ext1);
+            const u: path.Point = .{ .x = dx / len, .y = dy / len };
+            const starts = if (first and self.cap == .square) sp.start_direction orelse u else null;
+            const ends = if (last and self.cap == .square) sp.end_direction orelse u else null;
+            const turned_start = starts != null and !same(starts.?, u);
+            const turned_end = ends != null and !same(ends.?, u);
+            const ext0: f32 = if (starts != null and !turned_start) self.hw else 0.0;
+            const ext1: f32 = if (ends != null and !turned_end) self.hw else 0.0;
+            try self.segment(p0, p1, u, ext0, ext1);
+            if (turned_start) {
+                try self.segment(p0, p0, starts.?, self.hw, 0.0);
+                try self.corner(p0, starts.?, u);
+            }
+            if (turned_end) {
+                try self.segment(p1, p1, ends.?, 0.0, self.hw);
+                try self.corner(p1, u, ends.?);
+            }
             if (first and self.cap == .round) try self.disc(p0);
             if (last and self.cap == .round) try self.disc(p1);
 
             // Join between segment i and segment (i+1)
             if (!last) try self.appendJoin(p0, p1, sp.points[(i + 2) % sp.points.len]);
         }
+    }
+
+    /// Within the rounding of a direction.
+    fn same(a: path.Point, b: path.Point) bool {
+        return @abs(a.x - b.x) < 1e-6 and @abs(a.y - b.y) < 1e-6;
     }
 
     fn makeCircle(self: *Stroker, plimits: path.PathLimits) void {
@@ -268,19 +303,24 @@ const Stroker = struct {
     }
 
     fn appendJoin(self: *Stroker, p0: path.Point, p1: path.Point, p2: path.Point) Error!void {
-        const hw = self.hw;
         const dx1 = p1.x - p0.x;
         const dy1 = p1.y - p0.y;
-        const l1 = @sqrt(dx1 * dx1 + dy1 * dy1);
+        const l1 = transform.length(dx1, dy1);
         const dx2 = p2.x - p1.x;
         const dy2 = p2.y - p1.y;
-        const l2 = @sqrt(dx2 * dx2 + dy2 * dy2);
+        const l2 = transform.length(dx2, dy2);
         if (l1 < self.least or l2 < self.least) return if (self.join == .round) self.disc(p1);
 
-        const u1x = dx1 / l1;
-        const u1y = dy1 / l1;
-        const u2x = dx2 / l2;
-        const u2y = dy2 / l2;
+        try self.corner(p1, .{ .x = dx1 / l1, .y = dy1 / l1 }, .{ .x = dx2 / l2, .y = dy2 / l2 });
+    }
+
+    /// The join at `p1` from the direction `from` to `to`.
+    fn corner(self: *Stroker, p1: path.Point, from: path.Point, to: path.Point) Error!void {
+        const hw = self.hw;
+        const u1x = from.x;
+        const u1y = from.y;
+        const u2x = to.x;
+        const u2y = to.y;
         const cross = u1x * u2y - u1y * u2x;
         const dot_product = std.math.clamp(u1x * u2x + u1y * u2y, -1.0, 1.0);
         const cos_half_turn = @sqrt(@max(0.0, (1.0 + dot_product) * 0.5));

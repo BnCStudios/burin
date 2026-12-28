@@ -320,14 +320,40 @@ test "a radial gradient starts at its focal point" {
     try expectRed(image, 10, 20, 0.02);
     try expectRed(image, 0, 0, 1.0);
 
-    // From outside it moves to the edge, a hundredth of the radius within.
+    // From the edge or outside of it, it starts there.
     inline for (.{ "60", "1e30", "40" }) |fx| {
         var outside = try draw(focal(fx));
         defer outside.deinit();
-        try expectRed(outside, 20, 20, 19.3 / 39.8);
-        try expectRed(outside, 5, 20, 34.3 / 39.8);
+        try expectRed(outside, 20, 20, 19.5 / 40.0);
+        try expectRed(outside, 5, 20, 34.5 / 40.0);
         try expectRed(outside, 39, 0, 1.0);
         for (0..40) |y| for (0..40) |x| try expectAlpha(outside, @intCast(x), @intCast(y), 255);
+    }
+}
+
+test "a focal point close to the edge stays where it is" {
+    const at = struct {
+        fn at(comptime fx: []const u8) []const u8 {
+            return "<svg width='1000' height='1001'><radialGradient id='g' gradientUnits='userSpaceOnUse' cx='500' cy='500.5' r='500' fx='" ++
+                fx ++ "' fy='500.5'>" ++ red_to_blue ++ "</radialGradient><rect width='1000' height='1001' fill='url(#g)'/></svg>";
+        }
+    }.at;
+    // Half a unit within the circle, in the middle of a pixel.
+    var inside = try draw(at("999.5"));
+    defer inside.deinit();
+    try expectRed(inside, 999, 500, 0.0);
+    try expectRed(inside, 998, 500, 1.0 / 999.5);
+    try expectRed(inside, 499, 500, 500.0 / 999.5);
+    try expectRed(inside, 0, 500, 999.0 / 999.5);
+
+    // On the circle and far outside, the gradient starts at 1000.
+    inline for (.{ "1000", "1e6", "3e38" }) |fx| {
+        var edge = try draw(at(fx));
+        defer edge.deinit();
+        try expectRed(edge, 999, 500, 0.5 / 1000.0);
+        try expectRed(edge, 499, 500, 500.5 / 1000.0);
+        try expectRed(edge, 999, 0, 1.0);
+        for (0..1001) |y| try expectAlpha(edge, 999, @intCast(y), 255);
     }
 }
 
@@ -474,6 +500,57 @@ test "a large document fits into a small picture" {
 
     var huge = try root.renderSvg(gpa, "<svg width='3e38' height='3e38'><rect width='100%' height='100%'/></svg>", 24, 24, .{});
     huge.deinit();
+}
+
+fn enormous(comptime body: []const u8) !root.Image {
+    return root.renderSvg(gpa, "<svg width='1e20' height='1e20'>" ++ body ++ "</svg>", 40, 40, .{});
+}
+
+test "lengths whose squares only fit into double precision" {
+    // The diagonal is the width: a circle with a radius of ten pixels.
+    var circle = try enormous("<circle cx='50%' cy='50%' r='25%' fill='red'/>");
+    defer circle.deinit();
+    try expectAlpha(circle, 11, 20, 255);
+    try expectAlpha(circle, 28, 20, 255);
+    try expectAlpha(circle, 8, 20, 0);
+    try expectAlpha(circle, 11, 11, 0);
+
+    const user = "gradientUnits='userSpaceOnUse'";
+    const all = "<rect width='100%' height='100%' fill='url(#g)'/>";
+    var radial = try enormous("<radialGradient id='g' " ++ user ++ " cx='0' cy='0' r='50%'>" ++ red_to_blue ++ "</radialGradient>" ++ all);
+    defer radial.deinit();
+    try expectRed(radial, 0, 0, @sqrt(0.5) / 20.0);
+    try expectRed(radial, 10, 0, @sqrt(10.5 * 10.5 + 0.25) / 20.0);
+    try expectRed(radial, 30, 30, 1.0);
+
+    var linear = try enormous("<linearGradient id='g' " ++ user ++ ">" ++ red_to_blue ++ "</linearGradient>" ++ all);
+    defer linear.deinit();
+    try expectRed(linear, 0, 20, 0.5 / 40.0);
+    try expectRed(linear, 30, 5, 30.5 / 40.0);
+
+    // Four pixels wide, with dashes and gaps of ten.
+    const across = "<path d='M0 5e19H1e20' stroke='red' stroke-width='1e19' ";
+    var solid = try enormous(across ++ "/>");
+    defer solid.deinit();
+    try expectAlpha(solid, 15, 19, 255);
+    try expectAlpha(solid, 15, 16, 0);
+    var dashes = try enormous(across ++ "stroke-dasharray='25%'/>");
+    defer dashes.deinit();
+    try expectAlpha(dashes, 5, 19, 255);
+    try expectAlpha(dashes, 15, 19, 0);
+    try expectAlpha(dashes, 25, 19, 255);
+    var corner_of = try enormous("<path d='M1e19 1e20V1e19H1e20' fill='none' stroke='red' stroke-width='1e19'/>");
+    defer corner_of.deinit();
+    try expectAlpha(corner_of, 2, 2, 255);
+    try expectAlpha(corner_of, 1, 1, 0);
+
+    // Corners with a radius of twenty pixels make a circle.
+    var round = try enormous("<rect width='1e20' height='1e20' rx='5e19'/>");
+    defer round.deinit();
+    try expectAlpha(round, 20, 1, 255);
+    try expectAlpha(round, 38, 20, 255);
+    try expectAlpha(round, 3, 3, 0);
+    try expectAlpha(round, 36, 36, 0);
 }
 
 test "opacity multiplies down the tree" {

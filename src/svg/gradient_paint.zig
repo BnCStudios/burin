@@ -70,8 +70,8 @@ const Geometry = union(enum) {
         const y = g.y1.of(reference.height);
         const dx = g.x2.of(reference.width) - x;
         const dy = g.y2.of(reference.height) - y;
+        if (dx == 0.0 and dy == 0.0) return .degenerate;
         const square = dx * dx + dy * dy;
-        if (square == 0.0) return .degenerate;
         return .{ .line = .{ .x = x, .y = y, .dx = dx, .dy = dy, .square = square } };
     }
 
@@ -89,14 +89,15 @@ const Geometry = union(enum) {
         var from_y = @as(f64, fy) - y;
         const radius: f64 = r;
         const distance = @sqrt(from_x * from_x + from_y * from_y);
-        // As SVG 1.1 has it, a focal point outside the circle moves to its edge.
-        // Just inside, every point still has an offset.
-        const farthest = radius * 0.99;
-        if (distance > farthest) {
+        var inner = radius * radius - (from_x * from_x + from_y * from_y);
+        if (inner <= 0.0) {
+            // As SVG 1.1 has it, a focal point outside the circle moves to its edge.
+            // A millionth of the radius within, every point has an offset.
+            const farthest = radius * (1.0 - 1e-6);
             from_x *= farthest / distance;
             from_y *= farthest / distance;
+            inner = radius * radius - (from_x * from_x + from_y * from_y);
         }
-        const inner = radius * radius - (from_x * from_x + from_y * from_y);
         // Not finite, or a radius whose square is.
         if (!(inner > 0.0 and std.math.isFinite(inner))) return .{ .circle = .{ .x = x, .y = y, .r = r } };
         return .{ .focal = .{ .fx = x + from_x, .fy = y + from_y, .cx = -from_x, .cy = -from_y, .inner = inner } };
@@ -106,11 +107,20 @@ const Geometry = union(enum) {
     fn offset(self: Geometry, p: transform.Point) ?f32 {
         switch (self) {
             .degenerate => return null,
-            .line => |l| return ((p.x - l.x) * l.dx + (p.y - l.y) * l.dy) / l.square,
+            .line => |l| {
+                const x = p.x - l.x;
+                const y = p.y - l.y;
+                if (l.square >= std.math.floatMin(f32) and std.math.isFinite(l.square)) {
+                    const t = (x * l.dx + y * l.dy) / l.square;
+                    if (std.math.isFinite(t)) return t;
+                }
+                // Products that do not fit into single precision.
+                const dx: f64 = l.dx;
+                const dy: f64 = l.dy;
+                return narrow((x * dx + y * dy) / (dx * dx + dy * dy));
+            },
             .circle => |c| {
-                const dx = p.x - c.x;
-                const dy = p.y - c.y;
-                return @sqrt(dx * dx + dy * dy) / c.r;
+                return transform.length(p.x - c.x, p.y - c.y) / c.r;
             },
             .focal => |f| {
                 // The positive t for which `p` is on the circle with the radius
@@ -122,12 +132,17 @@ const Geometry = union(enum) {
                 if (square == 0.0) return 0.0;
                 const root = @sqrt(along * along + f.inner * square);
                 // Both are the same number. Neither subtracts near values.
-                const t = if (along > 0.0) square / (along + root) else (root - along) / f.inner;
-                return @floatCast(t);
+                return narrow(if (along > 0.0) square / (along + root) else (root - along) / f.inner);
             },
         }
     }
 };
+
+/// The nearest finite single, so that `repeat` and `reflect` stay in order.
+fn narrow(t: f64) f32 {
+    const most = std.math.floatMax(f32);
+    return @floatCast(std.math.clamp(t, -most, most));
+}
 
 /// The color at `t`: the first stop before all of them, the last one after them,
 /// at the offset that several share, and where `t` has no order.

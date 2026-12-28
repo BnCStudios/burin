@@ -9,6 +9,10 @@ pub const Subpath = struct {
     closed: bool = false,
     /// Whether something was drawn or closed. A lone `moveTo` has no caps.
     drawn: bool = true,
+    /// Where it sets off and arrives, if segments too short to keep say so. They
+    /// turn its square caps.
+    start_direction: ?Point = null,
+    end_direction: ?Point = null,
 };
 
 /// How far a flattened curve may leave the true one, in pixels.
@@ -52,6 +56,10 @@ pub const PathBuilder = struct {
     cur_points: std.ArrayList(Point) = .empty,
     cur_closed: bool = false,
     cur_drawn: bool = false,
+    /// The end of the last segment, kept or not.
+    pen: Point = .{ .x = 0.0, .y = 0.0 },
+    start_direction: ?Point = null,
+    end_direction: ?Point = null,
     /// Where drawing resumes when no `moveTo` follows a closed subpath.
     resume_point: ?Point = null,
     total_points: usize = 0,
@@ -80,7 +88,11 @@ pub const PathBuilder = struct {
             .points = pts,
             .closed = self.cur_closed,
             .drawn = self.cur_drawn,
+            .start_direction = self.start_direction,
+            .end_direction = self.end_direction,
         });
+        self.start_direction = null;
+        self.end_direction = null;
         self.cur_closed = false;
         self.cur_drawn = false;
     }
@@ -102,9 +114,21 @@ pub const PathBuilder = struct {
         }
         self.cur_drawn = true;
         const prev = self.cur_points.items[self.cur_points.items.len - 1];
-        const least = 1e-4 / self.limits.fineness();
-        if (@abs(prev.x - p.x) < least and @abs(prev.y - p.y) < least) return;
+        if (self.near(prev, p)) {
+            if (transform.direction(p.x - self.pen.x, p.y - self.pen.y)) |u| {
+                if (self.cur_points.items.len == 1 and self.start_direction == null) self.start_direction = u;
+                self.end_direction = u;
+            }
+            self.pen = p;
+            return;
+        }
         try self.pushPoint(p);
+    }
+
+    /// Whether a line between these is too short to keep.
+    fn near(self: *const PathBuilder, a: Point, b: Point) bool {
+        const least = 1e-4 / self.limits.fineness();
+        return @abs(a.x - b.x) < least and @abs(a.y - b.y) < least;
     }
 
     pub fn closePath(self: *PathBuilder) PathError!void {
@@ -116,6 +140,8 @@ pub const PathBuilder = struct {
     }
 
     pub fn quadTo(self: *PathBuilder, p0: Point, p1: Point, p2: Point) PathError!void {
+        // Steps along such a curve would point where rounding leads.
+        if (self.near(p0, p1) and self.near(p0, p2)) return self.lineTo(p2);
         const est = dist(p0, p1) + dist(p1, p2);
         const bend = secondDifference(p0, p1, p2) / 4.0;
         const segs = self.limits.segments(segmentCount(est * 0.5, 4, 4, self.limits.max_segments_per_curve), bend, self.limits.max_segments_per_curve);
@@ -132,6 +158,7 @@ pub const PathBuilder = struct {
     }
 
     pub fn cubicTo(self: *PathBuilder, p0: Point, p1: Point, p2: Point, p3: Point) PathError!void {
+        if (self.near(p0, p1) and self.near(p0, p2) and self.near(p0, p3)) return self.lineTo(p3);
         const est = dist(p0, p1) + dist(p1, p2) + dist(p2, p3);
         const bend = @max(secondDifference(p0, p1, p2), secondDifference(p1, p2, p3)) * 0.75;
         const segs = self.limits.segments(segmentCount(est * 0.5, 6, 6, self.limits.max_segments_per_curve), bend, self.limits.max_segments_per_curve);
@@ -161,10 +188,11 @@ pub const PathBuilder = struct {
         p1: Point,
     ) PathError!void {
         const least = 1e-5 / self.limits.fineness();
-        if (@abs(p0.x - p1.x) < least and @abs(p0.y - p1.y) < least) return;
-        var rx = @abs(rx_in);
-        var ry = @abs(ry_in);
-        if (rx < least or ry < least) {
+        if (p0.x == p1.x and p0.y == p1.y) return;
+        if (@abs(p0.x - p1.x) < least and @abs(p0.y - p1.y) < least) return self.lineTo(p1);
+        const rx_abs = @abs(rx_in);
+        const ry_abs = @abs(ry_in);
+        if (rx_abs < least or ry_abs < least) {
             try self.lineTo(p1);
             return;
         }
@@ -172,39 +200,18 @@ pub const PathBuilder = struct {
         const phi = x_rot_deg * (std.math.pi / 180.0);
         const cos_phi = trig.cos(phi);
         const sin_phi = trig.sin(phi);
-
-        const dx = (p0.x - p1.x) * 0.5;
-        const dy = (p0.y - p1.y) * 0.5;
-        const x1p = cos_phi * dx + sin_phi * dy;
-        const y1p = -sin_phi * dx + cos_phi * dy;
-
-        const lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
-        if (lambda > 1.0) {
-            const s = @sqrt(lambda);
-            rx *= s;
-            ry *= s;
-        }
-
-        const rx2 = rx * rx;
-        const ry2 = ry * ry;
-        const x1p2 = x1p * x1p;
-        const y1p2 = y1p * y1p;
-
-        const num = @max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2);
-        const den = rx2 * y1p2 + ry2 * x1p2;
-        const coef_mag = if (den > 0.0) @sqrt(num / den) else 0.0;
-        const coef = if (large_arc == sweep) -coef_mag else coef_mag;
-
-        const cxp = coef * (rx * y1p / ry);
-        const cyp = coef * -(ry * x1p / rx);
-
-        const cx = cos_phi * cxp - sin_phi * cyp + (p0.x + p1.x) * 0.5;
-        const cy = sin_phi * cxp + cos_phi * cyp + (p0.y + p1.y) * 0.5;
-
-        const ux = (x1p - cxp) / rx;
-        const uy = (y1p - cyp) / ry;
-        const vx = (-x1p - cxp) / rx;
-        const vy = (-y1p - cyp) / ry;
+        const opposite = large_arc != sweep;
+        // The fourth power of a large radius only fits into double precision.
+        const arc = ArcCenter.find(f32, p0, p1, rx_abs, ry_abs, cos_phi, sin_phi, opposite) orelse
+            ArcCenter.find(f64, p0, p1, rx_abs, ry_abs, cos_phi, sin_phi, opposite) orelse return;
+        const rx = arc.rx;
+        const ry = arc.ry;
+        const cx = arc.cx;
+        const cy = arc.cy;
+        const ux = arc.ux;
+        const uy = arc.uy;
+        const vx = arc.vx;
+        const vy = arc.vy;
 
         const theta1 = vecAngle(1.0, 0.0, ux, uy);
         var dtheta = vecAngle(ux, uy, vx, vy);
@@ -235,7 +242,72 @@ pub const PathBuilder = struct {
     fn pushPoint(self: *PathBuilder, p: Point) PathError!void {
         if (self.total_points >= self.limits.max_total_points) return error.PointLimitExceeded;
         try self.cur_points.append(self.allocator, p);
+        self.pen = p;
+        self.end_direction = null;
         self.total_points += 1;
+    }
+};
+
+/// An arc by its center, with radii large enough to reach both ends.
+const ArcCenter = struct {
+    rx: f32,
+    ry: f32,
+    cx: f32,
+    cy: f32,
+    /// From the center to the ends, where the ellipse is the unit circle.
+    ux: f32,
+    uy: f32,
+    vx: f32,
+    vy: f32,
+
+    /// Calculates in `T`. Null if something does not fit into it or the result.
+    fn find(comptime T: type, p0: Point, p1: Point, rx_in: T, ry_in: T, cos_phi: T, sin_phi: T, opposite: bool) ?ArcCenter {
+        const x0: T = p0.x;
+        const y0: T = p0.y;
+        const x1: T = p1.x;
+        const y1: T = p1.y;
+        var rx = rx_in;
+        var ry = ry_in;
+
+        const dx = (x0 - x1) * 0.5;
+        const dy = (y0 - y1) * 0.5;
+        const x1p = cos_phi * dx + sin_phi * dy;
+        const y1p = -sin_phi * dx + cos_phi * dy;
+
+        const lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+        if (lambda > 1.0) {
+            const s = @sqrt(lambda);
+            rx *= s;
+            ry *= s;
+        }
+
+        const rx2 = rx * rx;
+        const ry2 = ry * ry;
+        const x1p2 = x1p * x1p;
+        const y1p2 = y1p * y1p;
+
+        const whole = rx2 * ry2;
+        const den = rx2 * y1p2 + ry2 * x1p2;
+        if (!(std.math.isFinite(whole) and std.math.isFinite(den))) return null;
+        const num = @max(0.0, whole - rx2 * y1p2 - ry2 * x1p2);
+        const coef_mag = if (den > 0.0) @sqrt(num / den) else 0.0;
+        const coef = if (opposite) coef_mag else -coef_mag;
+
+        const cxp = coef * (rx * y1p / ry);
+        const cyp = coef * -(ry * x1p / rx);
+
+        const out: ArcCenter = .{
+            .rx = @floatCast(rx),
+            .ry = @floatCast(ry),
+            .cx = @floatCast(cos_phi * cxp - sin_phi * cyp + (x0 + x1) * 0.5),
+            .cy = @floatCast(sin_phi * cxp + cos_phi * cyp + (y0 + y1) * 0.5),
+            .ux = @floatCast((x1p - cxp) / rx),
+            .uy = @floatCast((y1p - cyp) / ry),
+            .vx = @floatCast((-x1p - cxp) / rx),
+            .vy = @floatCast((-y1p - cyp) / ry),
+        };
+        for ([_]f32{ out.rx, out.ry, out.cx, out.cy, out.ux, out.uy, out.vx, out.vy }) |v| if (!std.math.isFinite(v)) return null;
+        return out;
     }
 };
 
@@ -493,9 +565,7 @@ fn secondDifference(a: Point, b: Point, c: Point) f32 {
 }
 
 fn dist(a: Point, b: Point) f32 {
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    return @sqrt(dx * dx + dy * dy);
+    return transform.length(b.x - a.x, b.y - a.y);
 }
 
 fn vecAngle(ux: f32, uy: f32, vx: f32, vy: f32) f32 {

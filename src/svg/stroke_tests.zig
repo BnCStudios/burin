@@ -52,6 +52,37 @@ test "square dots turn with the path" {
     });
 }
 
+test "short lines turn square caps" {
+    // The diamond of the test above around (20, 20), not a square from 15 to 25.
+    const diamond: []const Expected = &.{
+        .{ 25, 19, 255 }, .{ 25, 20, 255 }, .{ 14, 20, 255 }, .{ 19, 14, 255 }, .{ 24, 24, 0 }, .{ 15, 15, 0 }, .{ 15, 24, 0 }, .{ 24, 15, 0 },
+    };
+    const square = "stroke-width='10' stroke-linecap='square' ";
+    inline for (.{
+        "M20 20l.00001 .00001",
+        "M20 20l0 0l.00001 .00001",
+        "M20 20l.00001 .00001z",
+        "M20 20q.00001 .00001 .00001 .00001",
+        "M20 20c0 0 0 0 .00001 .00001",
+        "M20 20a5 5 0 0 1 .000005 .000005",
+    }) |d| {
+        try expectAlphas(comptime stroked(d, square), diamond);
+        // The first dash is as short, or has no length.
+        try expectAlphas(comptime stroked(d, square ++ "stroke-dasharray='5'"), diamond);
+        try expectAlphas(comptime stroked(d, square ++ "stroke-dasharray='0 5'"), diamond);
+    }
+    // Its square is nothing in single precision.
+    try expectAlphas(comptime stroked("M0 0l1e-30 1e-30", square ++ "transform='translate(20 20)'"), diamond);
+    // Without length it stays upright.
+    try expectAlphas(comptime stroked("M20 20l0 0", square), &.{ .{ 24, 24, 255 }, .{ 15, 15, 255 }, .{ 25, 20, 0 }, .{ 14, 20, 0 } });
+
+    // At the ends of a longer line: half of the diamond on the outer side.
+    try expectAlphas(comptime stroked("M20 20l.00001 .00001H40", square), &.{ .{ 14, 20, 255 }, .{ 15, 15, 0 }, .{ 44, 24, 255 } });
+    try expectAlphas(comptime stroked("M0 20H20l.00001 .00001", square), &.{ .{ 25, 19, 255 }, .{ 24, 24, 0 }, .{ 10, 15, 255 } });
+    try expectAlphas(comptime stroked("M20 20l.00001 .00001H40", square ++ "stroke-dasharray='4 99'"), &.{ .{ 14, 20, 255 }, .{ 15, 15, 0 }, .{ 28, 24, 255 } });
+    try expectAlphas(comptime stroked("M0 20H20l.00001 .00001", square ++ "stroke-dasharray='99'"), &.{ .{ 25, 19, 255 }, .{ 24, 24, 0 } });
+}
+
 test "a dash that ends at the start leaves no dot" {
     try expectAlphas(comptime stroked("M10 5H50", "stroke-width='4' stroke-linecap='round' stroke-dasharray='10' stroke-dashoffset='10'"), &.{
         .{ 10, 5, 0 }, .{ 25, 5, 255 },
