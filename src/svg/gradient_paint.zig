@@ -58,7 +58,9 @@ pub const Sampler = struct {
 const Geometry = union(enum) {
     /// All of it has the color of the last stop.
     degenerate,
-    line: struct { x: f32, y: f32, dx: f32, dy: f32, square: f32 },
+    /// `wide_dx` and `wide_dy` are the same vector, also where it does not fit
+    /// into single precision.
+    line: struct { x: f32, y: f32, dx: f32, dy: f32, square: f32, wide_dx: f64, wide_dy: f64 },
     circle: struct { x: f32, y: f32, r: f32 },
     /// Circles that grow from the focal point to the outer circle, whose center
     /// is at `cx`, `cy` from there. `inner` is its radius squared less the square
@@ -68,11 +70,21 @@ const Geometry = union(enum) {
     fn linear(g: *const svg.Gradient, reference: svg.Size) Geometry {
         const x = g.x1.of(reference.width);
         const y = g.y1.of(reference.height);
-        const dx = g.x2.of(reference.width) - x;
-        const dy = g.y2.of(reference.height) - y;
+        const x2 = g.x2.of(reference.width);
+        const y2 = g.y2.of(reference.height);
+        const dx = x2 - x;
+        const dy = y2 - y;
         if (dx == 0.0 and dy == 0.0) return .degenerate;
         const square = dx * dx + dy * dy;
-        return .{ .line = .{ .x = x, .y = y, .dx = dx, .dy = dy, .square = square } };
+        return .{ .line = .{
+            .x = x,
+            .y = y,
+            .dx = dx,
+            .dy = dy,
+            .square = square,
+            .wide_dx = @as(f64, x2) - x,
+            .wide_dy = @as(f64, y2) - y,
+        } };
     }
 
     fn radial(g: *const svg.Gradient, reference: svg.Size) Geometry {
@@ -108,19 +120,21 @@ const Geometry = union(enum) {
         switch (self) {
             .degenerate => return null,
             .line => |l| {
-                const x = p.x - l.x;
-                const y = p.y - l.y;
                 if (l.square >= std.math.floatMin(f32) and std.math.isFinite(l.square)) {
-                    const t = (x * l.dx + y * l.dy) / l.square;
+                    const t = ((p.x - l.x) * l.dx + (p.y - l.y) * l.dy) / l.square;
                     if (std.math.isFinite(t)) return t;
                 }
-                // Products that do not fit into single precision.
-                const dx: f64 = l.dx;
-                const dy: f64 = l.dy;
-                return narrow((x * dx + y * dy) / (dx * dx + dy * dy));
+                // Lengths or products that do not fit into single precision.
+                const x = @as(f64, p.x) - l.x;
+                const y = @as(f64, p.y) - l.y;
+                return narrow((x * l.wide_dx + y * l.wide_dy) / (l.wide_dx * l.wide_dx + l.wide_dy * l.wide_dy));
             },
             .circle => |c| {
-                return transform.length(p.x - c.x, p.y - c.y) / c.r;
+                const t = transform.length(p.x - c.x, p.y - c.y) / c.r;
+                if (std.math.isFinite(t)) return t;
+                const x = @as(f64, p.x) - c.x;
+                const y = @as(f64, p.y) - c.y;
+                return narrow(@sqrt(x * x + y * y) / c.r);
             },
             .focal => |f| {
                 // The positive t for which `p` is on the circle with the radius

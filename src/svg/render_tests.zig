@@ -553,6 +553,28 @@ test "lengths whose squares only fit into double precision" {
     try expectAlpha(round, 36, 36, 0);
 }
 
+test "gradients longer than single precision holds" {
+    const stops = "<stop stop-color='red'/><stop offset='1' stop-color='blue'/>";
+    const rect = "<rect width='3e38' height='3e38' fill='url(#g)'/></svg>";
+    const cases = .{
+        // 6e38 long, and 3e38 of it before the picture.
+        .{ "<linearGradient id='g' gradientUnits='userSpaceOnUse' x1='-100%' x2='100%'>" ++ stops ++ "</linearGradient>", 0.5 + 0.5 / 48.0, 0.5 + 23.5 / 48.0 },
+        // The far corner is 4.15 radii away.
+        .{ "<radialGradient id='g' gradientUnits='userSpaceOnUse' cx='0' cy='0' r='1e38' spreadMethod='repeat'>" ++ stops ++ "</radialGradient>", @sqrt(2.0) * 3.0 * 0.5 / 24.0, @sqrt(2.0) * 3.0 * 23.5 / 24.0 - 4.0 },
+    };
+    inline for (cases) |c| {
+        var image = try root.renderSvg(gpa, "<svg width='3e38' height='3e38'>" ++ c[0] ++ rect, 24, 24, .{});
+        defer image.deinit();
+        inline for (.{ 0, 23 }, .{ c[1], c[2] }) |at, t| {
+            const pixel = image.getPixel(at, at);
+            errdefer std.debug.print("{d}: {any}\n", .{ at, pixel });
+            try std.testing.expectApproxEqAbs(@as(f32, 255.0 * (1.0 - t)), @as(f32, @floatFromInt(pixel.r)), 1.5);
+            try std.testing.expectApproxEqAbs(@as(f32, 255.0 * t), @as(f32, @floatFromInt(pixel.b)), 1.5);
+            try std.testing.expectEqual(255, pixel.a);
+        }
+    }
+}
+
 test "opacity multiplies down the tree" {
     var image = try draw("<svg width='10' height='10'><g opacity='0.5'><rect width='10' height='10' opacity='0.5'/></g></svg>");
     defer image.deinit();
