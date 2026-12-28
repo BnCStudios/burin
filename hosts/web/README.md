@@ -2,7 +2,7 @@
 
 [`src/web_app.zig`](../../src/web_app.zig) defines the records, flags and outcomes, and its `renderHtml` and `renderCss` write the page. [`burin_app.mjs`](burin_app.mjs) runs a WebGL2 app and [`burin_dom_effects.mjs`](burin_dom_effects.mjs) runs an app made of ordinary HTML. Both share [`burin_effects.mjs`](burin_effects.mjs). The app module decides everything. The host only moves bytes and performs the browser effects that the app queues as `EffectCommand` records.
 
-Serve the page with `script-src 'self' 'wasm-unsafe-eval'` and `style-src 'self'`. Browsers need the first token to compile any Wasm. The page has no inline script or style.
+Serve the page with `script-src 'self' 'wasm-unsafe-eval'` and `style-src 'self'`. Browsers need `'wasm-unsafe-eval'` to compile any Wasm. The page has no inline script or style.
 
 The host calls the exports below when they exist. Only `memory` is required. Pointers and lengths are `u32`, and every record table is little-endian.
 
