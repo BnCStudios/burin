@@ -54,11 +54,22 @@ pub const DocumentOptions = struct {
     color_scheme: ?ColorScheme = null,
     /// Color for the browser's own bars, as an opaque 0xRRGGBBAA.
     theme_color: ?u32 = null,
+    /// Links the stylesheet at this address instead of using `styles`. This and
+    /// the two fields below take a path relative to the page, such as
+    /// "./_burin/components.css", a root-relative path or an https:// address.
+    stylesheet_href: ?Text = null,
+    /// Optional `<link rel="agent-manifest" href="...">`.
+    manifest_href: ?Text = null,
+    /// Optional `<script type="module" src="...">` entries.
+    module_scripts: []const Text = &.{},
 
     /// Fails before any output.
     fn check(self: DocumentOptions) !void {
         if (self.navigation and self.fragments) return error.ConflictingRouters;
         if (self.icon) |address| try ui.sharedAsset(address);
+        if (self.stylesheet_href) |address| try ui.documentAsset(address);
+        if (self.manifest_href) |address| try ui.documentAsset(address);
+        for (self.module_scripts) |address| try ui.documentAsset(address);
         if (self.theme_color) |color| if (color & 0xff != 0xff) return error.InvalidThemeColor;
     }
 
@@ -97,9 +108,9 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
     const surface = ui.usesSurface(page.children) or ui.usesSurface(app.panel);
     // A local update replaces the workspace, which would reload the embed.
     if (surface and options.session) return error.SurfaceInSession;
-    const linked: ?Text = if (options.styles == .linked) options.styles.linked else null;
-    if (linked) |path| try ui.local(path);
-    const shared = linked != null and std.mem.eql(u8, linked.?, shared_styles);
+    if (options.stylesheet_href == null and options.styles == .linked) try ui.local(options.styles.linked);
+    const linked: ?Text = options.stylesheet_href orelse if (options.styles == .linked) options.styles.linked else null;
+    const shared = options.stylesheet_href == null and linked != null and std.mem.eql(u8, linked.?, shared_styles);
     const doc: html.Document = .{
         .title = page.title,
         .navigation = options.navigation,
@@ -109,6 +120,8 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         // A visit or fragment can bring a button to a page that had none.
         .controls = usesControls(app),
         .stylesheet = if (shared) shared_styles else null,
+        .manifest = options.manifest_href,
+        .module_scripts = options.module_scripts,
     };
     try doc.openHead(out);
     try options.head(out);
@@ -206,6 +219,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try out.writeAll("<section data-burin-region");
                 try attribute(out, "id", f.id);
                 try item.attributeStyle(out);
+                try writeDataAttrs(out, f.data_attrs);
                 try out.writeAll(">");
                 try nodes(out, f.children, state, cursor);
                 try out.writeAll("</section>");
@@ -301,7 +315,9 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try attribute(out, "action", form.action);
                 cursor.forms += 1;
                 if (cursor.navigation) try out.writeAll(" data-burin-nav");
-                try out.print(" data-burin-form=\"{d}-{d}\">", .{ cursor.scope, cursor.forms });
+                try out.print(" data-burin-form=\"{d}-{d}\"", .{ cursor.scope, cursor.forms });
+                try writeDataAttrs(out, form.data_attrs);
+                try out.writeAll(">");
                 try nodes(out, form.children, state, cursor);
                 try out.writeAll("</form>");
             },
@@ -313,6 +329,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try item.attributeStyle(out);
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
+                try writeDataAttrs(out, field.data_attrs);
                 if (field.required) try out.writeAll(" required");
                 try out.writeAll(">");
                 const value = if (state) |s| s.fieldValue(item.node) else field.value;
@@ -390,6 +407,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                     try attribute(out, "name", button.name);
                     try attribute(out, "value", button.value);
                 }
+                try writeDataAttrs(out, button.data_attrs);
                 if (!button.validate) try out.writeAll(" formnovalidate");
                 try out.writeAll(">");
                 try escape(out, button.label);
@@ -409,6 +427,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 } else if (cursor.session and edited != null) {
                     try out.writeAll(" data-burin-edited");
                 }
+                try writeDataAttrs(out, field.data_attrs);
                 if (field.required) try out.writeAll(" required");
                 try out.writeAll("></label>");
             },
@@ -419,6 +438,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try item.attributeStyle(out);
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
+                try writeDataAttrs(out, field.data_attrs);
                 if (field.required) try out.writeAll(" required");
                 // Native disabled would exempt a required select from validation.
                 if (field.options.len == 0) try out.writeAll(if (field.required) " aria-disabled=\"true\" tabindex=\"-1\"" else " disabled");
@@ -441,6 +461,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
                 try attribute(out, "value", field.value);
+                try writeDataAttrs(out, field.data_attrs);
                 const edited = if (state) |s| s.edited(field.id) else null;
                 const checked = if (edited) |value| value.len != 0 and std.mem.eql(u8, value, field.value) else field.checked;
                 if (checked) try out.writeAll(" checked");
@@ -488,9 +509,22 @@ fn link(out: *Writer, item: ui.Link, navigation: bool) !void {
     try identity(out, item.id);
     if (item.active) try out.writeAll(" aria-current=\"page\"");
     if (navigation) try out.writeAll(if (item.external) " data-burin-reload" else " data-burin-nav");
+    try writeDataAttrs(out, item.data_attrs);
     try out.writeAll(">");
     try escape(out, item.label);
     try out.writeAll("</a>");
+}
+
+fn writeDataAttrs(out: *Writer, attrs: []const ui.DataAttr) !void {
+    for (attrs) |a| {
+        // `ui.validate` rejects these. Never emit one from an unvalidated tree.
+        a.check() catch continue;
+        try out.writeAll(" data-");
+        try out.writeAll(a.name);
+        try out.writeAll("=\"");
+        try escapeExact(out, a.value);
+        try out.writeAll("\"");
+    }
 }
 
 fn identity(out: *Writer, id: u32) !void {
@@ -671,16 +705,20 @@ fn attribute(out: *Writer, comptime name: Text, value: Text) !void {
     try out.writeAll("\"");
 }
 
-/// Keeps carriage returns, which the HTML parser turns into newlines.
 fn exactAttribute(out: *Writer, comptime name: Text, value: Text) !void {
     try out.writeAll(" " ++ name ++ "=\"");
+    try escapeExact(out, value);
+    try out.writeAll("\"");
+}
+
+/// Keeps carriage returns, which the HTML parser turns into newlines.
+fn escapeExact(out: *Writer, value: Text) !void {
     var lines = std.mem.splitScalar(u8, value, '\r');
     try escape(out, lines.first());
     while (lines.next()) |line| {
         try out.writeAll("&#13;");
         try escape(out, line);
     }
-    try out.writeAll("\"");
 }
 
 fn escape(out: *Writer, value: Text) !void {
@@ -1963,13 +2001,13 @@ test "slide clocks keep separate timelines and use wide durations" {
 /// The clock timeline a checked slide radio selects, as its animation-name.
 fn slideTimeline(sheet: Text, clock: Text, group: Text, value: usize) !Text {
     var buf: [256]u8 = undefined;
-    const rule = try std.fmt.bufPrint(&buf, ".burin [data-burin-style=\"{s}\"]:has([data-burin-style=\"{s}\"] input[data-burin-slide][value=\"{d}\"]:checked){{", .{ clock, group, value });
+    const rule = try std.mem.print(&buf, ".burin [data-burin-style=\"{s}\"]:has([data-burin-style=\"{s}\"] input[data-burin-slide][value=\"{d}\"]:checked){{", .{ clock, group, value });
     try std.testing.expectEqual(1, std.mem.count(u8, sheet, rule));
     const body = sheet[std.mem.find(u8, sheet, rule).? + rule.len ..];
     const start = (std.mem.find(u8, body, "animation-name:") orelse return error.MissingTimeline) + "animation-name:".len;
     const name = body[start..][0..std.mem.findScalar(u8, body[start..], ';').?];
     // Each timeline has exactly one definition.
-    const keyframes = try std.fmt.bufPrint(&buf, "@keyframes {s}{{", .{name});
+    const keyframes = try std.mem.print(&buf, "@keyframes {s}{{", .{name});
     try std.testing.expectEqual(1, std.mem.count(u8, sheet, keyframes));
     return name;
 }
@@ -2024,7 +2062,7 @@ test "slide dot groups across a breakpoint restart the one clock with their own 
         // A new animation-name is what restarts the CSS clock at this slide.
         try t.expect(!std.mem.eql(u8, playing, next));
         var buf: [64]u8 = undefined;
-        const start = try std.fmt.bufPrint(&buf, "@keyframes {s}{{0%{{--burin-step:0;", .{next});
+        const start = try std.mem.print(&buf, "@keyframes {s}{{0%{{--burin-step:0;", .{next});
         try t.expect(std.mem.find(u8, sheet, start) != null);
         playing = next;
     }
@@ -2061,7 +2099,7 @@ test "commands add no shell controls and an authored launcher is an ordinary nod
     const rule = std.mem.sliceTo(css[pos..], '}');
     const submit = ui.resolve(app, .submit, .{});
     var expected: [64]u8 = undefined;
-    try t.expect(std.mem.find(u8, rule, try std.fmt.bufPrint(&expected, "background-color:#{x:0>8};", .{submit.background})) != null);
+    try t.expect(std.mem.find(u8, rule, try std.mem.print(&expected, "background-color:#{x:0>8};", .{submit.background})) != null);
     try t.expect(std.mem.find(u8, rule, "border-radius:3px;") != null);
     try t.expect(std.mem.find(u8, css, "header") == null);
 }
@@ -2415,4 +2453,123 @@ test "copy and toggle buttons link one script and stay routable" {
     const rule = std.mem.find(u8, out.buffered(), ".burin details{") orelse return error.MissingStyle;
     try t.expect(std.mem.find(u8, std.mem.sliceTo(out.buffered()[rule..], '}'), "padding:10px;") != null);
     try t.expect(std.mem.find(u8, std.mem.sliceTo(out.buffered()[rule..], '}'), "--burin-inset:10px;") != null);
+}
+
+test "data_attrs emit escaped and never collide with or break out of the markup" {
+    const app: ui.App = .{
+        .name = "Attrs",
+        .pages = &.{.{
+            .path = "/",
+            .title = "Attrs",
+            .children = &.{
+                .{ .form = .{
+                    .action = "/run",
+                    .children = &.{
+                        .{ .input = .{
+                            .id = 1,
+                            .name = "api_key",
+                            .label = "Key",
+                            .kind = .password,
+                            .data_attrs = &.{
+                                .{ .name = "agent-check", .value = "key" },
+                            },
+                        } },
+                        .{ .textarea = .{
+                            .id = 2,
+                            .name = "prompt",
+                            .label = "Prompt",
+                            .data_attrs = &.{.{ .name = "agent-check", .value = "input" }},
+                        } },
+                        .{ .submit = .{
+                            .id = 3,
+                            .label = "Send",
+                            .name = "act",
+                            .value = "send",
+                            .data_attrs = &.{.{ .name = "agent-check", .value = "send\"quoted" }},
+                        } },
+                    },
+                } },
+                .{ .link = .{
+                    .id = 4,
+                    .label = "Docs",
+                    .path = "https://example.org/docs",
+                    .external = true,
+                    .data_attrs = &.{.{ .name = "testid", .value = "docs_link" }},
+                } },
+            },
+        }},
+    };
+    var buf: [8192]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    const html_out = out.buffered();
+    try std.testing.expect(std.mem.find(u8, html_out, "data-agent-check=\"key\"") != null);
+    try std.testing.expect(std.mem.find(u8, html_out, "data-agent-check=\"input\"") != null);
+    try std.testing.expect(std.mem.find(u8, html_out, "data-agent-check=\"send&quot;quoted\"") != null);
+    try std.testing.expect(std.mem.find(u8, html_out, "data-testid=\"docs_link\"") != null);
+
+    // Rendered without validation, bad attributes are left out.
+    out.end = 0;
+    try link(&out, .{ .id = 7, .label = "Go", .path = "/", .data_attrs = &.{
+        .{ .name = "BadName!", .value = "x" },
+        .{ .name = "burin-id", .value = "99" },
+        .{ .name = "burin-reload", .value = "" },
+        .{ .name = "nul", .value = "\x00" },
+        .{ .name = "ok", .value = "1" },
+    } }, true);
+    try std.testing.expectEqualStrings("<a href=\"/\" data-burin-id=\"7\" data-burin-nav data-ok=\"1\">Go</a>", out.buffered());
+
+    // The HTML parser would turn a bare carriage return into a newline.
+    out.end = 0;
+    try writeDataAttrs(&out, &.{
+        .{ .name = "cr", .value = "a\rb" },
+        .{ .name = "crlf", .value = "\"a\r\n&b\r" },
+        .{ .name = "lf", .value = "a\nb" },
+    });
+    try std.testing.expectEqualStrings(" data-cr=\"a&#13;b\" data-crlf=\"&quot;a&#13;\n&amp;b&#13;\" data-lf=\"a\nb\"", out.buffered());
+}
+
+test "a stylesheet override carries the marker that client updates replace" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Head", .pages = &.{.{ .path = "/", .title = "Head", .children = &.{} }} };
+    var buf: [4096]u8 = undefined;
+    for ([_]Styles{ .{ .linked = shared_styles }, .{ .linked = "/other.css" }, .{ .linked = "" }, .embedded }) |source|
+        for ([_]Text{ "./custom.css", shared_styles }) |href| {
+            var out = Writer.fixed(&buf);
+            try documentWithOptions(app, &.{}, &out, .{ .navigation = true, .styles = source, .stylesheet_href = href });
+            var expected: [128]u8 = undefined;
+            const marked = try std.mem.print(&expected, "<link rel=\"stylesheet\" data-burin-styles href=\"{s}\"></head>", .{href});
+            try t.expect(std.mem.find(u8, out.buffered(), marked) != null);
+            try t.expectEqual(1, std.mem.count(u8, out.buffered(), "rel=\"stylesheet\""));
+            try t.expect(std.mem.find(u8, out.buffered(), "<style") == null);
+        };
+    // Without an override the linked path still has to be valid.
+    var out = Writer.fixed(&buf);
+    try t.expectError(error.InvalidPath, documentWithOptions(app, &.{}, &out, .{ .styles = .{ .linked = "" } }));
+    try t.expectEqual(0, out.buffered().len);
+}
+
+test "documents validate the stylesheet override, manifest and module scripts before output" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Head", .pages = &.{.{ .path = "/", .title = "Head", .children = &.{} }} };
+    var buf: [4096]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    for ([_]Text{ "./_burin/app.v1", "app.v1", "/app.v1", "https://cdn.example.org/app.v1" }) |good| {
+        out.end = 0;
+        try documentWithOptions(app, &.{}, &out, .{ .stylesheet_href = good, .manifest_href = good, .module_scripts = &.{ "./first.mjs", good } });
+        var expected: [128]u8 = undefined;
+        try t.expect(std.mem.find(u8, out.buffered(), try std.mem.print(&expected, "<link rel=\"agent-manifest\" href=\"{s}\">", .{good})) != null);
+        try t.expect(std.mem.find(u8, out.buffered(), try std.mem.print(&expected, "<script type=\"module\" src=\"{s}\"></script>", .{good})) != null);
+    }
+    out.end = 0;
+    for ([_]Text{
+        "",              "./",                  ".//cdn.example/a.js",   "../a.js",  "./../a.js", "/a/../b.js",  "/a/%2e%2e/b.js", "//cdn.example/a.js",
+        "http://a/b.js", "javascript:alert(1)", "./https://a.test/b.js", "a\x00.js", "./a\n.js",  "/a.js\"><b>", "./dir/",         "\xff",
+    }) |bad| {
+        try t.expectError(error.InvalidPath, documentWithOptions(app, &.{}, &out, .{ .stylesheet_href = bad }));
+        try t.expectError(error.InvalidPath, documentWithOptions(app, &.{}, &out, .{ .manifest_href = bad }));
+        try t.expectError(error.InvalidPath, documentWithOptions(app, &.{}, &out, .{ .module_scripts = &.{ "./good.mjs", bad } }));
+    }
+    try t.expectError(error.InvalidText, documentWithOptions(app, &.{}, &out, .{ .manifest_href = "https://a.test/\xff" }));
+    try t.expectEqual(0, out.buffered().len);
 }

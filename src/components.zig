@@ -18,6 +18,22 @@ pub const Tokens = struct {
         return self.focus orelse self.accent;
     }
 };
+/// An extra `data-` attribute for HTML. The name omits that prefix, uses only
+/// [a-z0-9_-] and cannot be `burin` or start with `burin-`, which hosts reserve.
+/// Each name can appear once per component.
+pub const DataAttr = struct {
+    name: Text,
+    value: Text,
+
+    pub fn check(self: DataAttr) !void {
+        if (self.name.len == 0 or std.mem.eql(u8, self.name, "burin") or std.mem.startsWith(u8, self.name, "burin-")) return error.InvalidDataAttr;
+        for (self.name) |ch| switch (ch) {
+            'a'...'z', '0'...'9', '-', '_' => {},
+            else => return error.InvalidDataAttr,
+        };
+        try checkText(self.value);
+    }
+};
 pub const Link = struct {
     id: u32,
     label: Text,
@@ -28,13 +44,14 @@ pub const Link = struct {
     external: bool = false,
     active: bool = false,
     style: Style = .{},
+    data_attrs: []const DataAttr = &.{},
 
     /// Consecutive parts of the destination, for writing without a buffer.
     pub fn target(self: Link) [3]Text {
         return .{ self.path, if (self.query.len == 0) "" else "?", self.query };
     }
 };
-pub const Field = struct { id: u32, name: Text, label: Text, value: Text = "", placeholder: Text = "", required: bool = false };
+pub const Field = struct { id: u32, name: Text, label: Text, value: Text = "", placeholder: Text = "", required: bool = false, data_attrs: []const DataAttr = &.{} };
 pub const Button = struct {
     id: u32,
     label: Text,
@@ -45,18 +62,19 @@ pub const Button = struct {
     variant: enum { primary, secondary, danger } = .primary,
     /// Always use ordinary host form handling, bypassing Interaction.update.
     delegate: bool = false,
+    data_attrs: []const DataAttr = &.{},
 };
 pub const Method = enum { post, get };
 pub const Hidden = struct { name: Text, value: Text };
-pub const Fragment = struct { id: Text, children: []const Node };
+pub const Fragment = struct { id: Text, children: []const Node, data_attrs: []const DataAttr = &.{} };
 pub const List = []const Node;
 pub const ListRow = []const Node;
-pub const Form = struct { action: Text, method: Method = .post, fragment: ?Text = null, children: []const Node };
+pub const Form = struct { action: Text, method: Method = .post, fragment: ?Text = null, children: []const Node, data_attrs: []const DataAttr = &.{} };
 pub const InputKind = enum { text, email, search, password };
-pub const Input = struct { id: u32, name: Text, label: Text, kind: InputKind = .text, value: Text = "", required: bool = false };
+pub const Input = struct { id: u32, name: Text, label: Text, kind: InputKind = .text, value: Text = "", required: bool = false, data_attrs: []const DataAttr = &.{} };
 pub const Option = struct { value: Text, label: Text, selected: bool = false };
-pub const Select = struct { id: u32, name: Text, label: Text, options: []const Option, required: bool = false };
-pub const Checkbox = struct { id: u32, name: Text, label: Text, value: Text = "on", checked: bool = false, required: bool = false };
+pub const Select = struct { id: u32, name: Text, label: Text, options: []const Option, required: bool = false, data_attrs: []const DataAttr = &.{} };
+pub const Checkbox = struct { id: u32, name: Text, label: Text, value: Text = "on", checked: bool = false, required: bool = false, data_attrs: []const DataAttr = &.{} };
 /// An anonymous disclosure (`id` zero) keeps the legacy projection: HTML uses
 /// browser-owned `<details>`, while canvas and native widgets always show its
 /// children because nothing can toggle it there. A nonzero `id` makes the
@@ -911,6 +929,14 @@ pub fn sharedAsset(address: Text) !void {
     if (!std.mem.startsWith(u8, address, "https://") and !std.mem.startsWith(u8, address, "/")) return error.InvalidPath;
     try mediaAddress(address);
 }
+/// Accept an asset that a document names itself: a path relative to the page,
+/// maybe after "./", a root-relative path or a complete https:// address.
+pub fn documentAsset(address: Text) !void {
+    if (!std.mem.startsWith(u8, address, "./")) return mediaAddress(address);
+    const path = address[2..];
+    if (path.len == 0 or path[0] == '/' or path[path.len - 1] == '/') return error.InvalidPath;
+    try mediaPath(path);
+}
 fn isHexDigit(ch: u8) bool {
     return std.ascii.isHex(ch);
 }
@@ -1005,6 +1031,13 @@ fn checkActions(nodes: []const Node, page: Page, panel: []const Node) error{ Unk
             }
         }
         try checkActions(childrenOf(n), page, panel);
+    }
+}
+
+fn checkDataAttrs(attrs: []const DataAttr) !void {
+    for (attrs, 0..) |attr, i| {
+        try attr.check();
+        for (attrs[0..i]) |prior| if (std.mem.eql(u8, prior.name, attr.name)) return error.DuplicateDataAttr;
     }
 }
 
@@ -1124,6 +1157,7 @@ const Check = struct {
     fn link(self: *Check, l: Link) !void {
         try validStyle(l.style);
         try self.add(l.id, l.label);
+        try checkDataAttrs(l.data_attrs);
         if (l.external and std.mem.startsWith(u8, l.path, "https://")) {
             try checkText(l.path);
             if (l.query.len != 0) return error.InvalidQuery;
@@ -1247,6 +1281,7 @@ const Check = struct {
             },
             .fragment => |f| {
                 try validateFragment(f.id);
+                try checkDataAttrs(f.data_attrs);
                 var body = scope;
                 body.fragment = true;
                 try self.walk(f.children, depth + 1, body);
@@ -1295,6 +1330,7 @@ const Check = struct {
             .form => |f| {
                 if (in_form) return error.NestedForm;
                 try local(f.action);
+                try checkDataAttrs(f.data_attrs);
                 self.method = f.method;
                 if (f.fragment) |id| try validateFragment(id);
                 var body = scope;
@@ -1303,6 +1339,7 @@ const Check = struct {
             },
             .textarea => |f| {
                 try self.field(f.id, f.label, f.name, scope);
+                try checkDataAttrs(f.data_attrs);
                 try conditional(scope, f.required, error.ConditionalValidation);
                 try checkText(f.value);
                 try checkText(f.placeholder);
@@ -1311,6 +1348,7 @@ const Check = struct {
             .input => |f| {
                 if (f.kind == .password and (f.value.len != 0 or self.method == .get)) return error.InvalidPasswordField;
                 try self.field(f.id, f.label, f.name, scope);
+                try checkDataAttrs(f.data_attrs);
                 try conditional(scope, f.kind == .password, error.ConditionalPassword);
                 try conditional(scope, f.required or f.kind == .email, error.ConditionalValidation);
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
@@ -1319,6 +1357,7 @@ const Check = struct {
             },
             .select => |f| {
                 try self.field(f.id, f.label, f.name, scope);
+                try checkDataAttrs(f.data_attrs);
                 try conditional(scope, f.required, error.ConditionalValidation);
                 for (f.options, 0..) |option, i| {
                     if (option.value.len > max_value_bytes) return error.ValueTooLong;
@@ -1332,6 +1371,7 @@ const Check = struct {
             },
             .checkbox => |f| {
                 try self.field(f.id, f.label, f.name, scope);
+                try checkDataAttrs(f.data_attrs);
                 try conditional(scope, f.required, error.ConditionalValidation);
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
                 try name(f.value);
@@ -1343,6 +1383,7 @@ const Check = struct {
             .submit => |b| {
                 if (!in_form) return error.MissingForm;
                 try self.add(b.id, b.label);
+                try checkDataAttrs(b.data_attrs);
                 if (b.include_value) try name(b.name);
                 try checkText(b.value);
             },
@@ -3229,4 +3270,40 @@ test "copy and toggle actions need text or a disclosure and no embed" {
     try t.expectError(error.UnknownControl, state.activate(app, 2));
     _ = try state.activate(app, 3);
     try t.expectEqual(true, state.disclosureOpen(app, 3).?);
+}
+
+test "data attributes need a safe unreserved name and valid text on every node that has them" {
+    const check = struct {
+        fn all(attrs: []const DataAttr, expected: ?anyerror) !void {
+            const link: Link = .{ .id = 1, .label = "Link", .path = "/", .data_attrs = attrs };
+            const external: Link = .{ .id = 1, .label = "Link", .path = "https://example.org/", .external = true, .data_attrs = attrs };
+            const controls = [_]Node{
+                .{ .textarea = .{ .id = 1, .name = "f", .label = "F", .data_attrs = attrs } },
+                .{ .input = .{ .id = 1, .name = "f", .label = "F", .data_attrs = attrs } },
+                .{ .select = .{ .id = 1, .name = "f", .label = "F", .options = &.{}, .data_attrs = attrs } },
+                .{ .checkbox = .{ .id = 1, .name = "f", .label = "F", .data_attrs = attrs } },
+                .{ .submit = .{ .id = 1, .name = "f", .label = "F", .value = "", .data_attrs = attrs } },
+            };
+            for ([_]Node{
+                .{ .link = link },
+                .{ .link = external },
+                .{ .fragment = .{ .id = "f", .children = &.{}, .data_attrs = attrs } },
+                .{ .form = .{ .action = "/", .children = &.{}, .data_attrs = attrs } },
+            }) |node| try one(&.{}, &.{node}, expected);
+            for (&controls) |*control| try one(&.{}, &.{.{ .form = .{ .action = "/", .children = control[0..1] } }}, expected);
+            try one(&.{link}, &.{}, expected);
+        }
+        fn one(navigation: []const Link, children: []const Node, expected: ?anyerror) !void {
+            const result = validate(.{ .name = "Attrs", .navigation = navigation, .pages = &.{.{ .path = "/", .title = "Attrs", .children = children }} });
+            if (expected) |err| try std.testing.expectError(err, result) else try result;
+        }
+    }.all;
+    try check(&.{ .{ .name = "agent-check", .value = "" }, .{ .name = "burinate", .value = "caf\u{e9} \"&" }, .{ .name = "x_1", .value = "1" } }, null);
+    for ([_]Text{ "", "burin", "burin-id", "burin-reload", "Upper", "a b", "a=\"", "a\x00", "\xc3\xa9" }) |bad|
+        try check(&.{ .{ .name = "ok", .value = "" }, .{ .name = bad, .value = "" } }, error.InvalidDataAttr);
+    for ([_]Text{ "\x00", "a\x00b", "\xff" }) |bad| try check(&.{.{ .name = "x", .value = bad }}, error.InvalidText);
+    // A browser keeps only the first of two.
+    for ([_]Text{ "first", "second" }) |value|
+        try check(&.{ .{ .name = "testid", .value = "first" }, .{ .name = "other", .value = "" }, .{ .name = "testid", .value = value } }, error.DuplicateDataAttr);
+    try check(&.{ .{ .name = "testid", .value = "same" }, .{ .name = "testid-2", .value = "same" } }, null);
 }
