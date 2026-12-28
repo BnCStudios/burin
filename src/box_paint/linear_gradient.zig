@@ -35,16 +35,8 @@ pub const Direction = union(enum) {
                 // Like Chrome, along the sides exactly: the sine of pi as an f32
                 // is not zero, and would tilt a hard stop.
                 if (wholeQuarters(a)) |quarters| {
-                    dx = switch (quarters) {
-                        1, -3 => 1.0,
-                        -1, 3 => -1.0,
-                        else => 0.0,
-                    };
-                    dy = switch (quarters) {
-                        0, 4, -4 => -1.0,
-                        2, -2 => 1.0,
-                        else => 0.0,
-                    };
+                    dx = ([4]f32{ 0.0, 1.0, 0.0, -1.0 })[quarters];
+                    dy = ([4]f32{ -1.0, 0.0, 1.0, 0.0 })[quarters];
                 } else {
                     dx = @sin(a);
                     dy = -@cos(a);
@@ -81,14 +73,13 @@ pub const Direction = union(enum) {
     }
 };
 
-/// The quarter turns that `a` is the nearest f32 to, within one turn either way.
-/// The parser takes whole turns off, where the number is still exact.
-fn wholeQuarters(a: f32) ?i32 {
-    var quarters: i32 = -4;
-    while (quarters <= 4) : (quarters += 1) {
-        if (a == radians(@floatFromInt(quarters), 4)) return quarters;
-    }
-    return null;
+/// The quarter turns, without whole turns, when `a` is the nearest f32 to them.
+/// Beyond 1024 turns an f32 is too coarse for that to mean something, but the
+/// parser takes whole turns off other units than radians before.
+fn wholeQuarters(a: f32) ?u2 {
+    if (!(@abs(a) <= radians(1024, 1))) return null;
+    const quarters: i32 = @intFromFloat(@round(@as(f64, a) / (std.math.pi / 2.0)));
+    return if (a == radians(@floatFromInt(quarters), 4)) @intCast(@mod(quarters, 4)) else null;
 }
 
 /// `v` as an angle of which `turn` make a turn.

@@ -191,6 +191,12 @@ test "gradients along the sides do not tilt" {
             }
         }
     };
+    // No number of radians is a quarter exactly, and the nearest one counts.
+    for ([_]struct { f32, [2]f32 }{ .{ 6.2831855, .{ 0, -1 } }, .{ 12.566371, .{ 0, -1 } }, .{ -12.566371, .{ 0, -1 } }, .{ 14.137167, .{ 1, 0 } }, .{ 31.415926, .{ 0, -1 } }, .{ -7.8539815, .{ -1, 0 } } }) |c| {
+        try testing.expectEqual(c[1], try parsedAxis(c[0], "rad"));
+        const near = try parsedAxis(std.math.nextAfter(f32, c[0], inf), "rad");
+        try testing.expect(near[0] != 0 and near[1] != 0);
+    }
     for ([_]struct { f32, []const u8 }{ .{ 0.000001, "deg" }, .{ -0.000001, "deg" }, .{ 3600.0005, "deg" }, .{ 36000.003, "deg" }, .{ 16777216, "rad" } }) |c| {
         const near = try parsedAxis(c[0], c[1]);
         try testing.expect(near[0] != 0 and near[1] != 0);
