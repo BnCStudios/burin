@@ -16,6 +16,34 @@ const { apply } = Reflect;
 const nativeIsTrustedGet = (Object.getOwnPropertyDescriptor(Event.prototype, "isTrusted")
   ?? Object.getOwnPropertyDescriptor(new Event("click"), "isTrusted"))?.get;
 
+// A form exposes its controls by name, so `form.matches` can be an input called "matches".
+const { closest, getAttribute, hasAttribute, matches } = Element.prototype;
+const { focus: focusHtml } = HTMLElement.prototype;
+
+function focusElement(el) {
+  // SVG elements have a `focus` of their own.
+  if (el instanceof HTMLElement) apply(focusHtml, el, []);
+  else el.focus();
+}
+
+// A native submit would put the fields of an app's form into a URL. This one listener covers the
+// time when no host is running, and adding it again has no effect.
+const blockSubmit = (ev) => ev.preventDefault();
+const holdForms = () => document.addEventListener("submit", blockSubmit, { capture: true });
+
+/**
+ * Lets the page's forms submit natively again after a failed boot, a trap or `dispose`. A running
+ * host still prevents it.
+ */
+export function allowNativeSubmit() {
+  document.removeEventListener("submit", blockSubmit, { capture: true });
+}
+
+function requireTimeout(ms) {
+  if (!Number.isInteger(ms) || ms < 0 || ms > MAX_TIMEOUT_MS) throw new RangeError("Fetch timeout is out of range");
+  return ms;
+}
+
 // A page inside a frame can be covered or moved under the pointer, so its clicks prove nothing.
 const isFramed = window.top !== window.self;
 
@@ -49,8 +77,9 @@ function setFragment(el, html) {
 /** The element whose action an event carries. A click inside a form is not a click on the form. */
 function actionElement(ev, kind) {
   const { target } = ev;
-  if (kind === DomEvent.click) return target?.closest?.("button[data-burin-action],a[data-burin-action]");
-  return target?.hasAttribute?.("data-burin-action") && target.type !== "file" ? target : null;
+  if (!(target instanceof Element)) return null;
+  if (kind === DomEvent.click) return apply(closest, target, ["button[data-burin-action],a[data-burin-action]"]);
+  return apply(hasAttribute, target, ["data-burin-action"]) && target.type !== "file" ? target : null;
 }
 
 function valueOf(ev, el, kind) {
@@ -69,16 +98,13 @@ export class BurinDomEffectsHost {
   #queue = [];
   #isRunning = false;
   #isDisposed = false;
-  /** Open dialogs, each with the function that settles its `open_dialog` command. */
+  /** Open dialogs, each with the request id of its `open_dialog` command and the function that settles it. */
   #dialogs = new Map();
 
   constructor({ app, fetchTimeoutMs = 0, onError = (error) => console.error(error) }) {
-    if (!Number.isInteger(fetchTimeoutMs) || fetchTimeoutMs < 0 || fetchTimeoutMs > MAX_TIMEOUT_MS) {
-      throw new RangeError("Fetch timeout is out of range");
-    }
+    this.#timeoutMs = requireTimeout(fetchTimeoutMs);
     this.#app = app;
     this.#onError = onError;
-    this.#timeoutMs = fetchTimeoutMs;
   }
 
   get disposed() { return this.#isDisposed; }
@@ -98,14 +124,16 @@ export class BurinDomEffectsHost {
       }
       this.#pump();
     } catch (error) {
-      this.#stop();
+      this.dispose();
       throw error;
     }
   }
 
+  /** The page's forms stay blocked until `allowNativeSubmit`. */
   dispose() {
     if (this.#isDisposed) return;
     this.#isDisposed = true;
+    holdForms();
     this.#abort.abort();
     this.#queue.length = 0;
     for (const el of [...this.#dialogs.keys()]) this.#settleDialog(el, EffectOutcome.cancelled);
@@ -119,23 +147,17 @@ export class BurinDomEffectsHost {
     try {
       run();
     } catch (error) {
-      this.#stop();
+      this.dispose();
       this.#onError(error);
     }
   }
 
-  #stop() {
-    this.dispose();
-    // The page's forms are still there. A native submit would put their fields into a URL.
-    document.addEventListener("submit", (ev) => ev.preventDefault(), { capture: true });
-  }
-
   #forward(ev, kind) {
     const el = actionElement(ev, kind);
-    if (!el || el.matches(":disabled")) return;
+    if (!el || apply(matches, el, [":disabled"])) return;
     const app = this.#app;
     const trusted = kind === DomEvent.click && isConsentClick(ev) ? 1 : 0;
-    const action = el.getAttribute("data-burin-action");
+    const action = apply(getAttribute, el, ["data-burin-action"]);
     const value = valueOf(ev, el, kind);
     const buffer = inputOf(app);
     const head = encoder.encodeInto(action, buffer);
@@ -205,7 +227,7 @@ export class BurinDomEffectsHost {
       case EffectOp.patch_region: return this.#patchRegion(command);
       case EffectOp.open_dialog: return this.#openDialog(command);
       case EffectOp.close_dialog: return this.#closeDialog(command);
-      case EffectOp.focus: return (document.getElementById(command.target) ?? bySelector(command.target) ?? reject("No such element")).focus();
+      case EffectOp.focus: return focusElement(document.getElementById(command.target) ?? bySelector(command.target) ?? reject("No such element"));
       case EffectOp.set_value: return this.#setValue(command);
       case EffectOp.set_disabled: return this.#setDisabled(command);
       default: return runEffect(command, {
@@ -220,7 +242,11 @@ export class BurinDomEffectsHost {
   #patchRegion(command) {
     const el = byId(command.target);
     if (el.localName !== "section" || !el.hasAttribute("data-burin-region")) reject("Not a region");
-    setFragment(el, decodeText(command.body, "Fragment"));
+    this.#replaceContents(el, decodeText(command.body, "Fragment"));
+  }
+
+  #replaceContents(el, html) {
+    setFragment(el, html);
     // A dialog that leaves the page closes without an event.
     for (const dialog of [...this.#dialogs.keys()]) if (!dialog.isConnected) this.#settleDialog(dialog, EffectOutcome.cancelled);
   }
@@ -232,42 +258,64 @@ export class BurinDomEffectsHost {
     // New contents need a new answer.
     this.#settleDialog(el, EffectOutcome.cancelled);
     if (el.open) reject("Something else opened this dialog");
-    setFragment(el, html);
-    el.showModal();
+    this.#replaceContents(el, html);
+    // Page listeners run inside these calls and can dispose the host.
+    if (this.#isDisposed) throw new EffectError(EffectOutcome.cancelled, "The host was disposed");
     return new Promise((resolve, fail) => {
       const listeners = new AbortController();
-      this.#dialogs.set(el, (outcome) => {
+      const settle = (outcome) => {
         listeners.abort();
         if (outcome === EffectOutcome.ok) resolve();
         else fail(new EffectError(outcome, "The dialog was dismissed"));
-      });
+      };
+      this.#dialogs.set(el, { requestId: command.requestId, settle });
       const { signal } = listeners;
       // A file field inside the dialog raises its own `cancel`, which bubbles.
       el.addEventListener("cancel", (ev) => { if (ev.target === el) this.#settleDialog(el, EffectOutcome.cancelled); }, { signal });
       // Browsers may close without `cancel`. This event is late, so it can belong to an earlier opening.
       el.addEventListener("close", () => { if (!el.open) this.#settleDialog(el, EffectOutcome.cancelled); }, { signal });
+      try {
+        el.showModal();
+      } catch (error) {
+        fail(error);
+        this.#settleDialog(el, EffectOutcome.cancelled);
+        return;
+      }
+      // `beforetoggle` runs before the dialog opens, so a `dispose` in it finds nothing to close.
+      if (this.#isDisposed && el.open) el.close();
+      // A page listener can also cancel the opening or close the dialog, and then no event follows.
+      if (!el.open) this.#settleDialog(el, EffectOutcome.cancelled);
     });
   }
 
   #closeDialog(command) {
     const el = byId(command.target);
     if (el.localName !== "dialog") reject("Not a dialog");
+    const opening = this.#dialogs.get(el);
+    if (opening?.requestId !== command.value) reject("Not the current opening of this dialog");
+    // The browser closes a dialog before it sends `close`, so the user may already have dismissed it.
+    if (!el.open) {
+      this.#settleDialog(el, EffectOutcome.cancelled);
+      reject("The dialog was already dismissed");
+    }
     this.#settleDialog(el, EffectOutcome.ok);
   }
 
   #settleDialog(el, outcome) {
-    const settle = this.#dialogs.get(el);
-    if (!settle) return;
+    const opening = this.#dialogs.get(el);
+    if (!opening) return;
     this.#dialogs.delete(el);
-    settle(outcome);
+    opening.settle(outcome);
     if (el.open) el.close();
   }
 
   #setValue(command) {
     const el = byId(command.target);
     if (typeof el.value !== "string" || el.type === "file") reject("This element takes no value");
-    if (el.type === "checkbox") el.checked = command.body[0] === 1;
-    else el.value = decodeText(command.body, "Value");
+    if (el.type === "checkbox") {
+      if (command.body.length !== 1 || command.body[0] > 1) reject("Not a checkbox state");
+      el.checked = command.body[0] === 1;
+    } else el.value = decodeText(command.body, "Value");
   }
 
   #setDisabled(command) {
@@ -277,9 +325,13 @@ export class BurinDomEffectsHost {
   }
 }
 
-/** Loads the app module and starts it. Only the returned host holds the module's exports. */
-export async function bootBurinDomEffects({ wasmUrl, fetchTimeoutMs, onError }) {
-  const app = await instantiateWasm(resolveUrl(wasmUrl, location.href));
+/**
+ * Loads the app module and starts it. Only the returned host holds the module's exports. The page's
+ * forms are blocked from the call on, and stay so after a failure until `allowNativeSubmit`.
+ */
+export async function bootBurinDomEffects({ wasmUrl, fetchTimeoutMs = 0, onError }) {
+  holdForms();
+  const app = await instantiateWasm(resolveUrl(wasmUrl, location.href), requireTimeout(fetchTimeoutMs));
   const host = new BurinDomEffectsHost({ app, fetchTimeoutMs, onError });
   host.start();
   return host;

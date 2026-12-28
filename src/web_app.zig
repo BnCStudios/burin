@@ -48,7 +48,11 @@
 //! value 1 or 0 as one byte. `trusted` is 1 only during a click that the user made on a button or
 //! link while the page was not in a frame. Decide consent inside that call, because no later call
 //! repeats it. The page loads the host as a module script with `data-burin-dom-wasm`, and with
-//! `data-burin-fetch-timeout-ms` to bound every request.
+//! `data-burin-fetch-timeout-ms` to bound every request, including the one for the app module.
+//!
+//! No form on that page submits natively from the moment the host script runs. This also holds after
+//! a failed start, a trap or `dispose`, until the page calls `allowNativeSubmit`. Nothing covers the
+//! time before the script runs, so let the app render its forms or serve them disabled.
 //!
 //! Input and output buffers are valid only during the call that announces them. The host zeroes
 //! them afterwards.
@@ -127,6 +131,8 @@ pub const EffectOp = enum(u8) {
     /// Fills a `<dialog>` with the fragment in `body` and shows it as modal. Completes when it
     /// closes: `ok` after `close_dialog`, `cancelled` when the user dismisses it, which is a denial.
     open_dialog = 10,
+    /// `value` is the `request_id` of the `open_dialog` that this answers. Ends as `rejected` when
+    /// that opening is no longer the current one or the user has already dismissed it.
     close_dialog = 11,
     /// `target` may also be a selector.
     focus = 12,
@@ -185,6 +191,9 @@ pub const effect_to_companion: u8 = 1 << 1;
 pub const effect_wipe_body: u8 = 1 << 2;
 /// With `idle_timer_config`: also lock when the window loses focus.
 pub const effect_lock_on_blur: u8 = 1 << 3;
+// Hosts older than the next four flags ignore them and send the request anyway. Deploy the host
+// files before a module that relies on them, and roll the module back first.
+
 /// With `http_fetch`: neither read nor fill the HTTP cache.
 pub const effect_no_store: u8 = 1 << 4;
 /// With `http_fetch`: send no `Referer`. A same-origin POST then also sends `Origin: null`.

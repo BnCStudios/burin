@@ -1015,6 +1015,15 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
 
 // --- HTML apps ---------------------------------------------------------------------------------
 
+/**
+ * Node holds the abort handlers of a target weakly and keeps only the newest alive, so a garbage
+ * collection can leave listeners behind that a browser would remove. This holds them all.
+ */
+function addEventListener(type, run, { signal, ...options } = {}) {
+  EventTarget.prototype.addEventListener.call(this, type, run, options);
+  signal?.addEventListener("abort", () => this.removeEventListener(type, run, options), { once: true });
+}
+
 /** Implements the parts of the DOM that burin_dom_effects.mjs uses. */
 class FakeNode extends FakeElement {
   constructor(localName, attributes = {}, parent = null) {
@@ -1022,23 +1031,34 @@ class FakeNode extends FakeElement {
     Object.assign(this, { localName, parent, open: false, isConnected: true, html: null, value: attributes.value ?? "" });
     if (localName === "section" || localName === "dialog") this.value = this.disabled = undefined;
   }
+  addEventListener(...args) { addEventListener.apply(this, args); }
+  // Like the native ones, these never look up a method on the element itself.
   matches(selector) {
     if (selector === ":disabled") return this.disabled === true;
     return selector.split(",").some((part) => {
       const [, name, attribute] = part.match(/^(\w+)\[([\w-]+)\]$/);
-      return this.localName === name && this.hasAttribute(attribute);
+      return this.localName === name && attribute in this.attributes;
     });
   }
-  closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector) ?? null; }
+  closest(selector) {
+    for (let el = this; el; el = el.parent) if (FakeNode.prototype.matches.call(el, selector)) return el;
+    return null;
+  }
   get content() { return { parsed: this.innerHTML }; }
   replaceChildren({ parsed }) { this.html = parsed; this.onReplace?.(); }
-  showModal() { this.open = true; this.shown = (this.shown ?? 0) + 1; }
+  showModal() {
+    if (this.beforeOpen?.() === false) return;
+    this.open = true;
+    this.shown = (this.shown ?? 0) + 1;
+    this.onFocusStep?.();
+  }
   close() { this.open = false; }
 }
 const nodes = {
   region: new FakeNode("section", { "data-burin-region": "" }),
   plain: new FakeNode("section"),
   ask: new FakeNode("dialog"),
+  inner: new FakeNode("dialog"),
   approve: new FakeNode("button", { "data-burin-action": "approve", value: "42" }),
   form: new FakeNode("form", { "data-burin-action": "save" }),
   name: new FakeNode("input", { "data-burin-action": "name", type: "text" }),
@@ -1047,6 +1067,7 @@ const nodes = {
 };
 const label = new FakeNode("span", {}, nodes.approve);
 const page = Object.assign(new EventTarget(), {
+  addEventListener,
   getElementById: (id) => (Object.hasOwn(nodes, id) ? nodes[id] : null),
   querySelector: (selector) => {
     if (selector === "!") throw new DOMException("Bad selector", "SyntaxError");
@@ -1055,6 +1076,7 @@ const page = Object.assign(new EventTarget(), {
   createElement: (name) => new FakeNode(name),
 });
 globalThis.document = page;
+globalThis.Element = globalThis.HTMLElement = FakeNode;
 Object.assign(windowFake, { top: windowFake, self: windowFake, innerWidth: 640.4, innerHeight: 480 });
 const domHost = await import("../hosts/web/burin_dom_effects.mjs");
 windowFake.top = new EventTarget();
@@ -1183,6 +1205,8 @@ async function domEffects({ app }, ...commands) {
     [{ op: EffectOp.set_value, target: "name", body: "Ada" }, ok, () => nodes.name.value === "Ada"],
     [{ op: EffectOp.set_value, target: "keep", body: new Uint8Array([0]) }, ok, () => nodes.keep.checked === false],
     [{ op: EffectOp.set_value, target: "keep", body: new Uint8Array([1]) }, ok, () => nodes.keep.checked === true],
+    ...[[], [2], [0x31], [0, 0], [1, 0]].map((body) =>
+      [{ op: EffectOp.set_value, target: "keep", body: new Uint8Array(body) }, EffectOutcome.rejected, () => nodes.keep.checked === true]),
     [{ op: EffectOp.set_value, target: "region", body: "x" }, EffectOutcome.rejected],
     [{ op: EffectOp.set_value, target: "upload", body: "x" }, EffectOutcome.rejected],
     [{ op: EffectOp.set_disabled, target: "name", value: 1 }, ok, () => nodes.name.disabled],
@@ -1206,7 +1230,7 @@ async function domEffects({ app }, ...commands) {
   await open(50);
   assert.deepEqual([ask.open, ask.shown, ask.html], [true, 1, "<p>Allow?</p>"]);
   app.log.length = 0;
-  await domEffects(rig, { op: EffectOp.close_dialog, target: "ask", id: 51 }, { op: EffectOp.focus, target: "name", id: 52 });
+  await domEffects(rig, { op: EffectOp.close_dialog, target: "ask", id: 51, value: 50 }, { op: EffectOp.focus, target: "name", id: 52 });
   await until(() => doneCount(app) === 3);
   assert.deepEqual(app.log.filter(([kind, id]) => kind === "done" && id === 50), [["done", 50, ok, 0, 0]]);
   assert.equal(ask.open, false);
@@ -1233,7 +1257,44 @@ async function domEffects({ app }, ...commands) {
   await open(71, "<p>Other?</p>");
   await until(() => doneCount(app) === 1);
   assert.deepEqual([app.last.id, app.last.outcome, ask.open, ask.html], [70, EffectOutcome.cancelled, true, "<p>Other?</p>"], "new contents need a new answer");
-  await domEffects(rig, { op: EffectOp.close_dialog, target: "ask" });
+  assert.equal((await domEffects(rig, { op: EffectOp.close_dialog, target: "ask", id: 72, value: 70 })).outcome, EffectOutcome.rejected);
+  assert.equal(ask.open, true, "an answer to an earlier opening does not settle this one");
+  ask.close();
+  app.log.length = 0;
+  await domEffects(rig, { op: EffectOp.close_dialog, target: "ask", id: 73, value: 71 });
+  await until(() => doneCount(app) === 2);
+  fire(ask, "close");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(app.log.filter(([kind]) => kind === "done").map(([, id, outcome]) => [id, outcome]).sort(),
+    [[71, EffectOutcome.cancelled], [73, EffectOutcome.rejected]], "a dismissal wins over a later close_dialog");
+  assert.equal((await domEffects(rig, { op: EffectOp.close_dialog, target: "ask", value: 71 })).outcome, EffectOutcome.rejected);
+
+  // New contents of a dialog can remove another open one.
+  const { inner } = nodes;
+  await open(74);
+  await domEffects(rig, { op: EffectOp.open_dialog, target: "inner", id: 75, pending: true });
+  ask.onReplace = () => { inner.isConnected = false; };
+  app.log.length = 0;
+  await open(76);
+  await until(() => doneCount(app) === 2);
+  assert.deepEqual(app.log.filter(([kind]) => kind === "done").map(([, id, outcome]) => [id, outcome]).sort(),
+    [[74, EffectOutcome.cancelled], [75, EffectOutcome.cancelled]], "both earlier openings end once");
+  assert.deepEqual([ask.open, inner.open], [true, false]);
+  ask.onReplace = undefined;
+  inner.isConnected = true;
+  assert.equal((await domEffects(rig, { op: EffectOp.close_dialog, target: "ask", id: 77, value: 76 })).id, 77);
+  await until(() => app.log.some(([, id]) => id === 76));
+
+  // A dialog that never opened, or whose opening throws, does not stay pending.
+  for (const [beforeOpen, outcome] of [
+    [() => false, EffectOutcome.cancelled],
+    [() => { throw new DOMException("Not connected", "InvalidStateError"); }, EffectOutcome.failed],
+  ]) {
+    ask.beforeOpen = beforeOpen;
+    assert.equal((await domEffects(rig, { op: EffectOp.open_dialog, target: "ask" })).outcome, outcome);
+    assert.equal(getEventListeners(ask, "cancel").length + getEventListeners(ask, "close").length, 0);
+  }
+  ask.beforeOpen = undefined;
   ask.open = true;
   assert.equal((await domEffects(rig, { op: EffectOp.open_dialog, target: "ask" })).outcome, EffectOutcome.rejected);
   ask.open = false;
@@ -1275,7 +1336,40 @@ async function domEffects({ app }, ...commands) {
   assert.deepEqual([ask.open, released, rig.host.disposed], [false, ["blob:2"], true]);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(app.log, [], "a disposed host calls nothing");
+  assert.equal(send(nodes.form, "submit").defaultPrevented, true, "forms stay blocked after dispose");
+  domHost.allowNativeSubmit();
   for (const type of Object.keys(DomEvent)) assert.equal(getEventListeners(page, type).length, 0, type);
+}
+for (const hook of ["onReplace", "beforeOpen", "onFocusStep"]) {
+  // Page code that runs inside an opening can dispose the host.
+  const { ask } = nodes;
+  const rig = makeDomHost();
+  rig.host.start();
+  ask[hook] = () => rig.host.dispose();
+  const { shown } = ask;
+  rig.app.next = [{ op: EffectOp.open_dialog, target: "ask" }];
+  send(nodes.approve, "click");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([rig.host.disposed, ask.open, doneCount(rig.app), rig.errors], [true, false, 0, []], hook);
+  assert.equal(getEventListeners(ask, "cancel").length + getEventListeners(ask, "close").length, 0, hook);
+  if (hook === "onReplace") assert.equal(ask.shown, shown, "a disposed host shows nothing");
+  ask[hook] = undefined;
+}
+{
+  // Controls can have the names of the methods that the host calls on their form.
+  const rig = makeDomHost();
+  const clobbered = new FakeNode("form", { "data-burin-action": "save" });
+  for (const name of ["hasAttribute", "getAttribute", "matches", "closest", "focus"]) clobbered[name] = nodes.name;
+  nodes.clobbered = clobbered;
+  rig.host.start();
+  send(clobbered, "submit");
+  send(clobbered, "click");
+  send(page, "change");
+  assert.deepEqual([rig.app.log, rig.errors, rig.host.disposed], [[["event", DomEvent.submit, 0, "save", ""]], [], false]);
+  assert.equal((await domEffects(rig, { op: EffectOp.focus, target: "clobbered" })).outcome, ok);
+  assert.equal(clobbered.focused, 1);
+  delete nodes.clobbered;
+  rig.host.dispose();
 }
 {
   // Inside a frame the same click still arrives, but never as consent.
@@ -1309,6 +1403,9 @@ async function domEffects({ app }, ...commands) {
   const refusing = makeDomHost({ app: { burin_wasm_init: () => -1 } });
   assert.throws(() => refusing.host.start(), /refused to start/);
   assert.equal(refusing.host.disposed, true);
+  assert.equal(send(nodes.form, "submit").defaultPrevented, true);
+  for (const module of [domHost, framedHost]) module.allowNativeSubmit();
+  assert.equal(send(nodes.form, "submit").defaultPrevented, false, "one call releases what every dead host left");
 }
 {
   const wasm = Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 5, 3, 1, 0, 1, 7, 10, 1, 6, ...new TextEncoder().encode("memory"), 2, 0]);
@@ -1319,8 +1416,39 @@ async function domEffects({ app }, ...commands) {
   assert.equal(domHost.readDomBootConfig(new FakeElement({ "data-burin-dom-wasm": "/app.wasm" })).fetchTimeoutMs, 0);
   const booted = await domHost.bootBurinDomEffects(config);
   assert.deepEqual([requests[0].url, requests[0].mode, Reflect.ownKeys(booted)], ["https://app.example/app.wasm", "same-origin", []]);
+  domHost.allowNativeSubmit();
+  assert.equal(send(nodes.plain, "submit").defaultPrevented, true, "a running host still blocks forms");
   booted.dispose();
   await assert.rejects(domHost.bootBurinDomEffects({ wasmUrl: "https://other.example/a" }), TypeError);
+
+  // Forms are blocked while the module loads and after it fails to.
+  domHost.allowNativeSubmit();
+  let answer;
+  respond = () => new Promise((resolve) => { answer = resolve; });
+  const loading = domHost.bootBurinDomEffects(config);
+  assert.equal(send(nodes.plain, "submit").defaultPrevented, true, "blocked while loading");
+  answer(new Response("", { status: 503 }));
+  await assert.rejects(loading, /503/);
+  assert.equal(send(nodes.plain, "submit").defaultPrevented, true, "blocked after a failed boot");
+  domHost.allowNativeSubmit();
+  assert.equal(send(nodes.plain, "submit").defaultPrevented, false);
+
+  // The timeout also covers the module, and a bad one is refused before any request.
+  for (const slow of [
+    (_, { signal }) => new Promise((_resolve, fail) => signal.addEventListener("abort", () => fail(signal.reason))),
+    (_, { signal }) => new Response(new ReadableStream({ start: (stream) => signal.addEventListener("abort", () => stream.error(signal.reason)) })),
+  ]) {
+    respond = slow;
+    let failure = null;
+    domHost.bootBurinDomEffects({ ...config, fetchTimeoutMs: 20 }).catch((error) => { failure = error; });
+    // The timer of a timeout does not keep Node running, and this does.
+    await until(() => failure);
+    assert.equal(failure.name, "TimeoutError");
+  }
+  requests.length = 0;
+  await assert.rejects(domHost.bootBurinDomEffects({ ...config, fetchTimeoutMs: NaN }), RangeError);
+  assert.equal(requests.length, 0);
+  domHost.allowNativeSubmit();
 }
 
 globalThis.fetch = originalFetch;

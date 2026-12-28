@@ -140,8 +140,10 @@ export function takeCommands(app) {
   return copies.map(({ command }) => command);
 }
 
-export async function instantiateWasm(url) {
-  const response = await fetch(url, { mode: "same-origin", credentials: "same-origin" });
+/** Rejects when the module has not arrived in full after `timeoutMs`, unless that is 0. */
+export async function instantiateWasm(url, timeoutMs = 0) {
+  const signal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+  const response = await fetch(url, { mode: "same-origin", credentials: "same-origin", signal });
   if (!response.ok) throw new Error(`Wasm request failed with status ${response.status}`);
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
   if (!(instance.exports.memory instanceof WebAssembly.Memory)) throw new TypeError("The Wasm module exports no memory");
