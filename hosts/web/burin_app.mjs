@@ -44,6 +44,7 @@ const MAX_COORDINATE = 1e6;
 const MAX_TIMEOUT_MS = 0x7fffffff;
 const MAX_FRAME_MS = 250;
 const DOWNLOAD_URL_MS = 10000;
+const UNVERIFIED_PICK_MS = 60000;
 const DESCRIPTOR_SIZE = 24;
 const INSTANCE_SIZE = 128;
 const CLEAR_RGBA = [0, 0, 0, 0];
@@ -178,12 +179,16 @@ function clearSlotElement(el) {
   else el.value = "";
 }
 
-/** Whether this event itself lets a browser open a picker. A touch counts when it ends. */
+/**
+ * Whether this event itself lets a browser open a picker. A mouse counts when it is pressed, because
+ * a release can come after that activation expired. A touch or a pen counts when it ends.
+ */
 function isUserGesture(ev) {
   if (!ev.isTrusted) return false;
   if (ev.type === "pointerdown") return ev.pointerType === "mouse";
   if (ev.type === "keydown") return ev.key !== "Escape";
-  return ev.type === "pointerup" || ev.type === "click";
+  if (ev.type === "pointerup") return ev.pointerType !== "mouse";
+  return ev.type === "click";
 }
 
 export class BurinAppHost {
@@ -441,7 +446,10 @@ export class BurinAppHost {
       on(window, type, () => this.#noteInput(), { capture: true, passive: true });
     }
     on(window, "pagehide", () => this.lock(LockReason.pagehide));
+    // An unverified pick may wait for as long as its dialog has the focus.
+    on(window, "focus", () => { if (this.#pick?.unverified) this.#boundPick(); });
     on(window, "blur", () => {
+      clearTimeout(this.#pick?.timer);
       if (!this.#lockOnBlur) return;
       // Opening the file dialog takes the focus once by itself.
       if (this.#pick && !this.#pick.blurred) this.#pick.blurred = true;
@@ -468,6 +476,8 @@ export class BurinAppHost {
       if (el.type === "file") {
         on(el, "change", () => (this.#pick?.el === el ? this.#settlePick(el.files?.[0] ?? null) : this.#sendChosenFile(el, index)));
         on(el, "cancel", () => { if (this.#pick?.el === el) this.#settlePick(null); });
+        // The user can click the field only while no dialog is open, so its next file is not the pick's.
+        on(el, "click", (ev) => { if (ev.isTrusted && this.#pick?.el === el && this.#pick.unverified) this.#settlePick(null); });
       } else {
         input(el, "input", () => this.#sendField(el, index));
       }
@@ -536,9 +546,10 @@ export class BurinAppHost {
     const wasm = isCompanion ? this.companion : this.app;
     const epoch = this.#epoch;
     let bytes = null;
+    let choice;
     try {
       if (!el.files?.[0]) return;
-      const choice = (this.#choices[index] ?? 0) + 1;
+      choice = (this.#choices[index] ?? 0) + 1;
       this.#choices[index] = choice;
       if (isCompanion && !canReceive(wasm)) throw new Error("A secret field needs a companion that receives it");
       bytes = await this.#readFile(el, el.files[0], inputOf(wasm, isCompanion).length);
@@ -549,7 +560,7 @@ export class BurinAppHost {
         this.#announce(wasm, isCompanion, EffectOp.none, index, bytes.length);
       });
     } catch (error) {
-      this.onError(error);
+      if (choice === this.#choices[index]) this.onError(error);
     } finally {
       bytes?.fill(0);
     }
@@ -567,7 +578,14 @@ export class BurinAppHost {
   #settlePick(file) {
     const pick = this.#pick;
     this.#pick = null;
+    clearTimeout(pick?.timer);
     pick?.resolve(file);
+  }
+
+  // A click that the browser ignored raises no event, so only time can end that pick.
+  #boundPick() {
+    clearTimeout(this.#pick.timer);
+    this.#pick.timer = setTimeout(() => this.#settlePick(null), UNVERIFIED_PICK_MS);
   }
 
   // Undecodable text or a bad range rejects that command, never the whole queue.
@@ -707,19 +725,21 @@ export class BurinAppHost {
     // A click that the browser ignores raises no event, so it would leave the request pending.
     if (el.disabled) reject("The file slot is disabled");
     const hasShowPicker = typeof el.showPicker === "function";
+    const activation = globalThis.navigator?.userActivation;
     if (!hasShowPicker) {
-      const activation = globalThis.navigator?.userActivation;
       if (!(activation ? activation.isActive : this.#gesture)) reject("A file picker needs a user gesture");
       // One gesture opens one picker, and the browser ignores a second click.
       this.#gesture = false;
     }
     this.#settlePick(null);
     const file = await new Promise((resolve) => {
-      this.#pick = { el, resolve, blurred: false };
+      this.#pick = { el, resolve, blurred: false, unverified: !hasShowPicker && !activation, timer: null };
+      if (this.#pick.unverified) this.#boundPick();
       try {
         if (hasShowPicker) el.showPicker();
         else el.click();
       } catch {
+        clearTimeout(this.#pick?.timer);
         this.#pick = null;
         reject("The browser refused the file picker");
       }

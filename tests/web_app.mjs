@@ -445,7 +445,7 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   fire(windowFake, "pagehide");
   fire(rig.slots[0], "input");
   assert.equal(rig.app.log.length, length, "a disposed host hears nothing");
-  for (const type of ["pointerdown", "pointermove", "wheel", "keydown", "keyup", "input", "pagehide", "blur", "popstate"]) {
+  for (const type of ["pointerdown", "pointermove", "wheel", "keydown", "keyup", "input", "pagehide", "blur", "focus", "popstate"]) {
     assert.equal(getEventListeners(windowFake, type).length, 0, `dispose removes ${type}`);
     assert.equal(getEventListeners(rig.canvas, type).length, 0, `dispose removes ${type}`);
   }
@@ -696,6 +696,7 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   const pickDuring = (run, count = 1) => { app.queue = count; run(); };
   for (const run of [
     () => fire(canvas, "pointerup"),
+    () => fireTrusted(canvas, "pointerup", { pointerType: "mouse" }),
     () => fireTrusted(canvas, "pointerdown", { pointerType: "touch" }),
     () => fireTrusted(windowFake, "keydown", { key: "Escape" }),
     () => fireTrusted(windowFake, "keyup", { key: "a" }),
@@ -704,6 +705,10 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
     pickDuring(run);
     await until(() => doneCount(app) === done + 1);
     assert.deepEqual([app.last.outcome, el.clicked], [EffectOutcome.rejected, 0], String(run));
+    app.log.length = 0;
+    fire(el, "change");
+    await until(() => app.log.length === 1);
+    assert.deepEqual(app.log, [["field", 2, "ordinary"]], "the next ordinary file reaches the field");
   }
   let clicks = 0;
   for (const run of [
@@ -731,7 +736,42 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   fire(el, "change");
   await until(() => doneCount(app) === done + 2);
   assert.deepEqual([app.last.id, app.last.outcome, text(app.last.bytes)], [1, ok, "ordinary"]);
+
+  // The browser may still ignore a click after a gesture. Such a pick ends and claims no later file.
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const timers = new Map();
+  globalThis.setTimeout = (run) => { const id = {}; timers.set(id, run); return id; };
+  globalThis.clearTimeout = (id) => timers.delete(id);
+  const expire = () => { for (const [id, run] of [...timers]) { timers.delete(id); run(); } };
+  for (const end of [
+    expire,
+    () => fireTrusted(el, "click"),
+    () => {
+      fire(windowFake, "blur");
+      assert.equal(timers.size, 0, "an open dialog has no time limit");
+      fire(windowFake, "focus");
+      assert.equal(timers.size, 1);
+      expire();
+    },
+  ]) {
+    app.log.length = 0;
+    pickDuring(() => fireTrusted(windowFake, "keydown", { key: "a" }));
+    fire(el, "click");
+    assert.deepEqual([timers.size, doneCount(app)], [1, 0], "the pick is pending");
+    end();
+    await until(() => doneCount(app) === 1);
+    assert.deepEqual([app.last.outcome, timers.size], [EffectOutcome.cancelled, 0], String(end));
+    app.log.length = 0;
+    fire(el, "change");
+    await until(() => app.log.length === 1);
+    assert.deepEqual(app.log, [["field", 2, "ordinary"]], "the next ordinary file reaches the field");
+  }
+  pickDuring(() => fireTrusted(windowFake, "keydown", { key: "a" }));
   page.dispose();
+  assert.equal(timers.size, 0, "dispose releases the pick's timer");
+  globalThis.setTimeout = realSetTimeout;
+  globalThis.clearTimeout = realClearTimeout;
 }
 {
   // A slow read of an older file never replaces a newer choice in the same slot.
@@ -739,7 +779,7 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   const { app, companion, page, slots, errors } = rig;
   const slowFile = () => {
     const file = { size: 3, buffer: new TextEncoder().encode("old").buffer };
-    file.arrayBuffer = () => new Promise((resolve) => { file.finish = () => resolve(file.buffer); });
+    file.arrayBuffer = () => new Promise((resolve, reject) => Object.assign(file, { finish: () => resolve(file.buffer), fail: reject }));
     return file;
   };
   const choose = (slot, file) => {
@@ -755,13 +795,28 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
     older.finish();
     await until(() => isZero(new Uint8Array(older.buffer)));
     assert.deepEqual(log, [[...entry, "new"]], "only the newest file is announced");
+
+    log.length = 0;
+    const failing = slowFile();
+    choose(slot, failing);
+    choose(slot, new Blob(["new"]));
+    await until(() => log.length === 1);
+    failing.fail(new Error("superseded"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([log, errors], [[[...entry, "new"]], []], "an older file's error is not reported");
+    const newest = slowFile();
+    choose(slot, newest);
+    newest.fail(new Error("newest"));
+    await until(() => errors.length === 1);
+    assert.equal(errors.pop().message, "newest");
   }
   // Slots are independent.
   app.log.length = 0;
+  companion.log.length = 0;
   const other = slowFile();
   choose(2, other);
   choose(4, new Blob(["key"]));
-  await until(() => companion.log.length === 2);
+  await until(() => companion.log.length === 1);
   other.finish();
   await until(() => app.log.length === 1);
   assert.deepEqual(app.log, [["field", 2, "old"]]);
