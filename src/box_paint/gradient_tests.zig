@@ -159,6 +159,67 @@ test "linear gradients run where they say" {
     }
 }
 
+test "gradients along the sides do not tilt" {
+    // The middle of the only row or column is at the hard stop. Chrome 150
+    // paints all of these blue.
+    for ([_][]const u8{ "red 50%, blue 50%", "0deg, red 50%, blue 50%", "-180deg, red 50%, blue 50%", "900deg, red 50%, blue 50%" }) |stops| {
+        try expectAllBlue(100, 1, stops);
+    }
+    for ([_][]const u8{ "90deg, red 50%, blue 50%", "270deg, red 50%, blue 50%", "to left, red 50%, blue 50%", "-90deg, red 50%, blue 50%" }) |stops| {
+        try expectAllBlue(1, 100, stops);
+    }
+    try testing.expectEqual(0, (Direction{ .angle_rad = std.math.pi }).resolveAxis(100, 1).dx);
+    // Near a side is not along it.
+    for ([_]f32{ 0.000001, -0.000001, std.math.pi - 0.001, std.math.pi / 2.0 + 0.000002, 16777216 }) |angle| {
+        const axis = (Direction{ .angle_rad = angle }).resolveAxis(100, 1);
+        try testing.expect(axis.dx != 0 and axis.dy != 0);
+        try testing.expectApproxEqAbs(@sin(@as(f64, angle)), axis.dx, 1e-6);
+        try testing.expectApproxEqAbs(-@cos(@as(f64, angle)), axis.dy, 1e-6);
+    }
+    // Every whole quarter, in each unit, however many turns. The next f32 is none.
+    for ([_]f32{ 0, 40, -40, 1024, 4096, -65536 }) |more| for (0..4) |i| {
+        const quarter = more + @as(f32, @floatFromInt(i));
+        for ([_]struct { f32, []const u8 }{ .{ 90, "deg" }, .{ 100, "grad" }, .{ 0.25, "turn" } }) |unit| {
+            const whole = quarter * unit[0];
+            const axis = try parsedAxis(whole, unit[1]);
+            try testing.expectEqual(([4]f32{ 0, 1, 0, -1 })[i], axis[0]);
+            try testing.expectEqual(([4]f32{ -1, 0, 1, 0 })[i], axis[1]);
+            if (whole == 0) continue;
+            for ([_]f32{ inf, -inf }) |towards| {
+                const near = try parsedAxis(std.math.nextAfter(f32, whole, towards), unit[1]);
+                try testing.expect(near[0] != 0 and near[1] != 0);
+            }
+        }
+    };
+    // No number of radians is a quarter exactly, and the nearest one counts.
+    for ([_]struct { f32, [2]f32 }{ .{ 6.2831855, .{ 0, -1 } }, .{ 12.566371, .{ 0, -1 } }, .{ -12.566371, .{ 0, -1 } }, .{ 14.137167, .{ 1, 0 } }, .{ 31.415926, .{ 0, -1 } }, .{ -7.8539815, .{ -1, 0 } } }) |c| {
+        try testing.expectEqual(c[1], try parsedAxis(c[0], "rad"));
+        const near = try parsedAxis(std.math.nextAfter(f32, c[0], inf), "rad");
+        try testing.expect(near[0] != 0 and near[1] != 0);
+    }
+    for ([_]struct { f32, []const u8 }{ .{ 0.000001, "deg" }, .{ -0.000001, "deg" }, .{ 3600.0005, "deg" }, .{ 36000.003, "deg" }, .{ 16777216, "rad" } }) |c| {
+        const near = try parsedAxis(c[0], c[1]);
+        try testing.expect(near[0] != 0 and near[1] != 0);
+    }
+}
+
+fn parsedAxis(number: f32, unit: []const u8) ![2]f32 {
+    var text: [96]u8 = undefined;
+    const css = try std.fmt.bufPrint(&text, "linear-gradient({d}{s}, red, blue)", .{ number, unit });
+    errdefer std.debug.print("{s}\n", .{css});
+    const parsed = linear_gradient.parseLinearGradient(css, black, .{}) orelse return error.NotParsed;
+    const axis = parsed.direction.resolveAxis(100, 1);
+    return .{ axis.dx, axis.dy };
+}
+
+fn expectAllBlue(width: u32, height: u32, stops: []const u8) !void {
+    errdefer std.debug.print("{s}\n", .{stops});
+    var text: [64]u8 = undefined;
+    var p = try painted(width, height, try std.fmt.bufPrint(&text, "linear-gradient({s})", .{stops}), white);
+    defer p.deinit();
+    for (0..height) |y| for (0..width) |x| try testing.expectEqual([3]u8{ 0, 0, 255 }, p.at(x, y));
+}
+
 test "several stops, transparent ones, and stripes" {
     {
         var p = try painted(80, 60, "linear-gradient(to bottom, #ff0000 0%, #00ff00 50%, #0000ff 100%)", white);

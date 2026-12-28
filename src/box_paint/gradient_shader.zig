@@ -82,6 +82,7 @@ pub const Shader = struct {
         if (!std.math.isFinite(t)) return if (self.radial) self.last else self.first;
         if (!self.repeating) return t;
         const period = self.last - self.first;
+        // Chrome paints the last colour, where CSS Images 3 has an average.
         if (period <= 1e-6) return self.last;
         const turns = (t - self.first) / period;
         return self.first + (turns - @floor(turns)) * period;
