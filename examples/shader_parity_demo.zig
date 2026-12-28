@@ -1,17 +1,13 @@
-//! Runnable shader parity and single-source shader verification demo.
-//! 1. Generates native WGSL (`shaders/uber.wgsl`) and Metal (`shaders/uber.metal`)
-//!    from `burin.shader_gen` (pass `--sync` to rewrite `shaders/` on disk; otherwise
-//!    verifies byte-for-byte equality against checked-in shader files).
-//! 2. Parses and executes the actual `shaders/uber.wgsl` source on CPU via
-//!    `burin.wgsl_eval.WgslProgram` across a multi-primitive HUD + game scene
-//!    (drop shadows, Porter-Duff borders, gradients, specular rim, arcs, segments,
-//!    glows, and textured sprites) and asserts pixel-level parity against
-//!    `burin.cpu_raster`.
-//! 3. Pass `--export-dir <dir>` to write `cpu_oracle.png` and `wgsl_eval.png`.
-//! 4. For Metal, run `--export-metal <new-dir>`, then `tests/metal_parity.sh <dir> <readback>`
-//!    on macOS, then `--compare-metal <dir> <readback>` on the exporting host.
-//! 5. `--export-multiply` / `--compare-multiply` do the same for the image multiply fixture,
-//!    checked against a continuous premultiplied reference with 1 LSB per blend operation.
+//! Runnable shader parity and single-source shader verification demo. It checks that `shaders/`
+//! matches `burin.shader_gen`, then runs the real `shaders/uber.wgsl` on the CPU through
+//! `burin.wgsl_eval.WgslProgram` and compares a HUD and game scene with `burin.cpu_raster`.
+//!
+//! - `--sync` rewrites `shaders/` instead of checking it.
+//! - `--export-dir <dir>` writes `cpu_oracle.png` and `wgsl_eval.png`.
+//! - For Metal, run `--export-metal <new-dir>`, then `tests/metal_parity.sh <dir> <readback>`
+//!   on macOS, then `--compare-metal <dir> <readback>` on the exporting host.
+//! - `--export-multiply` / `--compare-multiply` do the same for the image multiply fixture,
+//!   checked against a continuous premultiplied reference with 1 LSB per blend operation.
 
 const std = @import("std");
 const burin = @import("burin");

@@ -10,24 +10,34 @@ sed '/^trap .* INT TERM HUP$/q' ios_runtime.sh >"$tmp/probe"
 [[ $(tail -1 "$tmp/probe") == 'trap '*" INT TERM HUP" ]]
 cp "$tmp/probe" "$tmp/devices"
 
-# Parse options with the real loop, then stop before the platform checks.
+# Options are parsed before the output directory exists.
 {
     cat "$tmp/probe"
-    sed -n '/^# Command-line options/,/^done$/p' ios_runtime.sh
-    echo 'echo "runtime=[$want_runtime] device=[$want_device_type]"'
+    echo 'echo "runtime=[$want_runtime] device=[$want_device_type] out=[${out%/burin-ios.*}] font=[$font]"'
 } >"$tmp/options"
 option_check() {
-    local expected=$1 want=$2 status=0 text
+    local expected=$1 want=$2 status=0 text parent="$tmp/option parent"
     shift 2
-    text=$(BURIN_IOS_OUT="$tmp" bash "$tmp/options" "$@") || status=$?
+    mkdir "$parent"
+    text=$(TMPDIR="$parent" bash "$tmp/options" "$@" 2>&1) || status=$?
     [[ $status == "$expected" && $text == *"$want"* ]] || { echo "FAIL options $* got $status: $text"; exit 1; }
+    # A rejected command line leaves nothing behind.
+    if [[ $status != 0 && -n $(ls -A "$parent") ]]; then echo "FAIL options $* created output"; exit 1; fi
+    rm -rf "$parent"
     echo "PASS options=[$*] exit=$status"
 }
-option_check 0 'runtime=[] device=[]'
+mkdir "$tmp/chosen out"
+chosen=$(cd "$tmp/chosen out" && pwd)
+option_check 0 'runtime=[] device=[] out=['
+option_check 0 '/option parent] font=['
+option_check 0 '/tests/fixtures/DejaVuSansMono.ttf]'
 option_check 0 'runtime=[rt] device=[]' --runtime rt
 option_check 0 'runtime=[rt] device=[dt]' --device-type dt --runtime rt
-option_check 2 '--runtime needs an identifier' --runtime
-option_check 2 '--device-type needs an identifier' --device-type ''
+option_check 0 "out=[$chosen] font=[/some font.ttf]" --out "$tmp/chosen out" --font '/some font.ttf'
+option_check 2 '--runtime needs a value' --runtime
+option_check 2 '--device-type needs a value' --device-type ''
+option_check 2 '--out needs a value' --out
+option_check 2 '--font needs a value' --font ''
 option_check 2 'unknown argument --other' --other
 cat >>"$tmp/probe" <<'PROBE'
 udid=fake-device
@@ -44,14 +54,13 @@ xcrun() {
         *) return 99 ;;
     esac
 }
-delete_result=$1
-exit "$2"
+exit "$prior"
 PROBE
 
 check() {
     local parent="$tmp/$1-$2" status=0
     mkdir "$parent"
-    BURIN_IOS_OUT="$parent" bash "$tmp/probe" "$1" "$2" >"$parent/output" || status=$?
+    delete_result=$1 prior=$2 bash "$tmp/probe" --out "$parent" >"$parent/output" || status=$?
     [[ $status == "$3" ]]
     local run
     for run in "$parent"/burin-ios.*; do
@@ -76,11 +85,8 @@ check timeout 130 130 'timed out (exit 124)'
 
 # Run the real device section and EXIT trap with builds and xcrun replaced.
 # Emit valid stdout even on failure to catch callers that trust partial output.
+# The caller sets fail_at, failure, delete_result and create_mode.
 cat >>"$tmp/devices" <<'PROBE'
-fail_at=$1
-failure=$2
-delete_result=$3
-create_mode=$4
 mine=0A1B2C3D-0000-4000-8000-00000000C0DE
 # Unrelated devices share the set; generic, prefixed and suffixed names must never match.
 devices="$work/fake-devices"
@@ -168,8 +174,8 @@ sed -n '/^# Private simulator from an already installed runtime/,$p' ios_runtime
 device_check() {
     local parent="$tmp/$1-$2-$3" status=0 run
     mkdir "$parent"
-    BURIN_IOS_OUT="$parent" \
-        bash "$tmp/devices" "$1" "$2" "$3" ok >"$parent/output" || status=$?
+    fail_at=$1 failure=$2 delete_result=$3 create_mode=ok \
+        bash "$tmp/devices" --out "$parent" >"$parent/output" || status=$?
     [[ $status == "$4" ]] || { echo "FAIL $1 $2 expected $4 got $status"; cat "$parent/output"; exit 1; }
     for run in "$parent"/burin-ios.*; do
         if grep -q touched "$run/calls"; then exit 1; fi
@@ -224,8 +230,8 @@ device_check create timeout 9 124
 create_check() {
     local parent="$tmp/create-$1-$2" status=0 run
     mkdir "$parent"
-    BURIN_IOS_OUT="$parent" \
-        bash "$tmp/devices" none 0 "$2" "$1" >"$parent/output" || status=$?
+    fail_at=none failure=0 delete_result=$2 create_mode=$1 \
+        bash "$tmp/devices" --out "$parent" >"$parent/output" || status=$?
     [[ $status == "$3" ]] || { echo "FAIL create $1 expected $3 got $status"; cat "$parent/output"; exit 1; }
     for run in "$parent"/burin-ios.*; do
         [[ $(cat "$run/calls") == "$4" ]] || { echo "FAIL create $1 calls"; cat "$run/calls"; exit 1; }
