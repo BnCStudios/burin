@@ -28,6 +28,8 @@
 //!   `currentColor` in a stop, which is black.
 //! - A gradient takes from the one in its `href`, but not from the next one after
 //!   that. `fr` is zero.
+//! - A clip path on a group without opacity clips each shape in it by itself, so
+//!   that shapes on top of each other add up along an antialiased edge.
 //! - `vector-effect`, `paint-order`, `pathLength`, and percentages in `stroke-width`.
 //! - Dash lengths after the first sixteen.
 

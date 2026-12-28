@@ -33,6 +33,20 @@ test "a dash pattern that needs too many points is an error" {
     }
 }
 
+test "a dash pattern too short to draw is an error" {
+    const documents = .{
+        stroked("M0 5H10", "stroke-dasharray='0 .000001'"),
+        stroked("M0 5H10", "stroke-dasharray='.000001'"),
+        stroked("M0 5H1e20", "stroke-dasharray='1 1'"),
+        stroked("M-3e38 5H3e38", "stroke-dasharray='1 1'"),
+    };
+    inline for (documents) |source| {
+        try std.testing.expectError(error.PointLimitExceeded, root.renderSvg(gpa, source, null, null, .{}));
+    }
+    // It does not matter where nothing is dashed.
+    try expectAlphas(comptime stroked("M9 9", "stroke-dasharray='0 .000001'"), &.{.{ 9, 9, 0 }});
+}
+
 test "dashes without length are dots" {
     // At 4, 12, 20 and 28; the end of the line begins none.
     const line = "stroke-width='4' stroke-dasharray='0 8' ";
@@ -231,6 +245,16 @@ test "enlarging a picture does not run it out of points" {
     try text.appendSlice(gpa, "'/></svg>");
     var image = try root.renderSvg(gpa, text.items, null, null, .{});
     image.deinit();
+}
+
+test "running out of points drops no corner" {
+    // Five pixels wide.
+    const source = "<svg width='8' height='8'><path transform='scale(100000)' d='M0 0L.00005 0L.00005 .00005Z'/></svg>";
+    try std.testing.expectError(error.PointLimitExceeded, root.renderSvg(gpa, source, null, null, .{ .max_total_points = 2 }));
+    var image = try root.renderSvg(gpa, source, null, null, .{ .max_total_points = 3 });
+    defer image.deinit();
+    try std.testing.expectEqual(@as(u8, 255), image.getPixel(3, 1).a);
+    try std.testing.expectEqual(@as(u8, 0), image.getPixel(1, 3).a);
 }
 
 test "the largest scale of a matrix" {

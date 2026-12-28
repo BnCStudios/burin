@@ -243,9 +243,13 @@ fn renderElement(
     {
         ctx.target = &own;
         defer ctx.target = below;
-        try renderContent(ctx, node_idx, mat, pres, 1.0, clip, child_depth, use_depth);
+        try renderContent(ctx, node_idx, mat, pres, 1.0, null, child_depth, use_depth);
     }
-    try below.composite(&ctx.pool, &own, opacity);
+    if (own.pixels.len == 0) return;
+    // Once for all of it, so that paints do not add up along the edge of the clip.
+    const clip_mask: ?[]u8 = if (clip) |c| try buildClipMask(ctx, c) else null;
+    defer if (clip_mask) |m| ctx.allocator.free(m);
+    try below.composite(&ctx.pool, &own, opacity, clip_mask);
 }
 
 fn renderContent(
@@ -425,9 +429,9 @@ fn buildShapeSubpaths(
         error.InvalidPath => null,
         error.PointLimitExceeded => {
             // What fits at its own size is not refused for being enlarged.
-            if (plimits.fineness() == 1.0) return error.PointLimitExceeded;
+            if (plimits.coarse or plimits.fineness() == 1.0) return error.PointLimitExceeded;
             var coarse = plimits;
-            coarse.scale = 1.0;
+            coarse.coarse = true;
             return buildShapeSubpaths(allocator, node, viewport, coarse);
         },
         error.CommandLimitExceeded, error.OutOfMemory => |e| e,

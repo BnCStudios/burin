@@ -24,6 +24,8 @@ pub const PathLimits = struct {
     max_commands: usize = 65_536,
     /// Pixels in one user unit, at most. Curves are as smooth as this needs.
     scale: f32 = 1.0,
+    /// Divides curves as if `scale` were one. Points stay as close as it allows.
+    coarse: bool = false,
 
     /// At least one, so that shrinking coarsens nothing, and never without an order.
     pub fn fineness(self: PathLimits) f32 {
@@ -33,6 +35,7 @@ pub const PathLimits = struct {
     /// Lines for a curve that leaves `n` chords by `bend / (n * n)` user units,
     /// and no fewer than `coarse`.
     fn segments(self: PathLimits, coarse: usize, bend: f32, most: usize) usize {
+        if (self.coarse) return coarse;
         const fine = segmentCount(@sqrt(bend * self.fineness() / tolerance), 0, 1, most);
         return @max(coarse, fine);
     }

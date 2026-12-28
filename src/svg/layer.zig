@@ -85,18 +85,19 @@ pub const Layer = struct {
         return self.pixels[(y - self.area.y0) * stride ..][0..stride];
     }
 
-    /// Draws `top` over this one as a whole.
-    pub fn composite(self: *Layer, pool: *Pool, top: *const Layer, opacity: f32) svg.SvgError!void {
+    /// Draws `top` over this one as a whole. `clip_mask` covers the whole picture.
+    pub fn composite(self: *Layer, pool: *Pool, top: *const Layer, opacity: f32, clip_mask: ?[]const u8) svg.SvgError!void {
         if (top.area.isEmpty()) return;
         try pool.work.charge(top.area.width() * top.area.height());
         try self.cover(pool, top.area);
         for (top.area.y0..top.area.y1) |y| {
             const from = top.row(y);
             const to = self.row(y)[(top.area.x0 - self.area.x0) * 4 ..][0..from.len];
-            var i: usize = 0;
-            while (i < from.len) : (i += 4) {
+            for (top.area.x0..top.area.x1, 0..) |x, column| {
+                const i = column * 4;
+                const share = if (clip_mask) |m| @as(f32, @floatFromInt(m[y * pool.picture.x1 + x])) / 255.0 else 1.0;
                 const color: svg.Color = .{ .r = from[i], .g = from[i + 1], .b = from[i + 2], .a = from[i + 3] };
-                blendPixel(to[i..][0..4], color, opacity);
+                blendPixel(to[i..][0..4], color, opacity * share);
             }
         }
     }

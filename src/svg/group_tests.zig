@@ -173,6 +173,28 @@ test "clip paths in units of the box of an element" {
     });
 }
 
+test "a clip path cuts a translucent group once" {
+    const clips = "<clipPath id='c'><rect width='10.5' height='40'/></clipPath><clipPath id='d'><rect width='40' height='20.5'/></clipPath>";
+    const two = "<rect width='40' height='40'/><rect width='40' height='40'/>";
+    const edge: []const Pixel = &.{ .{ 9, 10, .{ 0, 0, 0, 128 } }, .{ 10, 10, .{ 0, 0, 0, 64 } }, .{ 11, 10, none } };
+    inline for (.{
+        "<g opacity='.5' clip-path='url(#c)'>" ++ two ++ "</g>",
+        // From outside of the group.
+        "<g clip-path='url(#c)'><g opacity='.5'>" ++ two ++ "</g></g>",
+        "<g clip-path='url(#c)'><g opacity='.5'><g>" ++ two ++ "</g></g></g>",
+        // Fill and stroke of one shape.
+        "<rect width='40' height='40' stroke='black' stroke-width='60' opacity='.5' clip-path='url(#c)'/>",
+    }) |body| try expectPixels(comptime document(clips ++ body), edge);
+    // The outer group's clip path is not in the inner layer: a quarter, and half of it.
+    try expectPixels(comptime document(clips ++ "<g opacity='.5' clip-path='url(#c)'>" ++ "<g opacity='.5'>" ++ two ++ "</g><rect y='30' width='40' height='9'/></g>"), &.{
+        .{ 9, 10, .{ 0, 0, 0, 64 } }, .{ 10, 10, .{ 0, 0, 0, 32 } }, .{ 11, 10, none },
+    });
+    // Clip paths in the group still cut what they belong to.
+    try expectPixels(comptime document(clips ++ "<g opacity='.5' clip-path='url(#c)'><g clip-path='url(#d)'><rect width='40' height='40'/></g><rect width='5' height='40'/></g>"), &.{
+        .{ 7, 10, .{ 0, 0, 0, 128 } }, .{ 7, 20, .{ 0, 0, 0, 64 } }, .{ 7, 30, none }, .{ 2, 30, .{ 0, 0, 0, 128 } }, .{ 10, 10, .{ 0, 0, 0, 64 } },
+    });
+}
+
 test "a box without area is clipped away" {
     const all = "<clipPath id='c' clipPathUnits='objectBoundingBox'><rect x='-9' y='-9' width='99' height='99'/></clipPath>";
     inline for (.{

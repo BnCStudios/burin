@@ -39,7 +39,6 @@ pub fn expandStroke(
     if (hw <= self.least) return self.out.toOwnedSlice(allocator);
     if (self.cap == .round or self.join == .round) self.makeCircle(plimits);
 
-    // A pattern without length is no pattern.
     const pattern: ?Pattern = .init(dashes, self.least);
     var dash_points_left = plimits.max_total_points *| 4;
     for (subpaths) |sp| {
@@ -79,13 +78,15 @@ const Pattern = struct {
     index: usize = 0,
     /// What is left of the dash or gap.
     rest: f32,
+    /// The sum of the list.
+    total: f32,
 
-    /// Where the offset puts the start of a subpath. Null for a pattern no longer
-    /// than `least`, which gives a solid line.
+    /// Where the offset puts the start of a subpath. Null for a list without
+    /// length, which gives a solid line.
     fn init(dashes: svg.Dashes, least: f32) ?Pattern {
         var total: f32 = 0.0;
         for (dashes.values[0..dashes.len]) |v| total += v;
-        if (!(total > least)) return null;
+        if (!(total > 0.0)) return null;
 
         const odd = dashes.len % 2 == 1;
         const period = if (odd) total * 2.0 else total;
@@ -98,6 +99,7 @@ const Pattern = struct {
             .dashes = dashes,
             .count = if (odd) dashes.len * 2 else dashes.len,
             .rest = dashes.values[0],
+            .total = total,
         };
         // A dash that ends at the start leaves no dot there, but one without length does.
         var skips: usize = 0;
@@ -154,6 +156,8 @@ const Stroker = struct {
 
     /// Dashes along one subpath, of at most `max_points` points.
     fn dash(self: *Stroker, sp: path.Subpath, start: Pattern, max_points: usize, total_left: *usize) Error!void {
+        // More dashes than there is room for, which rounding would run together.
+        if (start.total <= self.least) return error.PointLimitExceeded;
         var pattern = start;
         var produced: usize = 0;
         self.dash_points.clearRetainingCapacity();
@@ -165,8 +169,9 @@ const Stroker = struct {
             const dx = p1.x - p0.x;
             const dy = p1.y - p0.y;
             const seg_len = transform.length(dx, dy);
+            if (seg_len < self.least) continue;
             // Dashes cannot be counted along a segment without end.
-            if (seg_len < self.least or !std.math.isFinite(seg_len)) continue;
+            if (!std.math.isFinite(seg_len)) return error.PointLimitExceeded;
             const along: path.Point = .{ .x = dx / seg_len, .y = dy / seg_len };
 
             var pos: f32 = 0.0;
