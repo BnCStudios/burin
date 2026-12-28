@@ -124,11 +124,11 @@ test "box-shadow" {
     try testing.expectEqual(0, parse("none", black, .{}, &out));
     try testing.expectEqual(0, parse("4px 4px -2px #000", black, .{}, &out));
     try testing.expectEqual(0, parse("4px", black, .{}, &out));
+    // Only the blur has a limit.
     try testing.expectEqual(1, parse("99999px -99999px 9999px 9999px #123456", black, .{}, &out));
-    try testing.expectEqual(box_shadow.max_shadow_offset_px, out[0].offset_x);
-    try testing.expectEqual(-box_shadow.max_shadow_offset_px, out[0].offset_y);
-    try testing.expectEqual(box_shadow.max_shadow_blur_px, out[0].blur_radius);
-    try testing.expectEqual(box_shadow.max_shadow_spread_px, out[0].spread_radius);
+    try testing.expectEqual(box_shadow.BoxShadow{ .offset_x = 99999, .offset_y = -99999, .blur_radius = 256, .spread_radius = 9999, .color = .rgb(0x123456) }, out[0]);
+    try testing.expectEqual(1, parse("-3e38px 3e38px 200px -3e38px", black, .{}, &out));
+    try testing.expectEqual(box_shadow.BoxShadow{ .offset_x = -3e38, .offset_y = 3e38, .blur_radius = 200, .spread_radius = -3e38 }, out[0]);
 
     try testing.expectEqual(3, parse("inset 1px 2px, rgb(1, 2, 3) 0 1em 3px, 1px 2px 3px -4px currentcolor INSET", .rgb(0xff0000), .{}, &out));
     try testing.expectEqual(box_shadow.BoxShadow{ .offset_x = 1, .offset_y = 2, .color = .rgb(0xff0000), .inset = true }, out[0]);

@@ -176,28 +176,19 @@ pub fn placeObjectFit(
     var draw_w = box.w;
     var draw_h = box.h;
 
-    switch (fit) {
-        .fill => {},
-        .contain => {
-            const scale = @min(box.w / img_w, box.h / img_h);
-            draw_w = img_w * scale;
-            draw_h = img_h * scale;
-        },
-        .cover => {
-            const scale = @max(box.w / img_w, box.h / img_h);
-            draw_w = img_w * scale;
-            draw_h = img_h * scale;
-        },
-        .none => {
-            draw_w = img_w;
-            draw_h = img_h;
-        },
-        .scale_down => {
-            const contain_scale = @min(box.w / img_w, box.h / img_h);
-            const scale = @min(1.0, contain_scale);
-            draw_w = img_w * scale;
-            draw_h = img_h * scale;
-        },
+    // The scale of a tiny image may be larger than any `f32`.
+    const across = @as(f64, box.w) / img_w;
+    const down = @as(f64, box.h) / img_h;
+    const scale: ?f64 = switch (fit) {
+        .fill => null,
+        .contain => @min(across, down),
+        .cover => @max(across, down),
+        .none => 1.0,
+        .scale_down => @min(1.0, across, down),
+    };
+    if (scale) |by| {
+        draw_w = @floatCast(img_w * by);
+        draw_h = @floatCast(img_h * by);
     }
 
     const off = pos.resolve(box.w, box.h, draw_w, draw_h);

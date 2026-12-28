@@ -188,6 +188,8 @@ pub fn inspect(input: []const u8, limits: Limits) DecodeError!ParsedHeader {
             if (info.color_type == .grayscale or info.color_type == .grayscale_alpha) return error.InvalidChunk;
             if (data.len == 0 or data.len > 768 or data.len % 3 != 0) return error.InvalidChunk;
             const count = data.len / 3;
+            // Of an RGB image it is only a suggestion.
+            if (info.color_type == .indexed and count > @as(usize, 1) << @intCast(info.bit_depth)) return error.InvalidChunk;
             for (0..count) |i| {
                 info.palette[i] = .{ data[i * 3], data[i * 3 + 1], data[i * 3 + 2] };
             }

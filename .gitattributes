@@ -4,3 +4,4 @@
 *.metal text eol=lf
 *.hlsl text eol=lf
 *.glsl text eol=lf
+*.LICENSE text eol=lf

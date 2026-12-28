@@ -45,7 +45,7 @@ const least_folded = 64;
 /// All of a box is filled, however little of it is repainted.
 const most_pixels = 1 << 18;
 
-/// Null if the box is too large for that.
+/// Null if the box is too large for that, or too small to have an outline.
 pub fn coverage(
     allocator: std.mem.Allocator,
     rect: Rect,
@@ -81,20 +81,22 @@ pub fn coverage(
     const area = path.bounds() orelse return null;
     const size = @as(usize, area.width()) * area.height();
     if (area.width() > aa_edge.max_coordinate / 2 or size > most_pixels) return null;
+    const bounds: IntClip = .{ .x0 = area.x0 + x.moved, .y0 = area.y0 + y.moved, .x1 = area.x1 + x.moved, .y1 = area.y1 + y.moved };
+    const wider: i32 = @intFromFloat(x.less);
+    const higher: i32 = @intFromFloat(y.less);
+    const stretch: Mask.Stretch = .{ .column = x.middle, .row = y.middle, .wider = wider, .higher = higher };
+    if (!stretch.fits(bounds)) return null;
     const alphas = try allocator.alloc(u8, size);
     errdefer allocator.free(alphas);
     const pairs = try allocator.alloc(bool, size);
     errdefer allocator.free(pairs);
     try aa_path.fillMarking(allocator, path, area, alphas, pairs);
-    const bounds: IntClip = .{ .x0 = area.x0 + x.moved, .y0 = area.y0 + y.moved, .x1 = area.x1 + x.moved, .y1 = area.y1 + y.moved };
-    const wider: i32 = @intFromFloat(x.less);
-    const higher: i32 = @intFromFloat(y.less);
     return .{
         .alphas = alphas,
         .pairs = pairs,
         .bounds = bounds,
         .visible = (IntClip{ .x0 = bounds.x0, .y0 = bounds.y0, .x1 = bounds.x1 + wider, .y1 = bounds.y1 + higher }).intersect(clip),
-        .stretch = .{ .column = x.middle, .row = y.middle, .wider = wider, .higher = higher },
+        .stretch = stretch,
     };
 }
 
@@ -169,6 +171,7 @@ fn addBox(arena: std.mem.Allocator, path: *Path, corners: [4][3]Point, backwards
 
 fn addReversed(arena: std.mem.Allocator, path: *Path, box: Path) error{OutOfMemory}!void {
     const p = box.points.items;
+    if (p.len == 0) return;
     var at = p.len - 1;
     try path.moveTo(arena, p[at]);
     var i = box.verbs.items.len;
@@ -203,13 +206,15 @@ const Stroker = struct {
     const tolerance = 0.25;
     const most_splits = 16;
 
+    /// Empty if every side is too short to have a direction.
     fn stroke(self: *Stroker, corners: [4][3]Point) error{OutOfMemory}!Path {
         self.at = corners[3][2];
         for (corners) |corner| {
             try self.line(corner[0]);
             if (@abs(corner[2].x - corner[0].x) > 1e-3) try self.curve(corner);
         }
-        if (self.normal != null) try self.join(self.first_normal, self.after_line);
+        if (self.normal == null) return .{};
+        try self.join(self.first_normal, self.after_line);
         try addReversed(self.arena, &self.outer, self.inner);
         return self.outer;
     }

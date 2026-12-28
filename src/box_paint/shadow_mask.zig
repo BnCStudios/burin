@@ -41,7 +41,7 @@ pub fn ofBox(allocator: std.mem.Allocator, rect: Rect, radii: Radii, sigma: f32,
             .wider = whole.x1 - whole.x0 - bounds.x1,
             .higher = whole.y1 - whole.y0 - bounds.y1,
         };
-        if (stretch.wider >= 0 and stretch.higher >= 0) {
+        if (stretch.fits(bounds)) {
             if (try blurred(allocator, .{ .x = @floatFromInt(margin), .y = @floatFromInt(margin), .w = s.rect.w, .h = s.rect.h }, radii, blur, bounds)) |alphas| return .{
                 .alphas = alphas,
                 .bounds = .{ .x0 = whole.x0, .y0 = whole.y0, .x1 = whole.x0 + bounds.x1, .y1 = whole.y0 + bounds.y1 },
@@ -82,14 +82,16 @@ const SharpFold = struct {
     curve: blur_mask.BoxCurve,
     /// With the blur.
     whole: IntClip,
+    /// Without the middle.
+    bounds: IntClip,
     stretch: Mask.Stretch,
 
     /// Null if the box is too small.
     fn init(rect: Rect, curve: blur_mask.BoxCurve) ?SharpFold {
         const margin = curve.border();
-        const x0 = @floor(rect.x + 0.5);
-        const y0 = @floor(rect.y + 0.5);
-        const box = IntClip.fromRect(.{ .x = x0, .y = y0, .w = @floor(rect.x + rect.w + 0.5) - x0, .h = @floor(rect.y + rect.h + 0.5) - y0 });
+        const x1 = rect.x + rect.w;
+        const y1 = rect.y + rect.h;
+        const box: IntClip = .{ .x0 = nearest(rect.x), .y0 = nearest(rect.y), .x1 = nearest(x1), .y1 = nearest(y1) };
         // The size of `SkBlurMaskFilterImpl::filterRectsToNine` counts all pixels that the box touches.
         const touched = IntClip.fromRect(rect);
         const column = (box.x1 - box.x0) - (touched.x1 - touched.x0) + 2 * @as(i32, margin) + 2;
@@ -102,22 +104,30 @@ const SharpFold = struct {
         };
         if (stretch.wider < 0 or stretch.higher < 0) return null;
         // What is left without the middle must be a box, too.
-        if (kept(column, rect.x, rect.w, touched.x0, touched.x1) < 2 or kept(row, rect.y, rect.h, touched.y0, touched.y1) < 2) return null;
-        return .{ .curve = curve, .whole = box.expand(margin), .stretch = stretch };
+        if (kept(column, rect.x, x1, touched.x0, touched.x1) < 2 or kept(row, rect.y, y1, touched.y0, touched.y1) < 2) return null;
+        const whole = box.expand(margin);
+        const bounds: IntClip = .{ .x0 = whole.x0, .y0 = whole.y0, .x1 = whole.x1 - stretch.wider, .y1 = whole.y1 - stretch.higher };
+        // `mask` writes to the middle, also if it is not repeated.
+        if (!stretch.fits(bounds) or column >= bounds.width() or row >= bounds.height()) return null;
+        return .{ .curve = curve, .whole = whole, .bounds = bounds, .stretch = stretch };
+    }
+
+    /// The pixel side next to `v`; a half goes up. In 32 bits the sum would itself be rounded.
+    fn nearest(v: f32) i32 {
+        return @intFromFloat(std.math.clamp(@floor(@as(f64, v) + 0.5), -IntClip.limit, IntClip.limit));
     }
 
     /// How long the box is without its middle: the pixels up to `middle`, but not what the box
     /// does not cover of the pixels at its ends.
-    fn kept(middle: i32, start: f32, size: f32, first: i32, end: i32) f32 {
-        const before = start - @as(f32, @floatFromInt(first));
-        const after = @as(f32, @floatFromInt(end)) - (start + size);
-        return @as(f32, @floatFromInt(middle + 1)) - before - after;
+    fn kept(middle: i32, start: f32, stop: f32, first: i32, end: i32) f64 {
+        const before = @as(f64, start) - @as(f64, @floatFromInt(first));
+        const after = @as(f64, @floatFromInt(end)) - @as(f64, stop);
+        return @as(f64, @floatFromInt(middle + 1)) - before - after;
     }
 
     fn mask(self: SharpFold, allocator: std.mem.Allocator, visible: IntClip) error{OutOfMemory}!Mask {
-        const bounds: IntClip = .{ .x0 = self.whole.x0, .y0 = self.whole.y0, .x1 = self.whole.x1 - self.stretch.wider, .y1 = self.whole.y1 - self.stretch.higher };
-        const width: usize = bounds.width();
-        const height: usize = bounds.height();
+        const width: usize = self.bounds.width();
+        const height: usize = self.bounds.height();
         const lines = try allocator.alloc(u8, width + height);
         defer allocator.free(lines);
         const across = lines[0..width];
@@ -128,7 +138,7 @@ const SharpFold = struct {
         for (alphas, 0..) |*v, i| v.* = pixel_ops.mulDiv255(across[i % width], down[i / width]);
         // Skia fills the middle, whatever the pixel there has (`draw_nine`).
         alphas[@as(usize, @intCast(self.stretch.row)) * width + @as(usize, @intCast(self.stretch.column))] = 255;
-        return .{ .alphas = alphas, .bounds = bounds, .visible = visible, .stretch = self.stretch };
+        return .{ .alphas = alphas, .bounds = self.bounds, .visible = visible, .stretch = self.stretch };
     }
 };
 

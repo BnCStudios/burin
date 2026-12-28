@@ -182,3 +182,12 @@ test "object-fit non-finite inputs draw nothing and empty sizes keep the box" {
     const thin = codec.placeObjectFit(box, 1e-45, 50, .contain, .center);
     try t.expectEqual(100, thin.h);
 }
+
+test "object-fit of an image much smaller than a pixel" {
+    // The scale is about 1e39, which no `f32` holds.
+    const tiny: f32 = 1e-37;
+    try expectPlaced(.{ .x = 60, .y = 20, .w = 100, .h = 100 }, tiny, tiny, .contain, .center);
+    try expectPlaced(.{ .x = 10, .y = -30, .w = 200, .h = 200 }, tiny, tiny, .cover, .center);
+    try expectPlaced(.{ .x = 110, .y = 70, .w = tiny, .h = tiny }, tiny, tiny, .scale_down, .center);
+    try t.expectEqual(Rect{ .w = 100, .h = 100 }, codec.placeObjectFit(.{ .w = 100, .h = 100 }, tiny, tiny, .contain, .center));
+}
