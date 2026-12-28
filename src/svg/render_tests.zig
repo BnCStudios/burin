@@ -131,7 +131,7 @@ test "dash arrays and offsets" {
     try expectDashes("stroke-dasharray='10 5 5'", &.{ 5, 17, 33, 45 }, &.{ 12, 25, 37 });
     try expectDashes("stroke-dasharray='10' stroke-dashoffset='10'", &.{ 15, 35 }, &.{ 5, 25 });
     try expectDashes("stroke-dasharray='10' stroke-dashoffset='-5'", &.{ 7, 27 }, &.{ 2, 17 });
-    try expectDashes("stroke-dasharray='0 0'", &.{}, &.{ 5, 25 });
+    try expectDashes("stroke-dasharray='0 0'", &.{ 5, 25, 45 }, &.{});
     try expectDashes("stroke-dasharray='none'", &.{ 5, 25, 45 }, &.{});
 }
 
@@ -241,13 +241,15 @@ test "radial gradient" {
 }
 
 test "gradient stops, inheritance and absence" {
-    // Stops out of order, a stop in `style` and a stop opacity; coordinates from the referring gradient.
+    // A stop in `style` and a stop opacity; coordinates from the referring gradient.
+    // The second stop is raised to the first, which leaves the whole range to that.
     var image = try draw(graded("<linearGradient id='base'><stop offset='100%' style='stop-color: blue; stop-opacity: 0.5'/>" ++
         "<stop offset='0' stop-color='red'/></linearGradient><linearGradient id='g' href='#base' x1='0' x2='0' y2='1'/>"));
     defer image.deinit();
-    try std.testing.expect(image.getPixel(20, 0).r > 240 and image.getPixel(20, 0).a > 250);
-    try std.testing.expect(image.getPixel(20, 39).b > 200);
-    try std.testing.expect(image.getPixel(20, 39).a >= 127 and image.getPixel(20, 39).a <= 131);
+    for ([_]u32{ 0, 39 }) |y| {
+        try expectColor(image, 20, y, 0, 0, 255);
+        try expectAlpha(image, 20, y, 128);
+    }
 
     var no_stops = try draw(graded("<linearGradient id='g'/>"));
     defer no_stops.deinit();
@@ -256,6 +258,117 @@ test "gradient stops, inheritance and absence" {
     var missing = try draw(graded(""));
     defer missing.deinit();
     try expectAlpha(missing, 20, 20, 0);
+}
+
+test "stop offsets never fall" {
+    // The blue stop moves from 0.2 to 0.6, where the color changes at once.
+    var image = try draw(graded("<linearGradient id='g'><stop stop-color='red'/><stop offset='.6' stop-color='lime'/>" ++
+        "<stop offset='.2' stop-color='blue'/><stop offset='1' stop-color='black'/></linearGradient>"));
+    defer image.deinit();
+    try expectColor(image, 12, 20, 122, 133, 0);
+    try expectColor(image, 23, 20, 5, 250, 0);
+    try expectColor(image, 24, 20, 0, 0, 247);
+    try expectColor(image, 32, 20, 0, 0, 120);
+}
+
+fn gradedView(comptime gradient: []const u8) []const u8 {
+    return "<svg width='80' height='40' viewBox='0 0 40 20'>" ++ gradient ++ "<rect width='40' height='20' fill='url(#g)'/></svg>";
+}
+
+test "gradient percentages in user space refer to the viewport" {
+    const user = "gradientUnits='userSpaceOnUse'";
+    inline for (.{
+        "<linearGradient id='g' " ++ user ++ " x2='100%'>" ++ red_to_blue ++ "</linearGradient>",
+        // The default end is 100% too.
+        "<linearGradient id='g' " ++ user ++ ">" ++ red_to_blue ++ "</linearGradient>",
+        // The units of the referring gradient decide about inherited lengths.
+        "<linearGradient id='b' x2='100%'>" ++ red_to_blue ++ "</linearGradient><linearGradient id='g' href='#b' " ++ user ++ "/>",
+        "<linearGradient id='b' " ++ user ++ " x2='40'>" ++ red_to_blue ++ "</linearGradient><linearGradient id='g' href='#b'/>",
+    }) |gradient| {
+        var image = try draw(gradedView(gradient));
+        defer image.deinit();
+        try expectRed(image, 0, 20, 0.5 / 80.0);
+        try expectRed(image, 40, 5, 40.5 / 80.0);
+        try expectRed(image, 79, 35, 79.5 / 80.0);
+    }
+
+    var down = try draw(gradedView("<linearGradient id='g' " ++ user ++ " x2='0' y2='100%'>" ++ red_to_blue ++ "</linearGradient>"));
+    defer down.deinit();
+    try expectRed(down, 5, 10, 10.5 / 40.0);
+
+    // Half of the diagonal of 40 by 20 over root two.
+    const r = 15.811388;
+    const share = @sqrt(10.25 * 10.25 + 0.25 * 0.25) / r;
+    inline for (.{ .{ "cx='0' cy='0' r='50%'", 20, 0 }, .{ "", 60, 20 } }) |case| {
+        var image = try draw(gradedView("<radialGradient id='g' " ++ user ++ " " ++ case[0] ++ ">" ++ red_to_blue ++ "</radialGradient>"));
+        defer image.deinit();
+        try expectRed(image, case[1], case[2], share);
+    }
+}
+
+fn focal(comptime fx: []const u8) []const u8 {
+    return graded("<radialGradient id='b' fx='" ++ fx ++ "' fy='20'>" ++ red_to_blue ++
+        "</radialGradient><radialGradient id='g' href='#b' gradientUnits='userSpaceOnUse' cx='20' cy='20' r='20'/>");
+}
+
+test "a radial gradient starts at its focal point" {
+    var image = try draw(focal("10"));
+    defer image.deinit();
+    // 30 units to the right edge of the circle, and 10 to the left one.
+    try expectRed(image, 24, 20, 14.5 / 30.0);
+    try expectRed(image, 4, 20, 5.5 / 10.0);
+    try expectRed(image, 10, 20, 0.02);
+    try expectRed(image, 0, 0, 1.0);
+
+    // From the edge or outside of it, it starts there.
+    inline for (.{ "60", "1e30", "40" }) |fx| {
+        var outside = try draw(focal(fx));
+        defer outside.deinit();
+        try expectRed(outside, 20, 20, 19.5 / 40.0);
+        try expectRed(outside, 5, 20, 34.5 / 40.0);
+        try expectRed(outside, 39, 0, 1.0);
+        for (0..40) |y| for (0..40) |x| try expectAlpha(outside, @intCast(x), @intCast(y), 255);
+    }
+}
+
+test "a focal point close to the edge stays where it is" {
+    const at = struct {
+        fn at(comptime fx: []const u8) []const u8 {
+            return "<svg width='1000' height='1001'><radialGradient id='g' gradientUnits='userSpaceOnUse' cx='500' cy='500.5' r='500' fx='" ++
+                fx ++ "' fy='500.5'>" ++ red_to_blue ++ "</radialGradient><rect width='1000' height='1001' fill='url(#g)'/></svg>";
+        }
+    }.at;
+    // Half a unit within the circle, in the middle of a pixel.
+    var inside = try draw(at("999.5"));
+    defer inside.deinit();
+    try expectRed(inside, 999, 500, 0.0);
+    try expectRed(inside, 998, 500, 1.0 / 999.5);
+    try expectRed(inside, 499, 500, 500.0 / 999.5);
+    try expectRed(inside, 0, 500, 999.0 / 999.5);
+
+    // On the circle and far outside, the gradient starts at 1000.
+    inline for (.{ "1000", "1e6", "3e38" }) |fx| {
+        var edge = try draw(at(fx));
+        defer edge.deinit();
+        try expectRed(edge, 999, 500, 0.5 / 1000.0);
+        try expectRed(edge, 499, 500, 500.5 / 1000.0);
+        try expectRed(edge, 999, 0, 1.0);
+        for (0..1001) |y| try expectAlpha(edge, 999, @intCast(y), 255);
+    }
+}
+
+test "a gradient without extent has the color of its last stop" {
+    inline for (.{ "pad", "repeat", "reflect" }) |spread| {
+        inline for (.{
+            "<linearGradient id='g' x1='.5' x2='.5' spreadMethod='" ++ spread ++ "'>" ++ red_to_blue ++ "</linearGradient>",
+            "<radialGradient id='g' r='0' spreadMethod='" ++ spread ++ "'>" ++ red_to_blue ++ "</radialGradient>",
+            "<radialGradient id='g' r='0' fx='.1' spreadMethod='" ++ spread ++ "'>" ++ red_to_blue ++ "</radialGradient>",
+        }) |gradient| {
+            var image = try draw(graded(gradient));
+            defer image.deinit();
+            for ([_]u32{ 0, 20, 39 }) |x| try expectColor(image, x, 20, 0, 0, 255);
+        }
+    }
 }
 
 test "gradients sharing a base keep their own attributes and stops" {
@@ -357,6 +470,109 @@ test "currentColor does not depend on attribute order" {
     try expectColor(image, 5, 5, 255, 0, 0);
     try expectColor(image, 15, 5, 0, 255, 0);
     try expectColor(image, 25, 5, 0, 0, 255);
+}
+
+test "color names, functions and percent alpha in a picture" {
+    var image = try draw("<svg width='50' height='10' color='crimson'><rect width='10' height='10' fill='lightblue'/>" ++
+        "<rect x='10' width='10' height='10' fill='rgb(255 0 0 / 50%)'/><rect x='20' width='10' height='10' fill='hsl(120, 100%, 25%)'/>" ++
+        "<g color='currentColor'><rect x='30' width='10' height='10' fill='currentcolor'/></g>" ++
+        "<rect x='40' width='10' height='10' fill='rgba(0, 0, 255, 50%)'/></svg>");
+    defer image.deinit();
+    try expectColor(image, 5, 5, 173, 216, 230);
+    try expectColor(image, 15, 5, 255, 0, 0);
+    try expectAlpha(image, 15, 5, 128);
+    try expectColor(image, 25, 5, 0, 128, 0);
+    try expectColor(image, 35, 5, 220, 20, 60);
+    try expectColor(image, 45, 5, 0, 0, 255);
+    try expectAlpha(image, 45, 5, 128);
+}
+
+test "a large document fits into a small picture" {
+    const source = "<svg viewBox='0 0 4096 4096'><rect width='2048' height='4096' fill='red'/></svg>";
+    var image = try root.renderSvg(gpa, source, 24, 24, .{});
+    defer image.deinit();
+    try expectColor(image, 11, 12, 255, 0, 0);
+    try expectAlpha(image, 11, 12, 255);
+    try expectAlpha(image, 12, 12, 0);
+    try std.testing.expectError(error.DimensionLimitExceeded, draw(source));
+    // One size from outside does not excuse the other.
+    try std.testing.expectError(error.DimensionLimitExceeded, root.renderSvg(gpa, source, 24, null, .{}));
+
+    var huge = try root.renderSvg(gpa, "<svg width='3e38' height='3e38'><rect width='100%' height='100%'/></svg>", 24, 24, .{});
+    huge.deinit();
+}
+
+fn enormous(comptime body: []const u8) !root.Image {
+    return root.renderSvg(gpa, "<svg width='1e20' height='1e20'>" ++ body ++ "</svg>", 40, 40, .{});
+}
+
+test "lengths whose squares only fit into double precision" {
+    // The diagonal is the width: a circle with a radius of ten pixels.
+    var circle = try enormous("<circle cx='50%' cy='50%' r='25%' fill='red'/>");
+    defer circle.deinit();
+    try expectAlpha(circle, 11, 20, 255);
+    try expectAlpha(circle, 28, 20, 255);
+    try expectAlpha(circle, 8, 20, 0);
+    try expectAlpha(circle, 11, 11, 0);
+
+    const user = "gradientUnits='userSpaceOnUse'";
+    const all = "<rect width='100%' height='100%' fill='url(#g)'/>";
+    var radial = try enormous("<radialGradient id='g' " ++ user ++ " cx='0' cy='0' r='50%'>" ++ red_to_blue ++ "</radialGradient>" ++ all);
+    defer radial.deinit();
+    try expectRed(radial, 0, 0, @sqrt(0.5) / 20.0);
+    try expectRed(radial, 10, 0, @sqrt(10.5 * 10.5 + 0.25) / 20.0);
+    try expectRed(radial, 30, 30, 1.0);
+
+    var linear = try enormous("<linearGradient id='g' " ++ user ++ ">" ++ red_to_blue ++ "</linearGradient>" ++ all);
+    defer linear.deinit();
+    try expectRed(linear, 0, 20, 0.5 / 40.0);
+    try expectRed(linear, 30, 5, 30.5 / 40.0);
+
+    // Four pixels wide, with dashes and gaps of ten.
+    const across = "<path d='M0 5e19H1e20' stroke='red' stroke-width='1e19' ";
+    var solid = try enormous(across ++ "/>");
+    defer solid.deinit();
+    try expectAlpha(solid, 15, 19, 255);
+    try expectAlpha(solid, 15, 16, 0);
+    var dashes = try enormous(across ++ "stroke-dasharray='25%'/>");
+    defer dashes.deinit();
+    try expectAlpha(dashes, 5, 19, 255);
+    try expectAlpha(dashes, 15, 19, 0);
+    try expectAlpha(dashes, 25, 19, 255);
+    var corner_of = try enormous("<path d='M1e19 1e20V1e19H1e20' fill='none' stroke='red' stroke-width='1e19'/>");
+    defer corner_of.deinit();
+    try expectAlpha(corner_of, 2, 2, 255);
+    try expectAlpha(corner_of, 1, 1, 0);
+
+    // Corners with a radius of twenty pixels make a circle.
+    var round = try enormous("<rect width='1e20' height='1e20' rx='5e19'/>");
+    defer round.deinit();
+    try expectAlpha(round, 20, 1, 255);
+    try expectAlpha(round, 38, 20, 255);
+    try expectAlpha(round, 3, 3, 0);
+    try expectAlpha(round, 36, 36, 0);
+}
+
+test "gradients longer than single precision holds" {
+    const stops = "<stop stop-color='red'/><stop offset='1' stop-color='blue'/>";
+    const rect = "<rect width='3e38' height='3e38' fill='url(#g)'/></svg>";
+    const cases = .{
+        // 6e38 long, and 3e38 of it before the picture.
+        .{ "<linearGradient id='g' gradientUnits='userSpaceOnUse' x1='-100%' x2='100%'>" ++ stops ++ "</linearGradient>", 0.5 + 0.5 / 48.0, 0.5 + 23.5 / 48.0 },
+        // The far corner is 4.15 radii away.
+        .{ "<radialGradient id='g' gradientUnits='userSpaceOnUse' cx='0' cy='0' r='1e38' spreadMethod='repeat'>" ++ stops ++ "</radialGradient>", @sqrt(2.0) * 3.0 * 0.5 / 24.0, @sqrt(2.0) * 3.0 * 23.5 / 24.0 - 4.0 },
+    };
+    inline for (cases) |c| {
+        var image = try root.renderSvg(gpa, "<svg width='3e38' height='3e38'>" ++ c[0] ++ rect, 24, 24, .{});
+        defer image.deinit();
+        inline for (.{ 0, 23 }, .{ c[1], c[2] }) |at, t| {
+            const pixel = image.getPixel(at, at);
+            errdefer std.debug.print("{d}: {any}\n", .{ at, pixel });
+            try std.testing.expectApproxEqAbs(@as(f32, 255.0 * (1.0 - t)), @as(f32, @floatFromInt(pixel.r)), 1.5);
+            try std.testing.expectApproxEqAbs(@as(f32, 255.0 * t), @as(f32, @floatFromInt(pixel.b)), 1.5);
+            try std.testing.expectEqual(255, pixel.a);
+        }
+    }
 }
 
 test "opacity multiplies down the tree" {
