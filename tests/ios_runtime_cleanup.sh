@@ -9,6 +9,26 @@ trap 'rm -rf "$tmp"' EXIT
 sed '/^trap .* INT TERM HUP$/q' ios_runtime.sh >"$tmp/probe"
 [[ $(tail -1 "$tmp/probe") == 'trap '*" INT TERM HUP" ]]
 cp "$tmp/probe" "$tmp/devices"
+
+# Parse options with the real loop, then stop before the platform checks.
+{
+    cat "$tmp/probe"
+    sed -n '/^# Command-line options/,/^done$/p' ios_runtime.sh
+    echo 'echo "runtime=[$want_runtime] device=[$want_device_type]"'
+} >"$tmp/options"
+option_check() {
+    local expected=$1 want=$2 status=0 text
+    shift 2
+    text=$(BURIN_IOS_OUT="$tmp" bash "$tmp/options" "$@") || status=$?
+    [[ $status == "$expected" && $text == *"$want"* ]] || { echo "FAIL options $* got $status: $text"; exit 1; }
+    echo "PASS options=[$*] exit=$status"
+}
+option_check 0 'runtime=[] device=[]'
+option_check 0 'runtime=[rt] device=[]' --runtime rt
+option_check 0 'runtime=[rt] device=[dt]' --device-type dt --runtime rt
+option_check 2 '--runtime needs an identifier' --runtime
+option_check 2 '--device-type needs an identifier' --device-type ''
+option_check 2 'unknown argument --other' --other
 cat >>"$tmp/probe" <<'PROBE'
 udid=fake-device
 sleep() { /bin/sleep 0.01; }
@@ -148,7 +168,7 @@ sed -n '/^# Private simulator from an already installed runtime/,$p' ios_runtime
 device_check() {
     local parent="$tmp/$1-$2-$3" status=0 run
     mkdir "$parent"
-    BURIN_IOS_OUT="$parent" BURIN_IOS_RUNTIME='' BURIN_IOS_DEVICE_TYPE='' \
+    BURIN_IOS_OUT="$parent" \
         bash "$tmp/devices" "$1" "$2" "$3" ok >"$parent/output" || status=$?
     [[ $status == "$4" ]] || { echo "FAIL $1 $2 expected $4 got $status"; cat "$parent/output"; exit 1; }
     for run in "$parent"/burin-ios.*; do
@@ -204,7 +224,7 @@ device_check create timeout 9 124
 create_check() {
     local parent="$tmp/create-$1-$2" status=0 run
     mkdir "$parent"
-    BURIN_IOS_OUT="$parent" BURIN_IOS_RUNTIME='' BURIN_IOS_DEVICE_TYPE='' \
+    BURIN_IOS_OUT="$parent" \
         bash "$tmp/devices" none 0 "$2" "$1" >"$parent/output" || status=$?
     [[ $status == "$3" ]] || { echo "FAIL create $1 expected $3 got $status"; cat "$parent/output"; exit 1; }
     for run in "$parent"/burin-ios.*; do

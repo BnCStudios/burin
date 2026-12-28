@@ -1,7 +1,7 @@
 #!/bin/bash
 # iOS Simulator runtime verification for this Burin snapshot. Run on a Mac with
 # Xcode, an installed iOS Simulator runtime and Zig 0.17.1, from anywhere:
-#   bash tests/ios_runtime.sh
+#   bash tests/ios_runtime.sh [--runtime ID] [--device-type ID]
 #
 # Isolation: the simulator is created in a private device set under the output
 # directory (simctl --set), so the default device set, its devices and their
@@ -20,11 +20,13 @@
 #                atlas mutation/unbind/release, real background/foreground
 #   fixture      Simulator readback vs `shader-parity --compare-multiply` oracle
 #
+# Options:
+#   --runtime ID        simctl runtime identifier to use (default: newest installed iOS)
+#   --device-type ID    simctl device type identifier (default: newest iPhone the runtime supports)
+#
 # Environment (all optional):
 #   ZIG                 zig binary (default: zig on PATH)
 #   BURIN_IOS_OUT          existing output parent (default: $TMPDIR)
-#   BURIN_IOS_RUNTIME      simctl runtime identifier to use (default: newest installed iOS)
-#   BURIN_IOS_DEVICE_TYPE  simctl device type identifier (default: newest iPhone the runtime supports)
 #   BURIN_IOS_FONT         DejaVuSansMono.ttf (default: tests/fixtures/DejaVuSansMono.ttf)
 # Exit status is 0 only if every check passed. See summary.txt in the run directory
 # and the *.log files next to it.
@@ -40,6 +42,8 @@ zig="${ZIG:-zig}"
 font="${BURIN_IOS_FONT:-$root/tests/fixtures/DejaVuSansMono.ttf}"
 bundle_id="dev.burin.runtime.harness.r$(echo "$run_id" | tr -cd '0-9')"
 min_ios=18.0
+want_runtime=""
+want_device_type=""
 udid=""
 # simctl create can commit a device without printing its ID (failure, timeout
 # or interrupt). This run-unique name is the only key cleanup may look it up by.
@@ -171,6 +175,16 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 # ---------------------------------------------------------------------------
+# Command-line options.
+while [ $# -gt 0 ]; do
+    case $1 in
+        --runtime | --device-type)
+            [ -n "${2:-}" ] || die "$1 needs an identifier"
+            if [ "$1" = --runtime ]; then want_runtime=$2; else want_device_type=$2; fi
+            shift 2 ;;
+        *) die "unknown argument $1; usage: ios_runtime.sh [--runtime ID] [--device-type ID]" ;;
+    esac
+done
 say "run $run_id, output $out"
 [ "$(uname -s)" = Darwin ] || die "needs macOS with Xcode"
 xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1 || die "no iphonesimulator SDK (xcode-select an Xcode)"
@@ -294,10 +308,10 @@ codesign --force --sign - --timestamp=none "$app" >>"$out/compile.log" 2>&1 || d
 sim 60 list -j runtimes available >"$work/runtimes.json" 2>>"$out/simulator.log" ||
     sim_failed list
 pick=$(
-    BURIN_IOS_RUNTIME="${BURIN_IOS_RUNTIME:-}" BURIN_IOS_DEVICE_TYPE="${BURIN_IOS_DEVICE_TYPE:-}" MIN_IOS="$min_ios" \
+    WANT_RUNTIME="$want_runtime" WANT_DEVICE_TYPE="$want_device_type" MIN_IOS="$min_ios" \
     python3 -I -c '
 import json, os, sys
-want_rt, want_dt = os.environ["BURIN_IOS_RUNTIME"], os.environ["BURIN_IOS_DEVICE_TYPE"]
+want_rt, want_dt = os.environ["WANT_RUNTIME"], os.environ["WANT_DEVICE_TYPE"]
 minimum = tuple(int(x) for x in os.environ["MIN_IOS"].split("."))
 def version(r):
     return tuple(int(x) for x in r.get("version", "0").split(".") if x.isdigit())
@@ -316,7 +330,7 @@ if want_dt:
 elif types:
     dt = types[-1]["identifier"]
 else:
-    sys.exit("runtime lists no iPhone device types; set BURIN_IOS_DEVICE_TYPE")
+    sys.exit("runtime lists no iPhone device types; pass --device-type ID")
 print(runtime["identifier"], dt, runtime.get("version", "?"))
 ' <"$work/runtimes.json") || die "cannot choose a simulator runtime: $pick"
 set -- $pick

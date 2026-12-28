@@ -1,3 +1,11 @@
+* text=auto eol=lf
+
+# Windows scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Text that must stay LF even if content detection would call it binary
 *.zig text eol=lf
 *.zon text eol=lf
 *.wgsl text eol=lf
@@ -5,3 +13,36 @@
 *.hlsl text eol=lf
 *.glsl text eol=lf
 *.LICENSE text eol=lf
+
+# Binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.bmp binary
+*.pdf binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.wasm binary
+*.mp4 binary
+*.webm binary
+*.mp3 binary
+*.wav binary
+*.h264 binary
+*.zip binary
+*.gz binary
+*.jar binary
+*.keystore binary
+*.a binary
+*.lib binary
+*.o binary
+*.obj binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.exe binary

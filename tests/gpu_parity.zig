@@ -1,7 +1,7 @@
 //! Draws a fresh Zig parity fixture and checks both the readback and a negative
 //! control. Run from the repository root.
 //!
-//! Usage: gpu_parity metal|gles3 OUTPUT [--oracle PATH] [--allow-missing-metal] [--fixture normal|multiply]
+//! Usage: gpu_parity metal|gles3 OUTPUT [--oracle PATH] [--allow-missing-metal] [--fixture normal|multiply] [--angle-dir PATH]
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -45,6 +45,8 @@ const Options = struct {
     oracle: ?[]const u8 = null,
     allow_missing_metal: bool = false,
     fixture: enum { normal, multiply } = .normal,
+    /// Holds the ANGLE dynamic libraries that a macOS GLES3 run loads.
+    angle_dir: ?[]const u8 = null,
 };
 
 const Parity = struct {
@@ -99,7 +101,7 @@ const Parity = struct {
         return .{ .code = result.code, .stdout = try std.mem.concat(self.alloc, u8, &.{ result.stdout, gap, result.stderr }) };
     }
 
-    fn gles3(self: *Parity, fixture: []const u8, binary: []const u8, mode: []const []const u8) !Output {
+    fn gles3(self: *Parity, fixture: []const u8, binary: []const u8, mode: []const []const u8, angle_dir: ?[]const u8) !Output {
         // The WebGL2 literals are byte-for-byte the GLSL ES generated for Android.
         // tests/web_parity.mjs checks this against Zig's exported shader strings.
         const host = try self.read("hosts/web/burin_dom.mjs");
@@ -111,7 +113,7 @@ const Parity = struct {
         if (built.stdout.len + built.stderr.len != 0) try self.print(&.{ built.stdout, built.stderr });
         try built.check();
         const argv = try std.mem.concat(self.alloc, []const u8, &.{ &.{binary}, mode });
-        if (builtin.os.tag == .macos) if (self.env.get("BURIN_ANGLE_DIR")) |angle| if (angle.len != 0) {
+        if (builtin.os.tag == .macos) if (angle_dir) |angle| {
             var env = try self.env.clone(self.alloc);
             try env.put("DYLD_LIBRARY_PATH", angle);
             return self.runner.run(.{ .argv = argv, .cwd = fixture, .env = &env });
@@ -223,7 +225,7 @@ const Parity = struct {
         const pixels = try self.join(options.output, try std.fmt.allocPrint(self.alloc, "{t}{s}.rgba", .{ options.api, if (multiply) "-multiply" else "" }));
         const renderer = switch (options.api) {
             .metal => try self.runner.run(.{ .argv = try std.mem.concat(self.alloc, []const u8, &.{ &.{ "sh", "tests/metal_parity.sh", fixture, pixels }, mode }) }),
-            .gles3 => try self.gles3(fixture, try self.join(tmp, "gles3"), mode),
+            .gles3 => try self.gles3(fixture, try self.join(tmp, "gles3"), mode, options.angle_dir),
         };
         if (options.api == .metal) {
             if (renderer.code == 77 and std.mem.eql(u8, std.mem.trim(u8, renderer.stderr, &std.ascii.whitespace), "metal-parity: no Metal device")) {
@@ -382,6 +384,7 @@ fn parseOptions(args: []const []const u8) !Options {
     var options: Options = undefined;
     var positional: usize = 0;
     var oracle: ?[]const u8 = null;
+    var angle_dir: ?[]const u8 = null;
     var allow_missing_metal = false;
     var fixture: @FieldType(Options, "fixture") = .normal;
     var at: usize = 0;
@@ -394,6 +397,8 @@ fn parseOptions(args: []const []const u8) !Options {
             if (at == args.len) return error.MissingValue;
             if (std.mem.eql(u8, arg, "--oracle")) {
                 oracle = args[at];
+            } else if (std.mem.eql(u8, arg, "--angle-dir")) {
+                angle_dir = args[at];
             } else if (std.mem.eql(u8, arg, "--fixture")) {
                 fixture = std.meta.stringToEnum(@TypeOf(fixture), args[at]) orelse return error.UnknownFixture;
             } else return error.UnknownOption;
@@ -407,7 +412,10 @@ fn parseOptions(args: []const []const u8) !Options {
         }
     }
     if (positional != 2) return error.MissingArgument;
+    // Only the macOS GLES3 driver loads ANGLE, so any other run would ignore the option.
+    if (angle_dir != null and options.api != .gles3) return error.AngleRequiresGles3;
     options.oracle = oracle;
+    options.angle_dir = angle_dir;
     options.allow_missing_metal = allow_missing_metal;
     options.fixture = fixture;
     return options;
@@ -417,7 +425,7 @@ pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const args = (try init.minimal.args.toSlice(alloc))[1..];
     const options = parseOptions(args) catch |err|
-        std.process.fatal("{t}\nusage: gpu_parity metal|gles3 OUTPUT [--oracle PATH] [--allow-missing-metal] [--fixture normal|multiply]", .{err});
+        std.process.fatal("{t}\nusage: gpu_parity metal|gles3 OUTPUT [--oracle PATH] [--allow-missing-metal] [--fixture normal|multiply] [--angle-dir PATH]", .{err});
     var system: System = .{ .alloc = alloc, .io = init.io };
     var parity: Parity = .{
         .alloc = alloc,
@@ -592,6 +600,10 @@ test "options" {
     const full = try parseOptions(&.{ "metal", "out", "--allow-missing-metal", "--fixture", "multiply", "--oracle", "bin" });
     try t.expect(full.api == .metal and full.fixture == .multiply and full.allow_missing_metal);
     try t.expectEqualStrings("bin", full.oracle.?);
-    for ([_][]const []const u8{ &.{"metal"}, &.{ "vulkan", "out" }, &.{ "metal", "out", "--fixture", "other" }, &.{ "metal", "out", "--oracle" }, &.{ "metal", "out", "extra" }, &.{ "metal", "out", "--unknown", "x" } }) |args|
+    try t.expect(full.angle_dir == null);
+    const angle = try parseOptions(&.{ "gles3", "--angle-dir", "angle/lib", "out" });
+    try t.expectEqualStrings("angle/lib", angle.angle_dir.?);
+    try t.expectEqualStrings("out", angle.output);
+    for ([_][]const []const u8{ &.{"metal"}, &.{ "vulkan", "out" }, &.{ "metal", "out", "--fixture", "other" }, &.{ "metal", "out", "--oracle" }, &.{ "gles3", "out", "--angle-dir" }, &.{ "metal", "out", "--angle-dir", "lib" }, &.{ "metal", "out", "extra" }, &.{ "metal", "out", "--unknown", "x" } }) |args|
         try t.expect(std.meta.isError(parseOptions(args)));
 }

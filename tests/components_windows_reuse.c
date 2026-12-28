@@ -7,7 +7,7 @@
 // burin_disclosure.h into one directory, then build with -DBURIN_REUSE_BASELINE
 // -DBURIN_COMPONENTS_SOURCE='"that/dir/burin_components.c"' to skip the
 // identity checks and print only the same per-projection counts. Each timed
-// batch runs 10 projections; set BURIN_REUSE_RUNS (1 to 1000) for more.
+// batch runs 10 projections; pass --runs N (1 to 1000) for more.
 // Timing is reported, never asserted.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -255,15 +255,18 @@ typedef struct { unsigned creates, destroys, fonts, resets, events, builds; } Wo
 static Work work(void) { return (Work){creates, destroys, fonts_set, resets, events, builds}; }
 
 // The timed batch size. Routine runs stay short, and timing never fails a run.
-static int runs(void) {
-    const char *text = getenv("BURIN_REUSE_RUNS");
-    long n = text ? strtol(text, NULL, 10) : 10;
-    return n < 1 || n > 1000 ? 10 : (int)n;
+// Returns 0 for arguments it does not accept.
+static int parse_runs(int argc, char **argv) {
+    if (argc == 1) return 10;
+    if (argc != 3 || strcmp(argv[1], "--runs")) return 0;
+    char *end;
+    long n = strtol(argv[2], &end, 10);
+    return end == argv[2] || *end || n < 1 || n > 1000 ? 0 : (int)n;
 }
 
 // Projections after a local submit that leaves the tree unchanged, then after
 // alternately filtering and restoring one non-editing row.
-static void benchmark(HWND parent) {
+static void benchmark(HWND parent, int n) {
     reset_model();
     HWND view = burin_components_create(parent, effect, NULL);
     assert(view);
@@ -272,7 +275,6 @@ static void benchmark(HWND parent) {
     SetFocus(command_target(v, 10 + 3));
     LARGE_INTEGER hz, start, end;
     QueryPerformanceFrequency(&hz);
-    int n = runs();
     for (int filter = 0; filter < 2; ++filter) {
         Work before = work();
         QueryPerformanceCounter(&start);
@@ -763,7 +765,12 @@ static void test_reuse(HWND parent) {
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
+    int n = parse_runs(argc, argv);
+    if (!n) {
+        fprintf(stderr, "usage: %s [--runs N], with N from 1 to 1000\n", argv[0]);
+        return 2;
+    }
     HWND parent = CreateWindowW(L"STATIC", L"", WS_POPUP | WS_VISIBLE, 0, 0,
         480, 600, NULL, NULL, GetModuleHandleW(NULL), NULL);
     assert(parent);
@@ -773,7 +780,7 @@ int main(void) {
     test_placement(parent);
     test_metrics(parent);
 #endif
-    benchmark(parent);
+    benchmark(parent, n);
     DestroyWindow(parent);
     return 0;
 }

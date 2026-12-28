@@ -64,6 +64,10 @@ void burin_linux_apply_backdrop(
     uint32_t              solid_tint_abgr,
     int                   force_solid_fallback
 );
+/* Process-wide low-power mode, off by default. The host does not detect it: an embedder that
+ * tracks the power profile reports changes here, on the thread that runs the host loop.
+ * A change updates every open surface; surfaces opened later start with the current value. */
+void burin_linux_set_low_power_mode(int active);
 int  burin_linux_is_low_power_mode_active(void);
 
 /* Live Linux desktop tray / StatusNotifierItem API (zero compile-time link dependencies;
