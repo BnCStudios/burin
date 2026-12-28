@@ -39,6 +39,21 @@
 //!     burin_companion_call_*(len) i32                      output length, or a negative error
 //!     burin_companion_wipe()
 //!
+//! `hosts/web/burin_dom_effects.mjs` runs apps made of ordinary HTML instead of a canvas. It calls
+//! `burin_wasm_init`, the `burin_app_effects_*` and `burin_app_input_*` exports,
+//! `burin_app_effect_done`, and this one:
+//!     burin_app_dom_event(`DomEvent`, trusted, action_len, value_len) u32
+//!                                                          nonzero cancels the default action
+//! The input buffer holds the element's `data-burin-action` and then its value. A checkbox has the
+//! value 1 or 0 as one byte. `trusted` is 1 only during a click that the user made on a button or
+//! link while the page was not in a frame. Decide consent inside that call, because no later call
+//! repeats it. The page loads the host as a module script with `data-burin-dom-wasm`, and with
+//! `data-burin-fetch-timeout-ms` to bound every request, including the one for the app module.
+//!
+//! No form on that page submits natively from the moment the host script runs. This also holds after
+//! a failed start, a trap or `dispose`, until the page calls `allowNativeSubmit`. Nothing covers the
+//! time before the script runs, so let the app render its forms or serve them disabled.
+//!
 //! Input and output buffers are valid only during the call that announces them. The host zeroes
 //! them afterwards.
 
@@ -56,7 +71,7 @@ pub const max_effects: usize = 16;
 pub const max_random_bytes: u32 = 65536;
 
 // ---------------------------------------------------------------------------
-// Binary contract shared with hosts/web/burin_app.mjs
+// Binary contract shared with hosts/web/burin_effects.mjs and its two hosts
 // ---------------------------------------------------------------------------
 
 /// Edge-triggered: the host acts when the bit changes from 0 to 1.
@@ -91,7 +106,7 @@ pub const OverlayRect = extern struct {
 pub const EffectOp = enum(u8) {
     none = 0,
     /// `target` URL, `meta` "Name: value" lines, `body`, and `value` as the response limit.
-    /// Completes with the HTTP status and the raw body.
+    /// Completes with the HTTP status and the raw body. A timeout ends as `failed`.
     http_fetch = 1,
     /// `value` bytes from the browser's secure generator.
     random_bytes = 2,
@@ -107,6 +122,33 @@ pub const EffectOp = enum(u8) {
     idle_timer_config = 7,
     /// `target` export name below `companion_call_prefix`, `body` input.
     companion_call = 8,
+
+    // Only burin_dom_effects.mjs performs the ones below. burin_app.mjs rejects them. `target` is
+    // an element id, and a fragment is HTML that the app has already escaped.
+
+    /// Replaces the contents of `<section data-burin-region>` with the fragment in `body`.
+    patch_region = 9,
+    /// Fills a `<dialog>` with the fragment in `body` and shows it as modal. Completes when it
+    /// closes: `ok` after `close_dialog`, `cancelled` when the user dismisses it, which is a denial.
+    open_dialog = 10,
+    /// `value` is the `request_id` of the `open_dialog` that this answers. Ends as `rejected` when
+    /// that opening is no longer the current one or the user has already dismissed it.
+    close_dialog = 11,
+    /// `target` may also be a selector.
+    focus = 12,
+    /// `body` as UTF-8, or one byte that is 1 or 0 for a checkbox.
+    set_value = 13,
+    /// `value` is 1 or 0.
+    set_disabled = 14,
+};
+
+/// Events that `burin_app_dom_event` reports.
+pub const DomEvent = enum(u8) {
+    click = 0,
+    /// Never submits natively. The value is that of the button used.
+    submit = 1,
+    change = 2,
+    input = 3,
 };
 
 pub const HttpMethod = enum(u8) {
@@ -149,6 +191,22 @@ pub const effect_to_companion: u8 = 1 << 1;
 pub const effect_wipe_body: u8 = 1 << 2;
 /// With `idle_timer_config`: also lock when the window loses focus.
 pub const effect_lock_on_blur: u8 = 1 << 3;
+// Hosts older than the next four flags ignore them and send the request anyway. Deploy the host
+// files before a module that relies on them, and roll the module back first.
+
+/// With `http_fetch`: neither read nor fill the HTTP cache.
+pub const effect_no_store: u8 = 1 << 4;
+/// With `http_fetch`: send no `Referer`. A same-origin POST then also sends `Origin: null`.
+pub const effect_no_referrer: u8 = 1 << 5;
+/// With `http_fetch`: do not follow a redirect. It completes as `ok` with
+/// `http_status_redirect_blocked` and no bytes, while an unreachable server ends as `failed`.
+pub const effect_manual_redirect: u8 = 1 << 6;
+/// With `http_fetch`: put the `Access-Control-Allow-Origin` value and a newline before the body.
+/// The value is empty when the browser hides the header, which it does across origins unless the
+/// server names it in `Access-Control-Expose-Headers`.
+pub const effect_read_allow_origin: u8 = 1 << 7;
+
+pub const http_status_redirect_blocked: u32 = 0;
 
 /// A byte range in the app's own linear memory.
 pub const WireSlice = extern struct {
@@ -183,13 +241,15 @@ pub const EffectCommand = extern struct {
     pub fn assertInvariants(self: *const EffectCommand) void {
         assert(self.reserved0 == 0 and self.reserved1 == 0);
         assert(std.mem.allEqual(u32, &self.reserved2, 0));
-        assert(self.flags & effect_cross_origin == 0 or self.op == .http_fetch);
+        const http_only = effect_cross_origin | effect_no_store | effect_no_referrer | effect_manual_redirect | effect_read_allow_origin;
+        assert(self.flags & http_only == 0 or self.op == .http_fetch);
         assert(self.flags & effect_lock_on_blur == 0 or self.op == .idle_timer_config);
         assert(self.flags & effect_to_companion == 0 or switch (self.op) {
             .http_fetch, .random_bytes, .sha256_digest, .open_file_picker => true,
             else => false,
         });
         assert(self.op != .random_bytes or (self.value > 0 and self.value <= max_random_bytes));
+        assert(self.op != .set_disabled or self.value <= 1);
         assert(self.target.len <= max_url_len);
     }
 };
@@ -680,4 +740,11 @@ test "records have the bytes that the browser host reads" {
         @as([8]u8, @splat(0)) ++ [_]u8{ 32, 0, 0, 0, 6, 0, 0, 0 } ++ @as([8]u8, @splat(0));
     try testing.expectEqualSlices(u8, &expected, &std.mem.toBytes(command));
     try testing.expectEqual(WireSlice{}, try WireSlice.of(""));
+
+    const patch: EffectCommand = .{ .op = .patch_region, .request_id = 1, .target = .{ .ptr = 16, .len = 4 }, .body = .{ .ptr = 32, .len = 6 } };
+    patch.assertInvariants();
+    try testing.expectEqual(9, std.mem.toBytes(patch)[0]);
+    const disable: EffectCommand = .{ .op = .set_disabled, .value = 1, .target = .{ .ptr = 16, .len = 4 } };
+    disable.assertInvariants();
+    try testing.expectEqual(14, std.mem.toBytes(disable)[0]);
 }

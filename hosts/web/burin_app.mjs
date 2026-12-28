@@ -1,96 +1,39 @@
 // Browser runtime for pages written by src/web_app.zig, which documents every Wasm export and
 // both record layouts. This file moves bytes and performs browser effects. Decisions stay in Wasm.
 
+import {
+  EFFECT_LOCK_ON_BLUR, EFFECT_TO_COMPANION, EffectError, EffectOp, EffectOutcome, MAX_TIMEOUT_MS, bufferOf,
+  instantiateWasm, outcomeOf, reject, releaseDownloads, requireBytes, resolveUrl, runEffect, takeCommands, tooLarge,
+} from "./burin_effects.mjs";
+
+export {
+  EFFECT_COMMAND_SIZE, EFFECT_CROSS_ORIGIN, EFFECT_LOCK_ON_BLUR, EFFECT_MANUAL_REDIRECT, EFFECT_NO_REFERRER, EFFECT_NO_STORE,
+  EFFECT_READ_ALLOW_ORIGIN, EFFECT_TO_COMPANION, EFFECT_WIPE_BODY, EffectOp, EffectOutcome, HTTP_STATUS_REDIRECT_BLOCKED,
+  HttpMethod, MAX_EFFECTS, MAX_RANDOM_BYTES, MAX_URL_LEN, decodeEffectCommand, resolveUrl,
+} from "./burin_effects.mjs";
+
 export const OVERLAY_RECT_SIZE = 36;
-export const EFFECT_COMMAND_SIZE = 48;
 export const MAX_FIELD_SLOTS = 32;
-export const MAX_URL_LEN = 2048;
-export const MAX_EFFECTS = 16;
-export const MAX_RANDOM_BYTES = 65536;
 export const COMPANION_CALL_PREFIX = "burin_companion_call_";
 
 export const OVERLAY_FOCUS = 1 << 0;
 export const OVERLAY_DISABLED = 1 << 1;
 export const OVERLAY_CLEAR = 1 << 2;
 
-export const EFFECT_CROSS_ORIGIN = 1 << 0;
-export const EFFECT_TO_COMPANION = 1 << 1;
-export const EFFECT_WIPE_BODY = 1 << 2;
-export const EFFECT_LOCK_ON_BLUR = 1 << 3;
-
-export const EffectOp = Object.freeze({
-  none: 0,
-  http_fetch: 1,
-  random_bytes: 2,
-  sha256_digest: 3,
-  file_download: 4,
-  open_file_picker: 5,
-  clipboard_write: 6,
-  idle_timer_config: 7,
-  companion_call: 8,
-});
-export const HttpMethod = Object.freeze({ get: 0, post: 1, put: 2, patch: 3, delete: 4, head: 5 });
-export const EffectOutcome = Object.freeze({ ok: 0, rejected: 1, failed: 2, too_large: 3, cancelled: 4 });
 export const LockReason = Object.freeze({ explicit: 0, pagehide: 1, blur: 2, idle: 3, dispose: 4 });
 
-const METHOD_NAMES = Object.keys(HttpMethod).map((name) => name.toUpperCase());
 const CURSORS = ["default", "pointer", "text", "ew-resize", "ns-resize", "grab", "grabbing", "crosshair", "not-allowed"];
 const COMPANION_BYTES_OPS = new Set([
   EffectOp.http_fetch, EffectOp.random_bytes, EffectOp.sha256_digest, EffectOp.open_file_picker,
 ]);
-const MAX_META_LEN = 16384;
-const MAX_HEADERS = 64;
 const MAX_COORDINATE = 1e6;
-const MAX_TIMEOUT_MS = 0x7fffffff;
 const MAX_FRAME_MS = 250;
-const DOWNLOAD_URL_MS = 10000;
 const UNVERIFIED_PICK_MS = 60000;
 const DESCRIPTOR_SIZE = 24;
 const INSTANCE_SIZE = 128;
 const CLEAR_RGBA = [0, 0, 0, 0];
 
 const encoder = new TextEncoder();
-const strictDecoder = new TextDecoder("utf-8", { fatal: true });
-
-class EffectError extends Error {
-  constructor(outcome, message) {
-    super(message);
-    this.outcome = outcome;
-  }
-}
-const reject = (message) => { throw new EffectError(EffectOutcome.rejected, message); };
-const tooLarge = (message) => { throw new EffectError(EffectOutcome.too_large, message); };
-
-/** Resolves an http(s) URL, on the origin of `base` unless `crossOrigin` is set. */
-export function resolveUrl(raw, base, crossOrigin = false) {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_URL_LEN || /[^!-~]|["'<>\\`]/.test(raw)) {
-    throw new TypeError("Unsafe URL");
-  }
-  const url = new URL(raw, base);
-  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) throw new TypeError("Unsafe URL");
-  if (!crossOrigin && url.origin !== new URL(base).origin) throw new TypeError("Cross-origin URL");
-  return url.href;
-}
-
-/** A view of Wasm memory, or null when the range is not inside it. Growth detaches the view. */
-function bytesAt(wasm, ptr, len) {
-  const size = wasm.memory.buffer.byteLength;
-  return len <= size && ptr <= size - len ? new Uint8Array(wasm.memory.buffer, ptr, len) : null;
-}
-
-function requireBytes(wasm, ptr, len) {
-  const bytes = bytesAt(wasm, ptr, len);
-  if (!bytes) throw new RangeError("Wasm range is outside its memory");
-  return bytes;
-}
-
-/** The fixed buffer behind `<name>_ptr` and `<name>_cap`, or null unless the module exports both. */
-function bufferOf(wasm, name) {
-  const ptrFn = wasm[`${name}_ptr`];
-  const capFn = wasm[`${name}_cap`];
-  if (typeof ptrFn !== "function" || typeof capFn !== "function") return null;
-  return requireBytes(wasm, ptrFn() >>> 0, capFn() >>> 0);
-}
 
 /** The buffer that the host fills. Empty when the module has none. */
 const inputOf = (wasm, isCompanion) =>
@@ -107,59 +50,6 @@ export function decodeOverlayRect(view, offset) {
     h: view.getFloat32(offset + 16, true),
     fontSize: view.getFloat32(offset + 20, true),
   };
-}
-
-export function decodeEffectCommand(view, offset) {
-  const slice = (at) => ({ ptr: view.getUint32(offset + at, true), len: view.getUint32(offset + at + 4, true) });
-  return {
-    op: view.getUint8(offset),
-    flags: view.getUint8(offset + 1),
-    method: view.getUint8(offset + 2),
-    requestId: view.getUint32(offset + 4, true),
-    slotIndex: view.getUint16(offset + 8, true),
-    value: view.getUint32(offset + 12, true),
-    target: slice(16),
-    meta: slice(24),
-    body: slice(32),
-  };
-}
-
-function parseHeaders(text) {
-  const headers = new Headers();
-  const lines = text.split("\n").filter((line) => line.length > 0);
-  if (lines.length > MAX_HEADERS) reject("Too many headers");
-  for (const line of lines) {
-    const colon = line.indexOf(":");
-    if (colon <= 0) reject("Malformed header");
-    try {
-      headers.append(line.slice(0, colon), line.slice(colon + 1).trim());
-    } catch {
-      reject("Malformed header");
-    }
-  }
-  return headers;
-}
-
-/** Reads at most `limit` bytes and cancels a longer response. */
-async function readBounded(response, limit) {
-  if (!response.body) return new Uint8Array(0);
-  const reader = response.body.getReader();
-  const out = new Uint8Array(limit);
-  let length = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return out.subarray(0, length);
-      if (value.length > limit - length) tooLarge("Response exceeds its limit");
-      out.set(value, length);
-      length += value.length;
-      value.fill(0);
-    }
-  } catch (error) {
-    out.fill(0);
-    reader.cancel().catch(() => {});
-    throw error;
-  }
 }
 
 function collectSlots(fields) {
@@ -297,16 +187,7 @@ export class BurinAppHost {
 
   /** Copies and acknowledges every queued `EffectCommand`, then performs them. */
   pumpEffects() {
-    const { app } = this;
-    const count = app.burin_app_effects_count?.() >>> 0;
-    if (count === 0) return;
-    if (count > MAX_EFFECTS) throw new RangeError("Too many effects");
-    const table = requireBytes(app, app.burin_app_effects_ptr() >>> 0, count * EFFECT_COMMAND_SIZE);
-    const view = new DataView(table.buffer, table.byteOffset, table.byteLength);
-    const commands = Array.from({ length: count }, (_, i) => this.#copyCommand(decodeEffectCommand(view, i * EFFECT_COMMAND_SIZE)));
-    for (const { source, wipe } of commands) if (wipe) source?.fill(0);
-    app.burin_app_effects_ack?.(count);
-    for (const { command } of commands) this.#perform(command);
+    for (const command of takeCommands(this.app)) this.#perform(command);
   }
 
   /** Clears secret fields, wipes the companion, and tells the app why. */
@@ -342,11 +223,7 @@ export class BurinAppHost {
     this.#resize?.disconnect();
     this.#abort.abort();
     this.#settlePick(null);
-    for (const [url, timer] of this.#downloads) {
-      clearTimeout(timer);
-      URL.revokeObjectURL(url);
-    }
-    this.#downloads.clear();
+    releaseDownloads(this.#downloads);
     this.island.destroy();
     this.dom.destroy();
   }
@@ -586,24 +463,6 @@ export class BurinAppHost {
     this.#pick.timer = setTimeout(() => this.#settlePick(null), UNVERIFIED_PICK_MS);
   }
 
-  // Undecodable text or a bad range rejects that command, never the whole queue.
-  #copyCommand(raw) {
-    const command = { ...raw, target: "", meta: "", body: new Uint8Array(0), error: null };
-    let source = null;
-    try {
-      const { target, meta, body } = raw;
-      // The body comes first, so a command with bad text still has its body wiped.
-      source = requireBytes(this.app, body.ptr, body.len);
-      if (target.len > MAX_URL_LEN || meta.len > MAX_META_LEN) tooLarge("Command text exceeds its limit");
-      command.target = strictDecoder.decode(requireBytes(this.app, target.ptr, target.len));
-      command.meta = strictDecoder.decode(requireBytes(this.app, meta.ptr, meta.len));
-      command.body = source.slice();
-    } catch (error) {
-      command.error = error instanceof EffectError ? error : new EffectError(EffectOutcome.rejected, String(error));
-    }
-    return { command, source, wipe: (raw.flags & EFFECT_WIPE_BODY) !== 0 };
-  }
-
   async #perform(command) {
     const epoch = this.#epoch;
     let outcome = EffectOutcome.ok;
@@ -613,7 +472,7 @@ export class BurinAppHost {
       if (this.#toCompanion(command) && (!canReceive(this.companion) || !COMPANION_BYTES_OPS.has(command.op))) reject("No companion for this effect");
       result = (await this.#run(command)) ?? {};
     } catch (error) {
-      outcome = error instanceof EffectError ? error.outcome : EffectOutcome.failed;
+      outcome = outcomeOf(error);
     } finally {
       command.body.fill(0);
     }
@@ -658,63 +517,16 @@ export class BurinAppHost {
 
   #run(command) {
     switch (command.op) {
-      case EffectOp.http_fetch: return this.#fetch(command);
-      case EffectOp.random_bytes: return this.#random(command);
-      case EffectOp.sha256_digest: return this.#digest(command);
-      case EffectOp.file_download: return this.#download(command);
       case EffectOp.open_file_picker: return this.#pickFile(command);
-      case EffectOp.clipboard_write: return this.#writeClipboard(command);
       case EffectOp.idle_timer_config: return this.#configureIdle(command);
       case EffectOp.companion_call: return this.#callCompanion(command);
-      default: return reject("Unknown effect");
+      // The DOM effects belong to burin_dom_effects.mjs, so they are unknown here.
+      default: return runEffect(command, {
+        capacity: () => this.#capacity(command),
+        signal: this.#abort.signal,
+        downloads: this.#downloads,
+      });
     }
-  }
-
-  async #fetch(command) {
-    const crossOrigin = (command.flags & EFFECT_CROSS_ORIGIN) !== 0;
-    const method = METHOD_NAMES[command.method] ?? reject("Unknown method");
-    let url;
-    try {
-      url = resolveUrl(command.target, location.href, crossOrigin);
-    } catch (error) {
-      reject(error.message);
-    }
-    const hasBody = method !== "GET" && method !== "HEAD";
-    if (!hasBody && command.body.length > 0) reject("This method has no body");
-    const capacity = this.#capacity(command);
-    const response = await fetch(url, {
-      method,
-      headers: parseHeaders(command.meta),
-      body: hasBody ? command.body : undefined,
-      // `same-origin` also refuses a redirect to another origin.
-      mode: crossOrigin ? "cors" : "same-origin",
-      credentials: crossOrigin ? "omit" : "same-origin",
-      signal: this.#abort.signal,
-    });
-    return { value: response.status, bytes: await readBounded(response, Math.min(command.value || capacity, capacity)) };
-  }
-
-  #random(command) {
-    if (command.value === 0 || command.value > MAX_RANDOM_BYTES) reject("Random byte count is out of range");
-    if (command.value > this.#capacity(command)) tooLarge("Random bytes exceed the input buffer");
-    return { value: command.value, bytes: crypto.getRandomValues(new Uint8Array(command.value)) };
-  }
-
-  async #digest(command) {
-    return { value: 32, bytes: new Uint8Array(await crypto.subtle.digest("SHA-256", command.body)) };
-  }
-
-  #download(command) {
-    if (command.target.length === 0 || /[\u0000-\u001f\u007f/\\]/.test(command.target)) reject("Unsafe file name");
-    const url = URL.createObjectURL(new Blob([command.body], { type: command.meta || "application/octet-stream" }));
-    this.#downloads.set(url, setTimeout(() => {
-      this.#downloads.delete(url);
-      URL.revokeObjectURL(url);
-    }, DOWNLOAD_URL_MS));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = command.target;
-    link.click();
   }
 
   async #pickFile(command) {
@@ -761,16 +573,6 @@ export class BurinAppHost {
     if (!file) throw new EffectError(EffectOutcome.cancelled, "No file chosen");
     const bytes = await this.#readFile(el, file, this.#capacity(command));
     return { value: bytes.length, bytes };
-  }
-
-  async #writeClipboard(command) {
-    let text;
-    try {
-      text = strictDecoder.decode(command.body);
-    } catch {
-      reject("Clipboard text is not UTF-8");
-    }
-    await navigator.clipboard.writeText(text);
   }
 
   #configureIdle(command) {
@@ -835,14 +637,6 @@ export class BurinAppHost {
   }
 }
 
-async function instantiate(url) {
-  const response = await fetch(url, { mode: "same-origin", credentials: "same-origin" });
-  if (!response.ok) throw new Error(`Wasm request failed with status ${response.status}`);
-  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
-  if (!(instance.exports.memory instanceof WebAssembly.Memory)) throw new TypeError("The Wasm module exports no memory");
-  return instance.exports;
-}
-
 function requireElement(selector) {
   const el = document.querySelector(selector);
   if (!el) throw new Error(`The page has no ${selector}`);
@@ -863,8 +657,8 @@ export async function bootBurinApp({ appWasmUrl, companionWasmUrl = null, domHos
     i > 0 && url === null ? null : resolveUrl(url, location.href));
   const [dom, app, companion] = await Promise.all([
     import(domUrl ?? "./burin_dom.mjs"),
-    instantiate(appUrl),
-    companionUrl ? instantiate(companionUrl) : null,
+    instantiateWasm(appUrl),
+    companionUrl ? instantiateWasm(companionUrl) : null,
   ]);
   const host = new BurinAppHost({
     app,
