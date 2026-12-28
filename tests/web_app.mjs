@@ -34,7 +34,7 @@ class FakeElement extends EventTarget {
   constructor(attributes = {}, type = "") {
     super();
     Object.assign(this, { attributes, type, tagName: "INPUT", style: {}, hidden: true, disabled: false, checked: false, value: "" });
-    Object.assign(this, { focused: 0, clicked: 0, clientWidth: 800, clientHeight: 600, width: 0, height: 0, children: [] });
+    Object.assign(this, { focused: 0, clicked: 0, clientWidth: 800, clientHeight: 600, width: 0, height: 0, children: [], pickers: [] });
   }
   getAttribute(name) { return this.attributes[name] ?? null; }
   hasAttribute(name) { return name in this.attributes; }
@@ -44,6 +44,13 @@ class FakeElement extends EventTarget {
   getContext() { return fakeGl; }
   focus() { this.focused += 1; }
   click() { this.clicked += 1; }
+  /** The host puts one input after a file slot for every picker request. */
+  after(input) {
+    if (this.showPicker) input.showPicker = this.showPicker;
+    input.connected = true;
+    this.pickers.push(input);
+  }
+  remove() { this.connected = false; }
 }
 
 const slotSpecs = [["text"], ["password", true], ["file"], ["checkbox"], ["file", true]];
@@ -159,11 +166,21 @@ const fireTrusted = (target, type, props = {}) => {
   for (const run of getEventListeners(target, type)) run({ type, target, isTrusted: true, preventDefault() {}, ...props });
 };
 
+/** Chooses a file in a slot, or in the input of a picker request. */
+const chooseFile = (input, file) => {
+  input.files = [file];
+  fire(input, "change");
+};
+const lastPicker = (slot) => slot.pickers.at(-1);
+const pickerClicks = (slot) => slot.pickers.reduce((sum, { clicked }) => sum + clicked, 0);
+
 const windowFake = new EventTarget();
 globalThis.window = windowFake;
 const dom = await import("../hosts/web/burin_dom.mjs");
 globalThis.location = { href: "https://app.example/notes", pathname: "/notes", search: "", hash: "" };
 windowFake.location = globalThis.location;
+const documentFake = { createElement: () => new FakeElement() };
+globalThis.document = documentFake;
 let frames = [];
 globalThis.requestAnimationFrame = (run) => frames.push(run);
 globalThis.cancelAnimationFrame = () => { frames = []; };
@@ -587,19 +604,20 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userActivation: { isActive: true } } });
   let picked = doneCount(app);
   const pickDone = () => { picked += 1; return until(() => doneCount(app) === picked); };
+  slots[2].accept = ".json";
   await effects(rig, { op: EffectOp.open_file_picker, slot: 2, id: 5, pending: true });
-  assert.equal(slots[2].clicked, 1);
-  slots[2].files = [new Blob(["contents"])];
-  fire(slots[2], "change");
+  const input = lastPicker(slots[2]);
+  assert.deepEqual([input.clicked, input.type, input.accept, input.hidden, input.connected], [1, "file", ".json", true, true]);
+  chooseFile(input, new Blob(["contents"]));
   await pickDone();
+  assert.equal(input.connected, false, "a finished request removes its input");
   assert.deepEqual([app.last.id, app.last.outcome, app.last.value, text(app.last.bytes)], [5, ok, 8, "contents"]);
   await effects(rig, { op: EffectOp.open_file_picker, slot: 2, pending: true });
-  fire(slots[2], "cancel");
+  fire(lastPicker(slots[2]), "cancel");
   await pickDone();
   assert.equal(app.last.outcome, EffectOutcome.cancelled);
   await effects(rig, { op: EffectOp.open_file_picker, slot: 4, pending: true });
-  slots[4].files = [new Blob(["key"])];
-  fire(slots[4], "change");
+  chooseFile(lastPicker(slots[4]), new Blob(["key"]));
   await pickDone();
   assert.deepEqual([app.last.outcome, app.last.value, app.last.bytes.length], [ok, 3, 0], "a secret slot keeps its file from the app");
   assert.deepEqual(companion.log.at(-1), ["receive", EffectOp.open_file_picker, 4, "key"]);
@@ -634,7 +652,7 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   app.queue = 0;
   rig.page.dispose();
   assert.deepEqual(revoked, ["blob:1"], "dispose releases downloads");
-  delete globalThis.document;
+  globalThis.document = documentFake;
 }
 {
   // A picker that cannot open answers at once and leaves nothing pending.
@@ -646,7 +664,7 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   putOverlay(app, 0, 2, 1, host.OVERLAY_DISABLED, [0, 0, 10, 10, 16]);
   page.placeOverlays();
   assert.equal((await pick()).outcome, EffectOutcome.rejected);
-  assert.equal(el.clicked, 0);
+  assert.equal(pickerClicks(el), 0);
   putOverlay(app, 0, 2, 1, 0, [0, 0, 10, 10, 16]);
   page.placeOverlays();
 
@@ -654,28 +672,28 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   const userActivation = { isActive: false };
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userActivation } });
   assert.equal((await pick()).outcome, EffectOutcome.rejected);
-  assert.equal(el.clicked, 0);
+  assert.equal(pickerClicks(el), 0);
   userActivation.isActive = true;
   await pick({ pending: true });
-  assert.equal(el.clicked, 1);
+  assert.equal(pickerClicks(el), 1);
   let done = doneCount(app);
-  fire(el, "cancel");
+  fire(lastPicker(el), "cancel");
   await until(() => doneCount(app) === done + 1);
   Object.defineProperty(globalThis, "navigator", realNavigator);
 
   el.showPicker = () => { throw new DOMException("No user gesture", "NotAllowedError"); };
   assert.equal((await pick()).outcome, EffectOutcome.rejected);
-  el.files = [new Blob(["later"])];
-  fire(el, "change");
+  assert.equal(lastPicker(el).connected, false, "a refused request removes its input");
+  chooseFile(el, new Blob(["later"]));
   await until(() => app.log.at(-1)[0] === "field");
   assert.deepEqual(app.log.at(-1), ["field", 2, "later"], "a refused picker does not claim the next file");
   let shown = 0;
   el.showPicker = () => { shown += 1; };
   await pick({ pending: true });
   done = doneCount(app);
-  fire(el, "change");
+  chooseFile(lastPicker(el), new Blob(["later"]));
   await until(() => doneCount(app) === done + 1);
-  assert.deepEqual([shown, el.clicked, app.last.outcome, text(app.last.bytes)], [1, 1, ok, "later"]);
+  assert.deepEqual([shown, pickerClicks(el), app.last.outcome, text(app.last.bytes)], [1, 1, ok, "later"]);
   page.dispose();
 }
 {
@@ -686,7 +704,7 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   assert.equal(el.showPicker, undefined);
   assert.equal(globalThis.navigator?.userActivation, undefined);
   assert.equal((await effects(rig, { op: EffectOp.open_file_picker, slot: 2 })).outcome, EffectOutcome.rejected);
-  assert.equal(el.clicked, 0);
+  assert.equal(pickerClicks(el), 0);
   el.files = [new Blob(["ordinary"])];
   fire(el, "change");
   await until(() => app.log.at(-1)[0] === "field");
@@ -704,7 +722,7 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
     const done = doneCount(app);
     pickDuring(run);
     await until(() => doneCount(app) === done + 1);
-    assert.deepEqual([app.last.outcome, el.clicked], [EffectOutcome.rejected, 0], String(run));
+    assert.deepEqual([app.last.outcome, pickerClicks(el)], [EffectOutcome.rejected, 0], String(run));
     app.log.length = 0;
     fire(el, "change");
     await until(() => app.log.length === 1);
@@ -718,8 +736,8 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   ]) {
     const done = doneCount(app);
     pickDuring(run);
-    assert.equal(el.clicked, clicks += 1, String(run));
-    fire(el, "cancel");
+    assert.equal(pickerClicks(el), clicks += 1, String(run));
+    fire(lastPicker(el), "cancel");
     await until(() => doneCount(app) === done + 1);
     assert.equal(app.last.outcome, EffectOutcome.cancelled);
   }
@@ -732,8 +750,8 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   const done = doneCount(app);
   pickDuring(() => fireTrusted(canvas, "pointerup"), 2);
   await until(() => doneCount(app) === done + 1);
-  assert.deepEqual([app.last.id, app.last.outcome, el.clicked], [2, EffectOutcome.rejected, clicks + 1]);
-  fire(el, "change");
+  assert.deepEqual([app.last.id, app.last.outcome, pickerClicks(el)], [2, EffectOutcome.rejected, clicks + 1]);
+  chooseFile(lastPicker(el), new Blob(["ordinary"]));
   await until(() => doneCount(app) === done + 2);
   assert.deepEqual([app.last.id, app.last.outcome, text(app.last.bytes)], [1, ok, "ordinary"]);
 
@@ -757,7 +775,6 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   ]) {
     app.log.length = 0;
     pickDuring(() => fireTrusted(windowFake, "keydown", { key: "a" }));
-    fire(el, "click");
     assert.deepEqual([timers.size, doneCount(app)], [1, 0], "the pick is pending");
     end();
     await until(() => doneCount(app) === 1);
@@ -768,82 +785,68 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
     assert.deepEqual(app.log, [["field", 2, "ordinary"]], "the next ordinary file reaches the field");
   }
 
-  // The dialog of a cancelled companion pick can still deliver its file, which the app must never get.
+  // A cancelled pick may have an open dialog or an ignored click. Its late file reaches nobody, and
+  // it takes nothing from the next selection.
   const flags = at(app, EFFECTS + 1, 1);
   const { companion } = rig;
-  const secret = { size: 6, arrayBuffer: async () => new TextEncoder().encode("secret").buffer };
   let reads = 0;
-  const trackedSecret = { ...secret, arrayBuffer: () => { reads += 1; return secret.arrayBuffer(); } };
+  const secret = { size: 6, arrayBuffer: async () => { reads += 1; return new TextEncoder().encode("secret").buffer; } };
   const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve)); };
   const pickFor = (bits) => {
     flags[0] = bits;
     pickDuring(() => fireTrusted(windowFake, "keydown", { key: "a" }));
+    return lastPicker(el);
   };
-  const expireCompanionPick = async () => {
+  const cancelledPick = async (bits) => {
     app.log.length = companion.log.length = reads = 0;
-    pickFor(host.EFFECT_TO_COMPANION);
+    const input = pickFor(bits);
     expire();
     await until(() => doneCount(app) === 1);
-    assert.equal(app.last.outcome, EffectOutcome.cancelled);
-    el.files = [trackedSecret];
-    el.value = "secret.key";
+    assert.deepEqual([app.last.outcome, input.connected], [EffectOutcome.cancelled, false]);
+    app.log.length = 0;
+    return input;
   };
-  const assertDropped = async (message) => {
+  const assertDropped = async (input, message) => {
+    chooseFile(input, secret);
     await settle();
-    assert.deepEqual([reads, el.value, companion.log], [0, "", []], message);
-    assert(app.log.every(([kind, , outcome]) => kind === "done" && outcome === EffectOutcome.cancelled), message);
+    assert.deepEqual([reads, companion.log, app.log], [0, [], []], message);
     assert(!text(at(app, 0, 65536)).includes("secret"), message);
   };
-  const assertOrdinary = async (message) => {
-    app.log.length = 0;
-    el.files = [new Blob(["ordinary"])];
-    fire(el, "change");
+  for (const bits of [host.EFFECT_TO_COMPANION, 0]) {
+    await assertDropped(await cancelledPick(bits), "a late file is dropped");
+
+    const ignored = await cancelledPick(bits);
+    chooseFile(el, new Blob(["ordinary"]));
     await until(() => app.log.length === 1);
-    assert.deepEqual(app.log, [["field", 2, "ordinary"]], message);
-  };
-  await expireCompanionPick();
-  fire(el, "change");
-  await assertDropped("a late companion file is dropped");
-  await assertOrdinary("only one late file is dropped");
+    assert.deepEqual(app.log, [["field", 2, "ordinary"]], "the next ordinary file reaches the field");
+    app.log.length = 0;
 
-  for (const run of [() => fire(el, "click"), () => fire(el, "pointerdown"), () => fireTrusted(el, "keydown", { key: "Tab" })]) {
-    await expireCompanionPick();
-    run();
-    fire(el, "change");
-    await assertDropped(`no new selection started: ${run}`);
-  }
-  for (const run of [
-    () => fire(el, "cancel"),
-    () => fireTrusted(el, "click"),
-    () => fireTrusted(el, "pointerdown"),
-    () => fireTrusted(el, "keydown", { key: "Enter" }),
-    () => fireTrusted(el, "keydown", { key: " " }),
-  ]) {
-    await expireCompanionPick();
-    run();
-    await assertOrdinary(`the late pick is over: ${run}`);
-  }
+    const next = pickFor(0);
+    await assertDropped(ignored, "a later pick does not claim a late file");
+    fire(ignored, "cancel");
+    await settle();
+    assert.deepEqual(app.log, [], "a late cancel does not end a later pick");
+    chooseFile(next, new Blob(["chosen"]));
+    await until(() => doneCount(app) === 1);
+    assert.deepEqual([app.last.outcome, text(app.last.bytes)], [ok, "chosen"], "a later app pick gets its own file");
 
-  // A later pick for the app on the same slot cannot claim that file. One for the companion can.
-  await expireCompanionPick();
-  pickFor(0);
-  fire(el, "change");
-  await until(() => doneCount(app) === 2);
-  await assertDropped("an app pick does not claim a late companion file");
-  await expireCompanionPick();
-  pickFor(host.EFFECT_TO_COMPANION);
-  fire(el, "change");
-  await until(() => doneCount(app) === 2);
-  assert.deepEqual([app.last.outcome, app.last.bytes.length], [ok, 0]);
-  assert.deepEqual(companion.log, [["receive", EffectOp.open_file_picker, 2, "secret"]]);
+    await cancelledPick(bits);
+    chooseFile(pickFor(host.EFFECT_TO_COMPANION), secret);
+    await until(() => doneCount(app) === 1);
+    assert.deepEqual([app.last.outcome, app.last.bytes.length], [ok, 0]);
+    assert.deepEqual(companion.log, [["receive", EffectOp.open_file_picker, 2, "secret"]]);
+  }
   // A newer pick cancels a pending one just as the timer does.
   app.log.length = companion.log.length = reads = 0;
-  pickFor(host.EFFECT_TO_COMPANION);
-  pickFor(0);
-  el.value = "secret.key";
-  fire(el, "change");
-  await until(() => doneCount(app) === 2);
-  await assertDropped("a replaced companion pick keeps its file from the app");
+  const replaced = pickFor(host.EFFECT_TO_COMPANION);
+  const newer = pickFor(0);
+  await until(() => doneCount(app) === 1);
+  assert.equal(app.last.outcome, EffectOutcome.cancelled);
+  app.log.length = 0;
+  await assertDropped(replaced, "a replaced companion pick keeps its file from the app");
+  chooseFile(newer, new Blob(["chosen"]));
+  await until(() => doneCount(app) === 1);
+  assert.deepEqual([app.last.outcome, text(app.last.bytes)], [ok, "chosen"]);
 
   pickFor(0);
   page.dispose();
