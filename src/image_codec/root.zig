@@ -1,21 +1,6 @@
-//! Image codecs for Burin. This module imports only `std`, allocates only from
-//! the allocator it is given (or works in the caller's buffers) and makes no
-//! system calls.
-//!
-//! Module map
-//! - surface: the decoded image and the `Limits` that decoders enforce.
-//! - probe: formats and header sizes, without decoding.
-//! - png, jpeg: the decoders.
-//! - png_encode: the PNG encoder.
-//! - image: decoding by content and from `data:` URIs.
-//! - image_fit: `object-fit` and `object-position` placement.
-//!
-//! Tests
-//! - test_support: builds PNG files and holds the shared fixtures.
-//! - jpeg_fixtures: baseline JPEG files with their reference pixels.
-//! - png_tests, png_encode_tests, jpeg_tests, image_tests, fit_tests: one for
-//!   each part above.
-//! - robustness_tests: truncation, byte flips, limits and failed allocations.
+//! Image codecs for Burin: PNG and JPEG decoding, PNG encoding, `data:` URIs and `object-fit`
+//! placement. This module imports only `std`, allocates only from the allocator it is given (or
+//! works in the caller's buffers) and makes no system calls. `Limits` bounds every decoder.
 
 pub const surface = @import("surface.zig");
 pub const probe = @import("probe.zig");

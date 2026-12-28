@@ -1,27 +1,13 @@
-//! Boxes as Chrome paints them: round corners, borders, blurred shadows and
-//! gradients, into RGBA pixels that the caller owns. This module imports only
-//! `std`. It is a CPU painter of its own; `cpu_raster` and `fx` do not use it.
+//! Boxes as Chrome paints them: round corners, borders, blurred shadows and gradients, into RGBA
+//! pixels that the caller owns. This CPU painter imports only `std`; `cpu_raster` and `fx` do not
+//! use it.
 //!
-//! Start with `Canvas.init`, then `paintBox` for a whole box, or `fillBox`,
-//! `strokeBorder`, `paintOuterShadow`, `paintInsetShadow` and `fillGradient`
-//! for its parts. Boxes, radii and stops that make no sense paint nothing;
-//! only memory and `max_mask_pixels` can make painting fail.
+//! Start with `Canvas.init`, then `paintBox` for a whole box, or `fillBox`, `strokeBorder`,
+//! `paintOuterShadow`, `paintInsetShadow` and `fillGradient` for its parts. Boxes, radii and stops
+//! that make no sense paint nothing; only memory and `max_mask_pixels` can make painting fail.
 //!
 //! Only what is `pub` here is for other modules. It takes any argument: the files behind it, which
 //! have requirements, are not reachable.
-//!
-//! Module map
-//! - geometry: boxes, colours, border widths, pixel areas. canvas: the caller's pixels.
-//! - corner_radii: radii as written and in pixels, scaled down where they overlap.
-//!   box_shadow: a shadow. gradient with linear_gradient, radial_gradient and gradient_stops.
-//!   Each has a parser for its CSS value; value_tokens and named_colors: lengths and colours.
-//! - paint_box: a whole box. paint_fill, paint_gradient, paint_border, paint_shadow: its parts.
-//! - aa_edge, aa_trapezoid, aa_convex, aa_path: exact coverage of lines and curves, as Skia
-//!   has it. aa_fill: of a rounded box. shape_mask: the same, stored. box_sdf: distances, for
-//!   boxes too large for these.
-//! - box_ring, hairline: rounded borders. blur_mask, shadow_mask: blurred coverage.
-//!   folded_mask: a mask with one line for its middle.
-//! - pixel_ops, blend_mode: colour arithmetic. gradient_shader: gradient colours with dither.
 //!
 //! Files derived from Skia say so; its licence is in skia.LICENSE.
 

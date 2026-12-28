@@ -1,7 +1,7 @@
 #!/bin/bash
 # iOS Simulator runtime verification for this Burin snapshot. Run on a Mac with
 # Xcode, an installed iOS Simulator runtime and Zig 0.17.1, from anywhere:
-#   bash tests/ios_runtime.sh [--runtime ID] [--device-type ID]
+#   bash tests/ios_runtime.sh [--runtime ID] [--device-type ID] [--out DIR] [--font FILE]
 #
 # Isolation: the simulator is created in a private device set under the output
 # directory (simctl --set), so the default device set, its devices and their
@@ -23,27 +23,48 @@
 # Options:
 #   --runtime ID        simctl runtime identifier to use (default: newest installed iOS)
 #   --device-type ID    simctl device type identifier (default: newest iPhone the runtime supports)
+#   --out DIR           existing output parent (default: $TMPDIR, or /tmp)
+#   --font FILE         DejaVuSansMono.ttf (default: tests/fixtures/DejaVuSansMono.ttf)
 #
-# Environment (all optional):
+# Environment (optional):
 #   ZIG                 zig binary (default: zig on PATH)
-#   BURIN_IOS_OUT          existing output parent (default: $TMPDIR)
-#   BURIN_IOS_FONT         DejaVuSansMono.ttf (default: tests/fixtures/DejaVuSansMono.ttf)
 # Exit status is 0 only if every check passed. See summary.txt in the run directory
 # and the *.log files next to it.
 set -u
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+want_runtime=""
+want_device_type=""
+out_parent="${TMPDIR:-/tmp}"
+font="$root/tests/fixtures/DejaVuSansMono.ttf"
+
+# Command-line options, read before anything is created.
+usage() {
+    echo "$1; usage: ios_runtime.sh [--runtime ID] [--device-type ID] [--out DIR] [--font FILE]" >&2
+    exit 2
+}
+while [ $# -gt 0 ]; do
+    case $1 in
+        --runtime | --device-type | --out | --font) [ -n "${2:-}" ] || usage "$1 needs a value" ;;
+        *) usage "unknown argument $1" ;;
+    esac
+    case $1 in
+        --runtime) want_runtime=$2 ;;
+        --device-type) want_device_type=$2 ;;
+        --out) out_parent=$2 ;;
+        --font) font=$2 ;;
+    esac
+    shift 2
+done
+
 run_id="$(date +%Y%m%d%H%M%S)-$$-$RANDOM"
-out=$(mktemp -d "${BURIN_IOS_OUT:-${TMPDIR:-/tmp}}/burin-ios.XXXXXXXX") || exit 2
+out=$(mktemp -d "$out_parent/burin-ios.XXXXXXXX") || exit 2
 out="${out%/}"
 work="$out/work"
 devset="$out/devices"
 zig="${ZIG:-zig}"
-font="${BURIN_IOS_FONT:-$root/tests/fixtures/DejaVuSansMono.ttf}"
 bundle_id="dev.burin.runtime.harness.r$(echo "$run_id" | tr -cd '0-9')"
 min_ios=18.0
-want_runtime=""
-want_device_type=""
 udid=""
 # simctl create can commit a device without printing its ID (failure, timeout
 # or interrupt). This run-unique name is the only key cleanup may look it up by.
@@ -174,17 +195,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# ---------------------------------------------------------------------------
-# Command-line options.
-while [ $# -gt 0 ]; do
-    case $1 in
-        --runtime | --device-type)
-            [ -n "${2:-}" ] || die "$1 needs an identifier"
-            if [ "$1" = --runtime ]; then want_runtime=$2; else want_device_type=$2; fi
-            shift 2 ;;
-        *) die "unknown argument $1; usage: ios_runtime.sh [--runtime ID] [--device-type ID]" ;;
-    esac
-done
 say "run $run_id, output $out"
 [ "$(uname -s)" = Darwin ] || die "needs macOS with Xcode"
 xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1 || die "no iphonesimulator SDK (xcode-select an Xcode)"

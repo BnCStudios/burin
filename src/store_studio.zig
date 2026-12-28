@@ -1,16 +1,12 @@
 //! Declarative Store Screenshot & Static Marketing Asset Compositor
 //!
-//! Pure freestanding, zero-allocation compositor that combines:
-//! 1. Unified Effect IR backdrops (`effect_ir.EffectRecipe`: multi-stop gradients, multiply tint, film grain)
-//!    so marketing chrome uses the exact same ops as 60 fps live Burin apps with zero CPU/GPU drift.
-//! 2. Dual-source device viewport framing:
-//!    - `.live_burin`: renders a live Burin `Instance` scene directly into the inner device viewport
-//!      with zero intermediate PNG files.
-//!    - `.raw_rgba` / `.raw_rgb24`: blits external app screenshots (e.g. non-Burin mobile captures)
-//!      with top/bottom safe-area crop, bilinear scaling, rounded-rect clipping, and optional bottom bleed.
-//! 3. Built-in `ui_verifier` automated QA (contrast, overlap, bounds, and safe-area checks) so clipped
-//!    CTAs or low-contrast headlines fail fast before export.
-//! 4. Store-ready 24-bit sRGB PNG output (`cpu_raster.encodePngRgb24`, color type 2, zero alpha channel).
+//! Freestanding, zero-allocation compositor that combines:
+//! 1. `effect_ir.EffectRecipe` backdrops, the same ops that live Burin apps use.
+//! 2. Device viewport framing from a live Burin `Instance` scene (`.live_burin`) or an external
+//!    screenshot (`.raw_rgba` / `.raw_rgb24`) with safe-area crop, bilinear scaling, rounded-rect
+//!    clipping and optional bottom bleed.
+//! 3. `ui_verifier` checks (contrast, overlap, bounds and safe area) that fail before export.
+//! 4. Store-ready 24-bit sRGB PNG output (`cpu_raster.encodePngRgb24`, no alpha channel).
 
 const std = @import("std");
 const instance = @import("instance.zig");

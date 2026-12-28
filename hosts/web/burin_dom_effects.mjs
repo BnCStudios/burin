@@ -1,5 +1,5 @@
-// Browser runtime for Wasm apps made of ordinary HTML, without a canvas. src/web_app.zig documents
-// the exports and records. Decisions stay in Wasm, and so does the escaping of every fragment.
+// Browser runtime for Wasm apps made of ordinary HTML, without a canvas. README.md documents the
+// exports and src/web_app.zig the records. Decisions stay in Wasm, and so does the escaping of every fragment.
 
 import {
   EFFECT_TO_COMPANION, EffectError, EffectOp, EffectOutcome, MAX_TIMEOUT_MS, bufferOf, decodeText,

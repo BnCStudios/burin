@@ -1,5 +1,6 @@
-// Browser runtime for pages written by src/web_app.zig, which documents every Wasm export and
-// both record layouts. This file moves bytes and performs browser effects. Decisions stay in Wasm.
+// Browser runtime for pages written by src/web_app.zig, which documents both record layouts.
+// README.md documents every Wasm export. This file moves bytes and performs browser effects.
+// Decisions stay in Wasm.
 
 import {
   EFFECT_LOCK_ON_BLUR, EFFECT_TO_COMPANION, EffectError, EffectOp, EffectOutcome, MAX_TIMEOUT_MS, bufferOf,
