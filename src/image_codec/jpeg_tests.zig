@@ -445,3 +445,84 @@ test "jpeg refuses components in separate scans before writing a pixel" {
         for (out) |byte| try t.expectEqual(0xa5, byte);
     }
 }
+
+test "jpeg refuses hierarchical files before writing a pixel" {
+    // DHP looks like a frame header and has the size of the whole picture; EXP says how to enlarge.
+    const dhp: support.JpegSegment = .{ .marker = 0xde, .payload = &.{ 8, 0, 16, 0, 16, 1, 1, 0x11, 0 } };
+    const exp: support.JpegSegment = .{ .marker = 0xdf, .payload = &.{0x11} };
+    for ([_][]const support.JpegSegment{ &.{dhp}, &.{exp}, &.{ dhp, exp } }) |segments| {
+        const file = try support.buildJpeg(t.allocator, .{
+            .width = 8,
+            .height = 8,
+            .components = &.{.{ .id = 1 }},
+            .segments = segments,
+            .blocks = &.{.flat(100)},
+        });
+        defer t.allocator.free(file);
+        try t.expectError(error.UnsupportedFormat, codec.decodeJpeg(t.failing_allocator, file, .{}, .straight));
+        var out: [8 * 8 * 4]u8 = @splat(0xa5);
+        try t.expectError(error.UnsupportedFormat, codec.decodeJpegInto(file, .{}, .straight, &out));
+        for (out) |byte| try t.expectEqual(0xa5, byte);
+    }
+}
+
+/// What a file with only this Huffman table, for DC and for AC, is refused for.
+fn expectTable(want: anyerror, counts: [16]u8) !void {
+    errdefer std.debug.print("{any}\n", .{counts});
+    var total: usize = 0;
+    for (counts) |c| total += c;
+    for ([_]u8{ 0x00, 0x10 }) |class| {
+        var file: [2 + 4 + 17 + 256 + 2]u8 = @splat(0);
+        file[0..4].* = .{ 0xff, 0xd8, 0xff, 0xc4 };
+        std.mem.writeInt(u16, file[4..6], @intCast(2 + 17 + total), .big);
+        file[6] = class;
+        file[7..23].* = counts;
+        file[23 + total ..][0..2].* = .{ 0xff, 0xd9 };
+        try t.expectError(want, codec.decodeJpeg(t.failing_allocator, file[0 .. 25 + total], .{}, .straight));
+    }
+}
+
+test "jpeg refuses a Huffman table with a code of ones only, and no other" {
+    // A table that is read leads on to the end of the file, which has no image.
+    const read = error.MissingImageData;
+    const refused = error.InvalidHuffmanTable;
+    // T.81, tables K.3 to K.6: DC and AC, for luminance and for chrominance.
+    try expectTable(read, .{ 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0 });
+    try expectTable(read, .{ 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0 });
+    try expectTable(read, .{ 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d });
+    try expectTable(read, .{ 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77 });
+
+    try expectTable(read, @splat(0));
+    // For each length, the most codes that fit and one more.
+    for (0..16) |last| {
+        var counts: [16]u8 = @splat(0);
+        for (counts[0 .. last + 1]) |*c| c.* = 1;
+        try expectTable(read, counts);
+        counts[last] = 2;
+        try expectTable(refused, counts);
+    }
+    try expectTable(read, .{ 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try expectTable(refused, .{ 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try expectTable(read, .{ 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try expectTable(refused, .{ 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    // Ones only may start a longer code.
+    try expectTable(read, .{ 0, 0, 0, 0, 0, 0, 0, 255, 1, 0, 0, 0, 0, 0, 0, 0 });
+}
+
+test "jpeg reads a code of sixteen bits" {
+    const ones: [16]u8 = @splat(1);
+    const none: [15]u8 = @splat(0);
+    const file = [_]u8{ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0 } ++ @as([64]u8, @splat(8)) ++
+        [_]u8{ 0xff, 0xc0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0 } ++
+        // DC: one code of each length, the last one for three more bits.
+        [_]u8{ 0xff, 0xc4, 0, 35, 0x00 } ++ ones ++ none ++ [_]u8{3} ++
+        // AC: only the end of a block, as 0.
+        [_]u8{ 0xff, 0xc4, 0, 20, 0x10, 1 } ++ none ++ [_]u8{0} ++
+        [_]u8{ 0xff, 0xda, 0, 8, 1, 1, 0x00, 0, 63, 0 } ++
+        // 1111111111111110, then 101 for five, 0, and ones to the end.
+        [_]u8{ 0xff, 0x00, 0xfe, 0xaf, 0xff, 0xd9 };
+    var surf = try codec.decodeJpeg(t.allocator, &file, .{}, .straight);
+    defer surf.deinit(t.allocator);
+    // Five times eight is an eighth of it more than the middle, 128.
+    for (0..64) |i| try t.expectEqualSlices(u8, &.{ 133, 133, 133, 255 }, surf.pixels[i * 4 ..][0..4]);
+}

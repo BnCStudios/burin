@@ -663,6 +663,157 @@ test "numbers without sense never crash, and paint nothing if the box has none" 
     }
 }
 
+test "a corner that is round in one direction only is sharp" {
+    // Less than the distance from 10 to the next number, so that the corner has no width or no height.
+    const least = 1e-7;
+    var p: Picture = try .init(40, 40, white);
+    defer p.deinit();
+    for ([_][2]f32{ .{ least, 20 }, .{ 20, least }, .{ least, 7 }, .{ 7, least }, .{ least, least } }) |r| for (0..4) |corner| for ([_]bool{ false, true }) |snap| {
+        errdefer std.debug.print("{any} at corner {d}\n", .{ r, corner });
+        const radii: Radii = switch (corner) {
+            0 => .{ .tl_x = r[0], .tl_y = r[1] },
+            1 => .{ .tr_x = r[0], .tr_y = r[1] },
+            2 => .{ .br_x = r[0], .br_y = r[1] },
+            else => .{ .bl_x = r[0], .bl_y = r[1] },
+        };
+        p.clear(white);
+        paint_fill.fillBox(&p.canvas, rect(10, 10, 20, 20), radii, black, .{ .snap = snap });
+        for (0..40) |y| for (0..40) |x| {
+            const in = x >= 10 and x < 30 and y >= 10 and y < 30;
+            errdefer std.debug.print("{d},{d}\n", .{ x, y });
+            try testing.expectEqual(@as(u8, if (in) 0 else 255), p.at(x, y)[0]);
+        };
+    };
+}
+
+test "two round corners across a large box leave only what is in both" {
+    var p: Picture = try .init(20, 20, white);
+    defer p.deinit();
+    const radii: Radii = .{ .tl_x = 4000, .tl_y = 4000, .br_x = 4000, .br_y = 4000 };
+    paint_fill.fillBox(&p.canvas, rect(-3990, -3990, 4000, 4000), radii, black, .{});
+    try testing.expectEqual(Rgb{ 255, 255, 255 }, p.at(0, 0));
+    // The corner at the bottom ends 4000 pixels from -2820,-2820, which is at 8.4,8.4.
+    p.clear(white);
+    paint_fill.fillBox(&p.canvas, rect(-2820, -2820, 4000, 4000), radii, black, .{});
+    for (0..20) |i| {
+        errdefer std.debug.print("{d}\n", .{i});
+        if (i != 8) try testing.expectEqual(@as(u8, if (i < 8) 0 else 255), p.at(i, i)[0]);
+    }
+}
+
+test "a border of a box that is almost nothing paints nothing" {
+    var p: Picture = try .init(3, 3, white);
+    defer p.deinit();
+    for ([_]f32{ 0, 1.5 }) |at| for ([_]f32{ 0, 0.0002 }) |radius| {
+        const r = rect(at, at, 0.0005, 0.0005);
+        try paint_border.strokeBorder(testing.allocator, &p.canvas, r, .uniform(radius, r.w, r.h), .uniform(0.0001), black, .{ .snap = false });
+    };
+    for (p.pixels) |v| try testing.expectEqual(255, v);
+}
+
+test "the shadow of a sharp box that starts far away" {
+    var p: Picture = try .init(1, 1, white);
+    defer p.deinit();
+    const shadow: BoxShadow = .{ .blur_radius = 0.25 };
+    // The box hides its own shadow.
+    try paint_shadow.paintOuterShadow(testing.allocator, &p.canvas, rect(-8388609, 0, 8388610, 10), .{}, shadow, false, .{ .snap = false });
+    try testing.expectEqual(Rgb{ 255, 255, 255 }, p.at(0, 0));
+    var below = shadow;
+    below.offset_y = 10;
+    try paint_shadow.paintOuterShadow(testing.allocator, &p.canvas, rect(-8388609, -10, 8388610, 10), .{}, below, false, .{ .snap = false });
+    try testing.expectEqual(Rgb{ 0, 0, 0 }, p.at(0, 0));
+}
+
+/// Paints a white box whose shadow is written as in CSS.
+fn paintShadowOf(p: *Picture, r: Rect, radius: f32, text: []const u8, snap: bool) !void {
+    var shadows: [box_shadow.max_shadows_per_node]BoxShadow = undefined;
+    const count = box_shadow.parseBoxShadow(text, black, .{}, &shadows);
+    try testing.expectEqual(1, count);
+    try paint_box.paintBox(testing.allocator, &p.canvas, .{
+        .rect = r,
+        .radii = .uniform(radius, r.w, r.h),
+        .background = white,
+        .shadows = shadows[0..count],
+    }, .{ .snap = snap });
+}
+
+test "a wide spread darkens all around the box, and a far offset moves the shadow all the way" {
+    {
+        var p: Picture = try .init(900, 40, white);
+        defer p.deinit();
+        for ([_][]const u8{ "0 0 0 9999px rgba(0,0,0,.5)", "0 0 0 1e30px rgba(0,0,0,.5)", "0 0 0 3.4e38px rgba(0,0,0,.5)", "0 0 4px 9999px rgba(0,0,0,.5)" }) |text| {
+            for ([_]f32{ 0, 6 }) |radius| {
+                errdefer std.debug.print("{s}, radius {d}\n", .{ text, radius });
+                p.clear(white);
+                try paintShadowOf(&p, rect(440, 10, 20, 20), radius, text, true);
+                try testing.expectEqual(255, p.at(450, 20)[0]);
+                for (0..40) |y| for (0..900) |x| {
+                    if (x >= 440 and x < 460 and y >= 10 and y < 30) continue;
+                    errdefer std.debug.print("{d},{d}\n", .{ x, y });
+                    // 255 * (1 - 128 / 255), whichever way it is rounded.
+                    try testing.expect(@abs(@as(i16, 127) - p.at(x, y)[0]) <= 1);
+                };
+            }
+        }
+    }
+    {
+        var p: Picture = try .init(2600, 20, white);
+        defer p.deinit();
+        try paintShadowOf(&p, rect(10, 5, 10, 10), 0, "2500px 0 #000", true);
+        for (0..2600) |x| {
+            errdefer std.debug.print("{d}\n", .{x});
+            try testing.expectEqual(@as(u8, if (x >= 2510 and x < 2520) 0 else 255), p.at(x, 10)[0]);
+        }
+    }
+    var p: Picture = try .init(40, 30, white);
+    defer p.deinit();
+    // Out of sight, or smaller than nothing.
+    for ([_][]const u8{ "9999px 0 #000", "0 -1e9px 3px #000", "3.4e38px 0 #000", "0 0 0 -9999px #000", "0 0 3px -3.4e38px #000", "inset 0 0 0 -9999px #000", "inset 0 0 0 -3.4e38px #000" }) |text| {
+        errdefer std.debug.print("{s}\n", .{text});
+        try paintShadowOf(&p, rect(5, 5, 30, 20), 4, text, true);
+        for (p.pixels) |v| try testing.expectEqual(255, v);
+    }
+    // What casts these has no hole in sight.
+    for ([_][]const u8{ "inset 9999px 0 #000", "inset 0 -1e9px #000", "inset -3.4e38px -20000001px #000", "inset 1e30px 0 3px #000", "inset 0 0 0 9999px #000", "inset 0 0 0 3.4e38px #000" }) |text| {
+        errdefer std.debug.print("{s}\n", .{text});
+        p.clear(white);
+        try paintShadowOf(&p, rect(5, 5, 30, 20), 0, text, true);
+        for (0..30) |y| for (0..40) |x| {
+            const in = x >= 5 and x < 35 and y >= 5 and y < 25;
+            try testing.expectEqual(@as(u8, if (in) 0 else 255), p.at(x, y)[0]);
+        };
+    }
+}
+
+test "a blur of 256 pixels has twice the deviation of one of 128" {
+    var p: Picture = try .init(300, 1, white);
+    defer p.deinit();
+    // One deviation from a straight side a normal distribution has 15.9%.
+    for ([_]struct { []const u8, usize }{ .{ "0 0 256px #000", 128 }, .{ "0 0 128px #000", 64 }, .{ "0 0 999px #000", 128 } }) |c| {
+        errdefer std.debug.print("{s}: {d}\n", .{ c[0], p.at(c[1], 0)[0] });
+        p.clear(white);
+        try paintShadowOf(&p, rect(-3000, -1500, 3000, 3000), 0, c[0], true);
+        try testing.expect(@abs(255.0 * (1.0 - 0.159) - @as(f32, @floatFromInt(p.at(c[1], 0)[0]))) <= 4);
+    }
+}
+
+test "shadows with any finite lengths can be painted" {
+    const lengths = [_][]const u8{ "0px", "9999px", "-9999px", "8388609px", "-8388609px", "2e9px", "-2e9px", "3.4e38px", "-3.4e38px" };
+    var p: Picture = try .init(24, 16, white);
+    defer p.deinit();
+    for (lengths) |x| for (lengths) |y| for (lengths) |spread| for ([_][]const u8{ "0px", "0.25px", "3px" }) |blur| for ([_][]const u8{ "", " inset" }) |inset| {
+        var buffer: [96]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s} {s} {s} {s} red{s}", .{ x, y, blur, spread, inset });
+        errdefer std.debug.print("{s}\n", .{text});
+        try paintShadowOf(&p, rect(4, 3, 15, 9), 0, text, true);
+        try paintShadowOf(&p, rect(4.3, 2.6, 15, 9), 3, text, false);
+    };
+    for ([_][]const u8{ "1e9px", "-9999px" }) |far| for ([_][]const u8{ "", " inset" }) |inset| {
+        var buffer: [96]u8 = undefined;
+        try paintShadowOf(&p, rect(4, 3, 15, 9), 3, try std.fmt.bufPrint(&buffer, "{s} 0 1e30px 1e9px{s}", .{ far, inset }), true);
+    };
+}
+
 fn paintEverything(allocator: std.mem.Allocator, canvas: *const Canvas) !void {
     const everything: Everything = .init();
     var box = everything.box(rect(8, 6, 80, 70));

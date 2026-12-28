@@ -18,6 +18,13 @@ const IntClip = geometry.IntClip;
 const Radii = corner_radii.ResolvedCornerRadii;
 const BoxShadow = box_shadow.BoxShadow;
 
+/// Larger spreads are cut to this, so that the size of the shadow stays finite.
+const max_spread = 1e18;
+
+/// Farther moves of what casts an inset shadow are cut to this. All that can be seen is nearer, and
+/// with larger numbers the near side would be rounded away.
+const max_reach = 1e6;
+
 /// Paints a shadow outside of a box, whatever `shadow.inset` says. `opaque_box`
 /// tells that the box will hide what is painted below it. The shadow then
 /// reaches a pixel under it, so that nothing shines through where both are only
@@ -25,9 +32,10 @@ const BoxShadow = box_shadow.BoxShadow;
 pub fn paintOuterShadow(allocator: std.mem.Allocator, canvas: *const Canvas, rect: Rect, radii: Radii, shadow: BoxShadow, opaque_box: bool, options: paint_fill.Options) geometry.Error!void {
     if (shadow.color.a == 0 or !shadow.isValid()) return;
     const box = paint_fill.Placed.init(rect, radii, options) orelse return;
-    const shadow_rect = moved(box.rect.grown(shadow.spread_radius), shadow);
+    const spread = @min(shadow.spread_radius, max_spread);
+    const shadow_rect = moved(box.rect.grown(spread), shadow);
     if (!shadow_rect.isFinite() or shadow_rect.isEmpty()) return;
-    const shadow_radii = box.radii.outsetFor(box.rect.w, box.rect.h, shadow.spread_radius);
+    const shadow_radii = box.radii.outsetFor(box.rect.w, box.rect.h, spread);
 
     var mask = try shadow_mask.ofBox(allocator, shadow_rect, shadow_radii, shadow.blur_radius / 2.0, canvas.bounds()) orelse return;
     defer mask.deinit(allocator);
@@ -55,7 +63,12 @@ pub fn paintInsetShadow(allocator: std.mem.Allocator, canvas: *const Canvas, rec
     // The shape that casts the shadow ends outside of the box, near enough to
     // be seen in a wide blur.
     const reach = pad_rect.grown(shadow.blur_radius + @max(0.0, -shadow.spread_radius));
-    const there = moved(reach, shadow);
+    const there: Rect = .{
+        .x = reach.x + std.math.clamp(shadow.offset_x, -max_reach, max_reach),
+        .y = reach.y + std.math.clamp(shadow.offset_y, -max_reach, max_reach),
+        .w = reach.w,
+        .h = reach.h,
+    };
     const x = @min(reach.x, there.x);
     const y = @min(reach.y, there.y);
     const outer: Rect = .{

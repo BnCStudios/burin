@@ -97,7 +97,9 @@ const HuffmanTable = struct {
         for (1..17) |bits| {
             const count: u32 = counts[bits - 1];
             const max_for_len: u32 = @as(u32, 1) << @intCast(bits);
-            if (code + count > max_for_len) return error.InvalidHuffmanTable;
+            // The code of ones only is reserved in every length (ITU-T T.81, annex C), so that the
+            // bits which pad a byte are no code.
+            if (code + count >= max_for_len) return error.InvalidHuffmanTable;
             if (count == 0) {
                 self.min_code[bits] = 0;
                 self.max_code[bits] = -1;
@@ -298,6 +300,8 @@ pub fn inspect(input: []const u8, limits: Limits) JpegError!ParsedFrame {
             0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf => {
                 return error.UnsupportedFormat;
             },
+            // DHP and EXP: only hierarchical files, whose first frame is not the whole picture, have them
+            0xde, 0xdf => return error.UnsupportedFormat,
             // SOS: Start of Scan
             0xda => {
                 if (!has_sof) return error.InvalidMarker;

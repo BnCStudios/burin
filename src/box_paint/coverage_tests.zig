@@ -114,6 +114,27 @@ test "distances to boxes" {
     try testing.expectEqual(0, box_sdf.roundedRectSdf(10, 20, box, one));
 }
 
+test "a point near two opposite corners is outside if it is outside of either" {
+    // Two circles of radius 4000 whose centres are the other two corners of the box.
+    const box: Rect = .{ .x = -3990, .y = -3990, .w = 4000, .h = 4000 };
+    for ([_]Radii{ radiiOf(.{ 4000, 4000, 0, 0, 4000, 4000, 0, 0 }), radiiOf(.{ 0, 0, 4000, 4000, 0, 0, 4000, 4000 }) }, 0..) |radii, i| {
+        for ([_][2]f64{ .{ 0.5, 0.5 }, .{ -3980, -3980 }, .{ -2000, -2000 }, .{ -1165, -1165 }, .{ -1155, -1155 }, .{ -3000, -500 } }) |p| {
+            const x = p[0];
+            const y = p[1];
+            const near = std.math.hypot(x - 10, y - 10) - 4000;
+            const far = std.math.hypot(x + 3990, y + 3990) - 4000;
+            // The second box is the first one from the other side.
+            const px: f32 = @floatCast(if (i == 0) x else -3980 - x);
+            errdefer std.debug.print("{d},{d}\n", .{ px, y });
+            try testing.expectApproxEqAbs(@as(f32, @floatCast(@max(near, far))), box_sdf.roundedRectSdf(px, @floatCast(y), box, radii), 0.01);
+        }
+    }
+    // Beside a corner that is as large as the box the other sides still end.
+    const one = radiiOf(.{ 4000, 4000, 0, 0, 0, 0, 0, 0 });
+    try testing.expectApproxEqAbs(-0.25, box_sdf.roundedRectSdf(9.75, -2000, box, one), 1e-3);
+    try testing.expectApproxEqAbs(-0.25, box_sdf.roundedRectSdf(-2000, 9.75, box, one), 1e-3);
+}
+
 test "distances to elliptical corners are right near the curve, however round" {
     for ([_][2]f32{ .{ 40, 20 }, .{ 20, 40 }, .{ 300, 7 }, .{ 9e5, 5e5 }, .{ 4e6, 3e6 }, .{ 2e7, 5e6 } }) |r| {
         const rx, const ry = r;

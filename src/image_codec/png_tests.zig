@@ -561,3 +561,29 @@ test "png reports an overlong stream that is also damaged as overlong" {
     defer t.allocator.free(other);
     try t.expectError(error.InvalidDeflateStream, codec.decodePng(t.allocator, other, .{}, .straight));
 }
+
+test "png refuses more palette entries than the bit depth can name" {
+    const palette: [768]u8 = @splat(77);
+    for ([_]u8{ 1, 2, 4, 8 }) |depth| {
+        const most = @as(usize, 1) << @intCast(depth);
+        for ([_]usize{ 1, most - 1, most, most + 1, 256 }) |count| {
+            errdefer std.debug.print("{d} entries for {d} bits\n", .{ count, depth });
+            if (count * 3 > palette.len) continue;
+            const file = try buildPng(t.allocator, .{ .width = 1, .height = 1, .bit_depth = depth, .color_type = 3, .plte = palette[0 .. count * 3] }, &.{ 0, 0 });
+            defer t.allocator.free(file);
+            if (count > most) {
+                try t.expectError(error.InvalidChunk, codec.decodePng(t.failing_allocator, file, .{}, .straight));
+            } else {
+                var surf = try codec.decodePng(t.allocator, file, .{}, .straight);
+                defer surf.deinit(t.allocator);
+                try t.expectEqual([4]u8{ 77, 77, 77, 255 }, surf.pixelAt(0, 0));
+            }
+        }
+    }
+    // An RGB image only suggests its palette.
+    const file = try buildPng(t.allocator, .{ .width = 1, .height = 1, .bit_depth = 8, .color_type = 2, .plte = &palette }, &.{ 0, 1, 2, 3 });
+    defer t.allocator.free(file);
+    var surf = try codec.decodePng(t.allocator, file, .{}, .straight);
+    defer surf.deinit(t.allocator);
+    try t.expectEqual([4]u8{ 1, 2, 3, 255 }, surf.pixelAt(0, 0));
+}

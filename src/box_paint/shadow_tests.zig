@@ -310,3 +310,39 @@ test "masks that are too large are an error, and nothing in sight is no mask" {
     try testing.expect(folded.alphas.len < 20_000);
     try testing.expectEqual(255, folded.at(4000, 3000).alpha);
 }
+
+test "sharp boxes whose sides lie where numbers have gaps keep their coverage" {
+    const clip = clipOf(8, 8);
+    // Next to these, 32 bits have no halves, or not even each whole number.
+    for ([_]f32{ -4_194_303.5, -4_194_304.5, -8_388_607.5, -8_388_609, -8_388_611, -16_777_218 }) |far| {
+        for ([_]f32{ 1, 1.25, 1.5, 2, 3.5, 5 }) |end| for ([_]f32{ 0.02, 0.125, 0.16 }) |sigma| for ([_]bool{ false, true }) |upright| {
+            const long = end - far;
+            const rect: Rect = if (upright) .{ .x = 0, .y = far, .w = 10, .h = long } else .{ .x = far, .y = 0, .w = long, .h = 10 };
+            errdefer std.debug.print("{any}, sigma {d}\n", .{ rect, sigma });
+            var mask = (try shadow_mask.ofBox(testing.allocator, rect, .{}, sigma, clip)).?;
+            defer mask.deinit(testing.allocator);
+            // Such a blur stays within a pixel. The side itself is where the sum of 32 bits is.
+            const side = far + long;
+            for (0..8) |i| {
+                const at: i32 = @intCast(i);
+                const start: f32 = @floatFromInt(i);
+                const alpha = if (upright) alphaAt(&mask, 3, at) else alphaAt(&mask, at, 3);
+                if (start + 1 <= side) try testing.expectEqual(255, alpha);
+                if (start >= side) try testing.expectEqual(0, alpha);
+            }
+        };
+    }
+}
+
+test "a middle that is repeated must be in the mask" {
+    const bounds: IntClip = .{ .x0 = -5, .y0 = 7, .x1 = -2, .y1 = 11 };
+    const good: Mask.Stretch = .{ .column = 2, .row = 3, .wider = 9, .higher = 9 };
+    try testing.expect(good.fits(bounds));
+    for ([_]Mask.Stretch{
+        .{ .column = 3, .row = 3, .wider = 9, .higher = 9 },  .{ .column = 2, .row = 4, .wider = 9, .higher = 9 },
+        .{ .column = -1, .row = 3, .wider = 9, .higher = 9 }, .{ .column = 2, .row = -1, .wider = 9, .higher = 9 },
+        .{ .column = 2, .row = 3, .wider = -1, .higher = 9 }, .{ .column = 2, .row = 3, .wider = 9, .higher = -1 },
+    }) |bad| try testing.expect(!bad.fits(bounds));
+    // Nobody asks for one that is not.
+    try testing.expect((Mask.Stretch{ .column = 3, .row = 4, .wider = 0, .higher = 0 }).fits(bounds));
+}
