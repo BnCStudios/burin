@@ -42,6 +42,8 @@
         .{ .path = "hosts/web/burin_app.mjs", .category = .platform_shim, .reason = "Browser host for Wasm apps" },
         .{ .path = "hosts/web/burin_dom.d.mts", .category = .platform_shim, .reason = "TypeScript types for the browser DOM host" },
         .{ .path = "hosts/web/burin_dom.mjs", .category = .platform_shim, .reason = "Browser DOM and WebGL2 host" },
+        .{ .path = "hosts/web/burin_dom_effects.mjs", .category = .platform_shim, .reason = "Browser host for Wasm apps made of HTML" },
+        .{ .path = "hosts/web/burin_effects.mjs", .category = .platform_shim, .reason = "Browser effects shared by the Wasm app hosts" },
         .{ .path = "hosts/web/burin_mesh.mjs", .category = .platform_shim, .reason = "Browser WebGL2 host for mesh packets" },
         .{ .path = "hosts/web/etch_replacement.d.mts", .category = .platform_shim, .reason = "TypeScript types for the browser module receiver" },
         .{ .path = "hosts/web/etch_replacement.mjs", .category = .platform_shim, .reason = "Browser receiver for replacement Wasm modules" },

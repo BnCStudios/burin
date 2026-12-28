@@ -16,6 +16,11 @@ export declare const EFFECT_CROSS_ORIGIN: number;
 export declare const EFFECT_TO_COMPANION: number;
 export declare const EFFECT_WIPE_BODY: number;
 export declare const EFFECT_LOCK_ON_BLUR: number;
+export declare const EFFECT_NO_STORE: number;
+export declare const EFFECT_NO_REFERRER: number;
+export declare const EFFECT_MANUAL_REDIRECT: number;
+export declare const EFFECT_READ_ALLOW_ORIGIN: number;
+export declare const HTTP_STATUS_REDIRECT_BLOCKED = 0;
 
 export declare const EffectOp: Readonly<{
   none: 0;
@@ -27,6 +32,12 @@ export declare const EffectOp: Readonly<{
   clipboard_write: 6;
   idle_timer_config: 7;
   companion_call: 8;
+  patch_region: 9;
+  open_dialog: 10;
+  close_dialog: 11;
+  focus: 12;
+  set_value: 13;
+  set_disabled: 14;
 }>;
 export declare const HttpMethod: Readonly<{ get: 0; post: 1; put: 2; patch: 3; delete: 4; head: 5 }>;
 export declare const EffectOutcome: Readonly<{ ok: 0; rejected: 1; failed: 2; too_large: 3; cancelled: 4 }>;

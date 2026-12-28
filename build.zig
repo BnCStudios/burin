@@ -42,6 +42,8 @@ pub fn build(b: *std.Build) void {
     _ = web_files.addCopyFile(b.path("hosts/web/burin_dom.d.mts"), "burin_dom.d.mts");
     _ = web_files.addCopyFile(b.path("hosts/web/burin_app.mjs"), "burin_app.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/burin_app.d.mts"), "burin_app.d.mts");
+    _ = web_files.addCopyFile(b.path("hosts/web/burin_effects.mjs"), "burin_effects.mjs");
+    _ = web_files.addCopyFile(b.path("hosts/web/burin_dom_effects.mjs"), "burin_dom_effects.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/burin_mesh.mjs"), "burin_mesh.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.mjs"), "etch_v2_bridge.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.d.mts"), "etch_v2_bridge.d.mts");
@@ -65,8 +67,8 @@ pub fn build(b: *std.Build) void {
         .{ .custom = "web" },
         "burin_dom.d.mts",
     );
-    // The app host imports burin_dom.mjs, so the two always install together.
-    inline for (.{ "burin_app.mjs", "burin_app.d.mts" }) |file| {
+    // The app host imports burin_dom.mjs and burin_effects.mjs, so they always install together.
+    inline for (.{ "burin_app.mjs", "burin_app.d.mts", "burin_effects.mjs", "burin_dom_effects.mjs" }) |file| {
         install_web_mjs.step.dependOn(&b.addInstallFileWithDir(b.path("hosts/web/" ++ file), .{ .custom = "web" }, file).step);
     }
     b.getInstallStep().dependOn(&install_web_mjs.step);
@@ -2029,7 +2031,7 @@ pub const AppOptions = struct {
     /// Native executable and unit-test entry point.
     root_source_file: std.Build.LazyPath,
     /// Optional freestanding `wasm32` entry point. When set, wires a `wasm` step and installs
-    /// `burin_dom.mjs`, `burin_app.mjs` and their types to `zig-out/web/`.
+    /// the browser hosts and their types to `zig-out/web/`.
     wasm_source_file: ?std.Build.LazyPath = null,
     /// Target override (defaults to `b.standardTargetOptions(.{})`).
     /// Callers invoking `addApp` multiple times or calling `standardTargetOptions` themselves must pass this explicitly.
@@ -2049,7 +2051,7 @@ pub const AppOptions = struct {
     imports: []const std.Build.Module.Import = &.{},
     /// Optional paths checked with `zig fmt --check` during `zig build audit`.
     fmt_paths: []const std.Build.LazyPath = &.{},
-    /// Whether to install `burin_dom.mjs`, `burin_app.mjs` and their types alongside `wasm_source_file`.
+    /// Whether to install the browser hosts and their types alongside `wasm_source_file`.
     install_web_host: bool = true,
     /// Whether to register standard `run`, `test`, `wasm`, and `audit` top-level steps on `b`.
     wire_default_steps: bool = true,
@@ -2171,7 +2173,7 @@ pub fn addApp(b: *std.Build, opts: AppOptions) AppArtifacts {
                 .{ .custom = "web" },
                 "burin_dom.d.mts",
             );
-            inline for (.{ "burin_app.mjs", "burin_app.d.mts" }) |file| {
+            inline for (.{ "burin_app.mjs", "burin_app.d.mts", "burin_effects.mjs", "burin_dom_effects.mjs" }) |file| {
                 const app_host = b.addInstallFileWithDir(burin_wasm_dep.path("hosts/web/" ++ file), .{ .custom = "web" }, file);
                 install_web_mjs.?.step.dependOn(&app_host.step);
             }
