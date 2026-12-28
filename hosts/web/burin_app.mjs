@@ -204,6 +204,8 @@ export class BurinAppHost {
   // Work that started before a lock must not hand its bytes to the companion after it.
   #epoch = 0;
   #pick = null;
+  // Slots whose cancelled companion pick may still have an open dialog.
+  #latePicks = new Set();
   // True only while effects run inside a user gesture that no picker has used yet.
   #gesture = false;
   // Counts the files chosen in each slot, so a slow read cannot replace a newer choice.
@@ -474,10 +476,19 @@ export class BurinAppHost {
 
     this.slots.forEach((el, index) => {
       if (el.type === "file") {
-        on(el, "change", () => (this.#pick?.el === el ? this.#settlePick(el.files?.[0] ?? null) : this.#sendChosenFile(el, index)));
-        on(el, "cancel", () => { if (this.#pick?.el === el) this.#settlePick(null); });
+        on(el, "change", () => this.#fileChosen(el, index));
+        on(el, "cancel", () => {
+          this.#latePicks.delete(index);
+          if (this.#pick?.el === el) this.#settlePick(null);
+        });
         // The user can click the field only while no dialog is open, so its next file is not the pick's.
         on(el, "click", (ev) => { if (ev.isTrusted && this.#pick?.el === el && this.#pick.unverified) this.#settlePick(null); });
+        for (const type of ["click", "pointerdown", "keydown"]) {
+          on(el, type, (ev) => {
+            // Other keys, such as Tab, do not open the field's dialog.
+            if (ev.isTrusted && (type !== "keydown" || ev.key === "Enter" || ev.key === " ")) this.#latePicks.delete(index);
+          });
+        }
       } else {
         input(el, "input", () => this.#sendField(el, index));
       }
@@ -541,6 +552,18 @@ export class BurinAppHost {
     }
   }
 
+  #fileChosen(el, index) {
+    const pick = this.#pick?.el === el ? this.#pick : null;
+    // This file may answer the cancelled companion pick, so only the companion could have it.
+    if (this.#latePicks.delete(index) && !pick?.isCompanion) {
+      el.value = "";
+      if (pick) this.#settlePick(null);
+      return;
+    }
+    if (pick) this.#settlePick(el.files?.[0] ?? null);
+    else this.#sendChosenFile(el, index);
+  }
+
   async #sendChosenFile(el, index) {
     const isCompanion = isCompanionSlot(el);
     const wasm = isCompanion ? this.companion : this.app;
@@ -560,7 +583,7 @@ export class BurinAppHost {
         this.#announce(wasm, isCompanion, EffectOp.none, index, bytes.length);
       });
     } catch (error) {
-      if (choice === this.#choices[index]) this.onError(error);
+      if (!this.disposed && choice === this.#choices[index]) this.onError(error);
     } finally {
       bytes?.fill(0);
     }
@@ -582,10 +605,16 @@ export class BurinAppHost {
     pick?.resolve(file);
   }
 
+  // Cancels a pick whose dialog may still be open and may still deliver a file.
+  #abandonPick() {
+    if (this.#pick?.isCompanion) this.#latePicks.add(this.#pick.index);
+    this.#settlePick(null);
+  }
+
   // A click that the browser ignored raises no event, so only time can end that pick.
   #boundPick() {
     clearTimeout(this.#pick.timer);
-    this.#pick.timer = setTimeout(() => this.#settlePick(null), UNVERIFIED_PICK_MS);
+    this.#pick.timer = setTimeout(() => this.#abandonPick(), UNVERIFIED_PICK_MS);
   }
 
   // Undecodable text or a bad range rejects that command, never the whole queue.
@@ -731,9 +760,12 @@ export class BurinAppHost {
       // One gesture opens one picker, and the browser ignores a second click.
       this.#gesture = false;
     }
-    this.#settlePick(null);
+    this.#abandonPick();
     const file = await new Promise((resolve) => {
-      this.#pick = { el, resolve, blurred: false, unverified: !hasShowPicker && !activation, timer: null };
+      this.#pick = {
+        el, resolve, index: command.slotIndex, isCompanion: this.#toCompanion(command),
+        blurred: false, unverified: !hasShowPicker && !activation, timer: null,
+      };
       if (this.#pick.unverified) this.#boundPick();
       try {
         if (hasShowPicker) el.showPicker();

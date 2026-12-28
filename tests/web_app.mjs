@@ -767,7 +767,85 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
     await until(() => app.log.length === 1);
     assert.deepEqual(app.log, [["field", 2, "ordinary"]], "the next ordinary file reaches the field");
   }
-  pickDuring(() => fireTrusted(windowFake, "keydown", { key: "a" }));
+
+  // The dialog of a cancelled companion pick can still deliver its file, which the app must never get.
+  const flags = at(app, EFFECTS + 1, 1);
+  const { companion } = rig;
+  const secret = { size: 6, arrayBuffer: async () => new TextEncoder().encode("secret").buffer };
+  let reads = 0;
+  const trackedSecret = { ...secret, arrayBuffer: () => { reads += 1; return secret.arrayBuffer(); } };
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  const pickFor = (bits) => {
+    flags[0] = bits;
+    pickDuring(() => fireTrusted(windowFake, "keydown", { key: "a" }));
+  };
+  const expireCompanionPick = async () => {
+    app.log.length = companion.log.length = reads = 0;
+    pickFor(host.EFFECT_TO_COMPANION);
+    expire();
+    await until(() => doneCount(app) === 1);
+    assert.equal(app.last.outcome, EffectOutcome.cancelled);
+    el.files = [trackedSecret];
+    el.value = "secret.key";
+  };
+  const assertDropped = async (message) => {
+    await settle();
+    assert.deepEqual([reads, el.value, companion.log], [0, "", []], message);
+    assert(app.log.every(([kind, , outcome]) => kind === "done" && outcome === EffectOutcome.cancelled), message);
+    assert(!text(at(app, 0, 65536)).includes("secret"), message);
+  };
+  const assertOrdinary = async (message) => {
+    app.log.length = 0;
+    el.files = [new Blob(["ordinary"])];
+    fire(el, "change");
+    await until(() => app.log.length === 1);
+    assert.deepEqual(app.log, [["field", 2, "ordinary"]], message);
+  };
+  await expireCompanionPick();
+  fire(el, "change");
+  await assertDropped("a late companion file is dropped");
+  await assertOrdinary("only one late file is dropped");
+
+  for (const run of [() => fire(el, "click"), () => fire(el, "pointerdown"), () => fireTrusted(el, "keydown", { key: "Tab" })]) {
+    await expireCompanionPick();
+    run();
+    fire(el, "change");
+    await assertDropped(`no new selection started: ${run}`);
+  }
+  for (const run of [
+    () => fire(el, "cancel"),
+    () => fireTrusted(el, "click"),
+    () => fireTrusted(el, "pointerdown"),
+    () => fireTrusted(el, "keydown", { key: "Enter" }),
+    () => fireTrusted(el, "keydown", { key: " " }),
+  ]) {
+    await expireCompanionPick();
+    run();
+    await assertOrdinary(`the late pick is over: ${run}`);
+  }
+
+  // A later pick for the app on the same slot cannot claim that file. One for the companion can.
+  await expireCompanionPick();
+  pickFor(0);
+  fire(el, "change");
+  await until(() => doneCount(app) === 2);
+  await assertDropped("an app pick does not claim a late companion file");
+  await expireCompanionPick();
+  pickFor(host.EFFECT_TO_COMPANION);
+  fire(el, "change");
+  await until(() => doneCount(app) === 2);
+  assert.deepEqual([app.last.outcome, app.last.bytes.length], [ok, 0]);
+  assert.deepEqual(companion.log, [["receive", EffectOp.open_file_picker, 2, "secret"]]);
+  // A newer pick cancels a pending one just as the timer does.
+  app.log.length = companion.log.length = reads = 0;
+  pickFor(host.EFFECT_TO_COMPANION);
+  pickFor(0);
+  el.value = "secret.key";
+  fire(el, "change");
+  await until(() => doneCount(app) === 2);
+  await assertDropped("a replaced companion pick keeps its file from the app");
+
+  pickFor(0);
   page.dispose();
   assert.equal(timers.size, 0, "dispose releases the pick's timer");
   globalThis.setTimeout = realSetTimeout;
@@ -821,7 +899,13 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   await until(() => app.log.length === 1);
   assert.deepEqual(app.log, [["field", 2, "old"]]);
   assert.deepEqual(errors, []);
+  const unread = [slowFile(), slowFile()];
+  choose(2, unread[0]);
+  choose(4, unread[1]);
   page.dispose();
+  for (const file of unread) file.fail(new Error("disposed"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(errors, [], "a disposed host reports no read error");
 }
 {
   const rig = makeHost({ companionExtra: { burin_companion_receive: undefined } });
