@@ -256,3 +256,23 @@ test "img rejects partial, duplicate, mixed and invalid options" {
     try silent(tmp.dir, &.{ "sheet", "b", "--cols", "0", "a" }, "InvalidArguments");
     try silent(tmp.dir, &.{ "info", "a", "--unknown" }, "InvalidArguments");
 }
+
+test "img diff does not flag a cell whose exact mean equals threshold" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const black_px = [4]u8{ 0, 0, 0, 255 };
+    const translucent_white = [4]u8{ 255, 255, 255, 51 };
+    var a_pixels: [400]u8 = undefined;
+    var b_pixels: [400]u8 = undefined;
+    for (0..100) |i| {
+        a_pixels[i * 4 ..][0..4].* = black_px;
+        b_pixels[i * 4 ..][0..4].* = if (i < 15) translucent_white else black_px;
+    }
+    try writePng(tmp.dir, "a.png", 10, 10, &a_pixels);
+    try writePng(tmp.dir, "b.png", 10, 10, &b_pixels);
+    const out = try run(tmp.dir, &.{ "diff", "a.png", "b.png", "--grid", "1x1", "--threshold", "3", "--json" }, null);
+    defer t.allocator.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
+    defer parsed.deinit();
+    try t.expectEqual(0, parsed.value.object.get("cells").?.array.items.len);
+}

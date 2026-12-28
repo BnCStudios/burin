@@ -177,6 +177,7 @@ pub fn diff(allocator: Allocator, a: Surface, b: Surface, grid: Size, threshold:
     var cells: std.ArrayList(Cell) = .empty;
     defer cells.deinit(allocator);
     var total: f64 = 0;
+    var total_comp: f64 = 0;
     var max_diff: u8 = 0;
     var overlap: usize = 0;
     var either: usize = 0;
@@ -187,12 +188,16 @@ pub fn diff(allocator: Allocator, a: Surface, b: Surface, grid: Size, threshold:
             const left = gx * a.width / grid.w;
             const right = (gx + 1) * a.width / grid.w;
             var sum: f64 = 0;
+            var sum_comp: f64 = 0;
             for (top..bottom) |y| {
                 for (left..right) |x| {
                     const offset = (y * a.width + x) * 4;
                     const pa = a.pixels[offset..][0..4].*;
                     const pb = b.pixels[offset..][0..4].*;
-                    sum += luminance(&linear, pb) - luminance(&linear, pa);
+                    const delta = luminance(&linear, pb) - luminance(&linear, pa);
+                    const next_sum = sum + delta;
+                    sum_comp += if (@abs(sum) >= @abs(delta)) (sum - next_sum) + delta else (delta - next_sum) + sum;
+                    sum = next_sum;
                     if (pa[3] == 255 and pb[3] == 255) overlap += 1;
                     if (pa[3] == 255 or pb[3] == 255) either += 1;
                     var peak: u8 = 0;
@@ -203,9 +208,13 @@ pub fn diff(allocator: Allocator, a: Surface, b: Surface, grid: Size, threshold:
                     }
                 }
             }
-            total += sum;
-            const mean = 100 * sum / float((bottom - top) * (right - left));
-            if (@abs(mean) > threshold) try cells.append(allocator, .{
+            const cell_sum = sum + sum_comp;
+            const next_total = total + cell_sum;
+            total_comp += if (@abs(total) >= @abs(cell_sum)) (total - next_total) + cell_sum else (cell_sum - next_total) + total;
+            total = next_total;
+            const mean = 100 * cell_sum / float((bottom - top) * (right - left));
+            const eps = 1e-12 * @max(1.0, @abs(threshold));
+            if (@abs(mean) > threshold + eps) try cells.append(allocator, .{
                 .x = @intCast(gx),
                 .y = @intCast(gy),
                 .mean_delta_pct = mean,
@@ -213,7 +222,7 @@ pub fn diff(allocator: Allocator, a: Surface, b: Surface, grid: Size, threshold:
         }
     }
     return .{
-        .mean_delta_pct = 100 * total / float(a.pixelCount()),
+        .mean_delta_pct = 100 * (total + total_comp) / float(a.pixelCount()),
         .max_channel_diff = max_diff,
         .opaque_overlap_pct = if (either == 0) 100 else 100 * float(overlap) / float(either),
         .grid = grid,
