@@ -489,14 +489,16 @@ test "parts of a glyph are placed alike by offsets and by points, in every way t
             try testing.expectEqualDeep(wanted[g][k].?, drawn);
         };
     }
-    // A point that is not there.
-    const bytes = try synthetic.build(gpa, .{ .parts = .{ &(box ++ [_]u16{ words, 1, 8, 0 }), null }, .instructions = .{ .font = &.{0x18} } });
-    defer gpa.free(bytes);
-    const font: ttf.Font = try .parse(bytes);
-    try testing.expectError(error.InvalidGlyph, font.decodeGlyph(gpa, 3));
-    const program = (try Program.create(gpa, font, size)).?;
-    defer program.destroy(gpa);
-    for ([_]glyph_mod.Hinting{ .none, .{ .program = program } }) |hinting| {
-        try testing.expectEqual(0, (try glyph_mod.rasterize(gpa, font, 3, hinting, .{ .size = size })).pixels.len);
+    // Points that are not there, and one of the part itself: the box has four.
+    for ([_][2]u16{ .{ 4, 0 }, .{ 8, 0 }, .{ 1, 4 }, .{ 0xFFFF, 0xFFFF } }) |points| {
+        const bytes = try synthetic.build(gpa, .{ .parts = .{ &(box ++ [_]u16{ words, 1 } ++ points), null }, .instructions = .{ .font = &.{0x18} } });
+        defer gpa.free(bytes);
+        const font: ttf.Font = try .parse(bytes);
+        try testing.expectError(error.InvalidGlyph, font.decodeGlyph(gpa, 3));
+        const program = (try Program.create(gpa, font, size)).?;
+        defer program.destroy(gpa);
+        for ([_]glyph_mod.Hinting{ .none, .{ .program = program } }) |hinting| {
+            try testing.expectEqual(0, (try glyph_mod.rasterize(gpa, font, 3, hinting, .{ .size = size })).pixels.len);
+        }
     }
 }

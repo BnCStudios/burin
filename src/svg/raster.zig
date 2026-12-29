@@ -412,7 +412,7 @@ fn paintSubpaths(
         .color => |c| .{ .color = c },
         .url => |id| blk: {
             const gradient = ctx.doc.getGradient(id) orelse return;
-            break :blk .{ .gradient = gradient_paint.Sampler.init(&gradient, ctx.viewport, mat.exactInverse(), box) orelse return };
+            break :blk .{ .gradient = gradient_paint.Sampler.init(&gradient, ctx.viewport, mat, box) orelse return };
         },
     };
     try ctx.filler.fill(&ctx.pool, ctx.target, subpaths, mat, fill_rule, source, opacity, clip_mask);

@@ -44,18 +44,43 @@ pub fn direction(dx: f32, dy: f32) ?Point {
     return .{ .x = @floatCast(x / len), .y = @floatCast(y / len) };
 }
 
-/// Undoes a matrix. It divides only at the end: the coefficients of an inverse
-/// are rounded even in double precision, and a point that lies exactly on an
-/// edge would end up beside it.
-pub const Inverse = struct {
-    matrix: Matrix,
-    det: f64,
+/// A matrix in double precision, which holds the products of single ones, and
+/// the way back from it.
+pub const Wide = struct {
+    a: f64 = 1.0,
+    b: f64 = 0.0,
+    c: f64 = 0.0,
+    d: f64 = 1.0,
+    e: f64 = 0.0,
+    f: f64 = 0.0,
+    /// Never zero.
+    det: f64 = 1.0,
 
-    pub fn apply(self: Inverse, x: f64, y: f64) [2]f64 {
-        const m = self.matrix;
-        const dx = x - m.e;
-        const dy = y - m.f;
-        return .{ (dx * m.d - dy * m.c) / self.det, (dy * m.a - dx * m.b) / self.det };
+    /// Null if there is no way back.
+    pub fn of(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) ?Wide {
+        const det = a * d - b * c;
+        for ([_]f64{ det, a, b, c, d, e, f }) |v| if (!std.math.isFinite(v)) return null;
+        return if (det == 0.0) null else .{ .a = a, .b = b, .c = c, .d = d, .e = e, .f = f, .det = det };
+    }
+
+    /// First `other`, then this one.
+    pub fn after(self: Wide, other: Wide) ?Wide {
+        return .of(
+            self.a * other.a + self.c * other.b,
+            self.b * other.a + self.d * other.b,
+            self.a * other.c + self.c * other.d,
+            self.b * other.c + self.d * other.d,
+            self.a * other.e + self.c * other.f + self.e,
+            self.b * other.e + self.d * other.f + self.f,
+        );
+    }
+
+    /// Divides only at the end: the coefficients of an inverse are rounded even
+    /// in double precision, and a point on an edge would end up beside it.
+    pub fn undo(self: Wide, x: f64, y: f64) [2]f64 {
+        const dx = x - self.e;
+        const dy = y - self.f;
+        return .{ (dx * self.d - dy * self.c) / self.det, (dy * self.a - dx * self.b) / self.det };
     }
 };
 
@@ -106,11 +131,9 @@ pub const Matrix = struct {
         };
     }
 
-    /// The way back in double precision, or null if there is none.
-    pub fn exactInverse(self: Matrix) ?Inverse {
-        const det = @as(f64, self.a) * self.d - @as(f64, self.b) * self.c;
-        for ([_]f64{ det, self.a, self.b, self.c, self.d, self.e, self.f }) |v| if (!std.math.isFinite(v)) return null;
-        return if (det == 0.0) null else .{ .matrix = self, .det = det };
+    /// Null if there is no way back.
+    pub fn wide(self: Matrix) ?Wide {
+        return .of(self.a, self.b, self.c, self.d, self.e, self.f);
     }
 
     fn inverseWide(self: Matrix) ?Matrix {

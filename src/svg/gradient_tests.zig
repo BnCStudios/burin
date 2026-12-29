@@ -132,4 +132,7 @@ test "a repeated gradient starts again just where a period ends, whatever moves 
         const down: []const Expected = &.{ .{ 0, 0, 1.0 / @as(f64, @floatFromInt(2 * case[1] + 1)) }, .{ 0, case[1], 0 }, .{ 23, case[1], 0 } };
         try expectShares(gradient ++ "gradientTransform='matrix(0 " ++ case[0] ++ " -" ++ case[0] ++ " 0 0 0)'" ++ rest ++ "/></svg>", null, down);
     }
+    // Two that turn, of the gradient and of the shape.
+    try expectShares("<svg width='24' height='24'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='.5' spreadMethod='repeat' gradientTransform='matrix(2 -1 -1 -2 0 0)'>" ++ stops ++
+        "</linearGradient><rect width='24' height='24' fill='url(#g)' transform='matrix(2 1 -1 2 0 0)'/></svg>", null, &.{.{ 2, 6, 0 }});
 }

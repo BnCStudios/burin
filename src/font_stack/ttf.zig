@@ -198,12 +198,12 @@ pub const Component = struct {
 
     /// Where the part goes, after its transform. The points of the whole glyph
     /// start at `base` and those of this part at `start`; `end` comes after them.
-    /// Null for points that are not there.
+    /// Null for points that are not there; the first one is of an earlier part.
     pub fn placement(self: Component, base: usize, start: usize, end: usize) ?Placement {
         if (self.flags & offsets == 0) {
             const to = base + @as(usize, @intCast(self.a));
             const from = start + @as(usize, @intCast(self.b));
-            return if (to >= end or from >= end) null else .{ .points = .{ to, from } };
+            return if (to >= start or from >= end) null else .{ .points = .{ to, from } };
         }
         if (self.transform) |t| if (self.flags & (scaled_offset | unscaled_offset) == scaled_offset) {
             return .{ .offset = .{ .x = mul(self.a, length(t[0], t[2])), .y = mul(self.b, length(t[3], t[1])) } };
