@@ -334,6 +334,7 @@ pub const Machine = struct {
         const size: usize = if (ins.words) 2 else 1;
         const count = ins.operands.len / size;
         if (count > self.memory.stack.len - self.top) return error.Stopped;
+        try self.spend(count / 16);
         for (self.memory.stack[self.top..][0..count], 0..) |*v, i| {
             v.* = if (ins.words) std.mem.readInt(i16, ins.operands[i * 2 ..][0..2], .big) else ins.operands[i];
         }

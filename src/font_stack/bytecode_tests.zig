@@ -136,6 +136,20 @@ test "all parts of a glyph share one limit of steps" {
     }
 }
 
+test "a glyph that cannot be read is only tried once for its width" {
+    // The second part is not there. The control value program leaves widths to the instructions.
+    const parts = [_]u16{ 0x23, 1, 0, 0, 0x3, 999, 0, 0 };
+    const bytes = try synthetic.build(testing.allocator, .{ .parts = .{ &parts, null }, .instructions = .{ .control_values = &.{ 0xB1, 4, 3, 0x8E }, .box = &rounding } });
+    defer testing.allocator.free(bytes);
+    const program = (try Program.create(testing.allocator, try .parse(bytes), size)).?;
+    defer program.destroy(testing.allocator);
+    try testing.expectEqual(null, try program.advance(testing.allocator, composite));
+    // Zero stands for a width that is not known.
+    try testing.expectEqual(0, program.advances.get(composite));
+    try testing.expectEqual(0, try program.advance(testing.allocator, composite));
+    try testing.expectEqual(8, try program.advance(testing.allocator, box));
+}
+
 test "a font with too many control values has no instructions" {
     const values: [(1 << 15) + 1]i16 = @splat(650);
     for ([_]usize{ values.len - 1, values.len }) |count| {

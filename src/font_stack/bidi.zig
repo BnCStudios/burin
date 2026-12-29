@@ -29,7 +29,8 @@ pub fn isNeeded(text: []const u8) bool {
 /// The level of each byte. Without a direction, each paragraph takes that of
 /// its first letter. White space at the end of a line that does not end the
 /// paragraph is up to the caller: it has the level of the paragraph. Text of
-/// 4 GiB or more, whose places do not fit into 32 bits, is out of memory.
+/// more than 4 GiB less 2 bytes is out of memory: places have 32 bits, and the
+/// largest of those numbers stands for none.
 pub fn levels(allocator: std.mem.Allocator, text: []const u8, direction: ?Direction) error{OutOfMemory}![]u8 {
     if (text.len >= none) return error.OutOfMemory;
     const out = try allocator.alloc(u8, text.len);

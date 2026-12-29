@@ -47,6 +47,9 @@ pub const Row = struct {
 pub const Bounds = struct {
     left: i32,
     right: i32,
+    /// The rows that go to the sink. The edges are the same whatever they are.
+    /// No edge starts above the default `top`.
+    top: i32 = -aa_edge.max_coordinate,
     bottom: i32,
     /// The columns that the edges stay in, which hold those from `left` to
     /// `right`. Edges that go further than these need them, or their parts at
@@ -55,7 +58,7 @@ pub const Bounds = struct {
 };
 
 /// Walks sorted edges that end with `Edge.tail` and calls `sink.row(Row)` for
-/// every row with coverage, from top to bottom. A row's slices are only valid
+/// every row with coverage within the bounds, from top to bottom. A row's slices are only valid
 /// during the call. `masked` selects how Skia adds up small shapes.
 pub fn walk(sink: anytype, edges: []Edge, bounds: Bounds, masked: bool) void {
     std.debug.assert(bounds.right - bounds.left <= trapezoid.max_width);
@@ -66,6 +69,7 @@ pub fn walk(sink: anytype, edges: []Edge, bounds: Bounds, masked: bool) void {
         .masked = masked,
         .left = bounds.left,
         .right = bounds.right,
+        .top = bounds.top,
         .bottom = bounds.bottom,
         .min_x = fromInt(reach[0]),
         .max_x = fromInt(reach[1]),
@@ -81,6 +85,7 @@ fn Walker(comptime Sink: type) type {
         masked: bool,
         left: i32,
         right: i32,
+        top: i32,
         bottom: i32,
         /// What the edges are kept between. Only the cells from `left` to `right` are kept.
         min_x: Fixed,
@@ -166,7 +171,7 @@ fn Walker(comptime Sink: type) type {
                     for ([2]**Edge{ &left, &right }) |side| {
                         while (side.*.lower_y <= y) {
                             if (side.*.advance()) continue;
-                            if (edges[next].upper_y >= stop) return;
+                            if (isTail(&edges[next])) return;
                             side.* = &edges[next];
                             next += 1;
                         }
@@ -180,7 +185,7 @@ fn Walker(comptime Sink: type) type {
                 if (left.x > right.x or (left.x == right.x and left.dx > right.dx)) std.mem.swap(*Edge, &left, &right);
 
                 var bottom = @min(left.lower_y, right.lower_y);
-                if (smooth(left, right, edges[next..], stop)) bottom = aa_edge.ceilFixed(bottom);
+                if (smooth(left, right, edges[next..])) bottom = aa_edge.ceilFixed(bottom);
                 bottom = @min(bottom, stop);
 
                 var x0 = std.math.clamp(left.x, min_x, max_x);
@@ -198,16 +203,18 @@ fn Walker(comptime Sink: type) type {
                         const height = next_y - y;
                         const n0 = std.math.clamp(x0 +| mul(left.dx, height), min_x + half, max_x + half);
                         const n1 = std.math.clamp(x1 +| mul(right.dx, height), min_x + half, max_x + half);
-                        self.begin(floorInt(y));
-                        trapezoid.draw(self, .{
-                            .ul = x0 & -(one >> 4),
-                            .ur = x1 & -(one >> 4),
-                            .ll = n0 & -(one >> 4),
-                            .lr = n1 & -(one >> 4),
-                            .left_dy = left.dy,
-                            .right_dy = right.dy,
-                            .full = partOf(255, height),
-                        });
+                        if (floorInt(y) >= self.top) {
+                            self.begin(floorInt(y));
+                            trapezoid.draw(self, .{
+                                .ul = x0 & -(one >> 4),
+                                .ur = x1 & -(one >> 4),
+                                .ll = n0 & -(one >> 4),
+                                .lr = n1 & -(one >> 4),
+                                .left_dy = left.dy,
+                                .right_dy = right.dy,
+                                .full = partOf(255, height),
+                            });
+                        }
                         x0 = n0;
                         x1 = n1;
                         y = next_y;
@@ -223,7 +230,7 @@ fn Walker(comptime Sink: type) type {
         }
 
         fn rectangle(self: *Self, x0: Fixed, x1: Fixed, y0: Fixed, y1: Fixed) void {
-            var y = y0;
+            var y = @max(y0, fromInt(self.top));
             while (y < y1) {
                 const next_y = @min(y1, aa_edge.ceilFixed(y + 1));
                 self.rectangleRow(floorInt(y), x0, x1, next_y - y);
@@ -306,12 +313,16 @@ fn Walker(comptime Sink: type) type {
     };
 }
 
+fn isTail(edge: *const Edge) bool {
+    return edge.upper_y == aa_edge.max_fixed;
+}
+
 /// Whether the edges bend so little that rows may start on whole pixels.
-fn smooth(left: *const Edge, right: *const Edge, next: []const Edge, stop: Fixed) bool {
-    if (next[0].upper_y >= stop) return false;
+fn smooth(left: *const Edge, right: *const Edge, next: []const Edge) bool {
+    if (isTail(&next[0])) return false;
     if (left.lower_y +| one < right.lower_y) return smoothInto(left, &next[0]);
     if (left.lower_y > right.lower_y +| one) return smoothInto(right, &next[0]);
-    if (next[1].upper_y >= stop) return false;
+    if (isTail(&next[1])) return false;
     const swap = next[1].upper_x < next[0].upper_x;
     return smoothInto(left, &next[@intFromBool(swap)]) and smoothInto(right, &next[@intFromBool(!swap)]);
 }

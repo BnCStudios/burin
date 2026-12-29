@@ -136,6 +136,9 @@ pub const Transform2D = struct {
     }
 };
 
+// Derived from skrifa's scaler, Copyright 2023 Fontations Developers (see
+// LICENSE.skrifa beside this file), which follows FreeType's.
+
 /// One part of a glyph that is made of others, for everything that puts them together.
 pub const Component = struct {
     glyph: u16,

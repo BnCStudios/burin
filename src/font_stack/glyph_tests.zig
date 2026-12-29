@@ -266,15 +266,10 @@ test "a path that starts above the area, or at its top, has the same coverage in
     try aa_path.fill(testing.allocator, path, .{ .x0 = 0, .y0 = 0, .x1 = width, .y1 = height }, &whole);
     try testing.expectEqual(0, whole[46 * width + 35]);
     try testing.expectEqual(255, whole[46 * width + 5]);
+    var part: [width * height]u8 = undefined;
     for (1..height) |y0| {
-        var part: [width * height]u8 = undefined;
-        const pixels = part[0 .. width * (height - y0)];
-        try aa_path.fill(testing.allocator, path, .{ .x0 = 0, .y0 = @intCast(y0), .x1 = width, .y1 = height }, pixels);
-        for (whole[width * y0 ..], pixels, 0..) |want, got, i| {
-            errdefer std.debug.print("from {d}: {d},{d} is {d} instead of {d}\n", .{ y0, i % width, y0 + i / width, got, want });
-            // The rows between the pixel rows are not the same everywhere.
-            try testing.expect(@abs(@as(i32, want) - got) <= 9);
-        }
+        const area: aa_path.Bounds = .{ .x0 = 0, .y0 = @intCast(y0), .x1 = width, .y1 = height };
+        try expectCrop(path, .{ .x0 = 0, .y0 = 0, .x1 = width, .y1 = height }, &whole, area, &part);
     }
 }
 
@@ -348,23 +343,36 @@ test "coverage depends on the brightness of the text" {
     try testing.expectEqual(tables.forColor(0, 0, 255), black);
 }
 
-/// Fills parts of `whole` by themselves. They must look as they do in it.
-fn expectCrops(path: aa_path.Path, comptime whole: aa_path.Bounds, crops: []const [2]i32, tolerance: u8) !void {
-    const width: usize = @intCast(whole.x1 - whole.x0);
-    const height: usize = @intCast(whole.y1 - whole.y0);
-    var all: [@intCast((whole.x1 - whole.x0) * (whole.y1 - whole.y0))]u8 = undefined;
-    try aa_path.fill(testing.allocator, path, whole, &all);
-    var buffer: [all.len]u8 = undefined;
-    for (crops) |crop| {
-        const area: aa_path.Bounds = .{ .x0 = crop[0], .y0 = whole.y0, .x1 = crop[1], .y1 = whole.y1 };
-        const part = buffer[0 .. area.width() * height];
-        try aa_path.fill(testing.allocator, path, area, part);
-        for (0..height) |y| for (0..area.width()) |x| {
-            const want = all[y * width + x + @as(usize, @intCast(crop[0] - whole.x0))];
-            const got = part[y * area.width() + x];
-            errdefer std.debug.print("{any}: {d},{d} is {d} instead of {d}\n", .{ crop, crop[0] + @as(i32, @intCast(x)), y, got, want });
-            try testing.expect(@abs(@as(i32, want) - got) <= tolerance);
-        };
+/// Fills parts of `whole` by themselves: `columns`, and of these every range of rows. All pixels must
+/// be as they are in it.
+fn expectCrops(path: aa_path.Path, whole: aa_path.Bounds, columns: []const [2]i32) !void {
+    const gpa = testing.allocator;
+    const all = try gpa.alloc(u8, whole.width() * whole.height());
+    defer gpa.free(all);
+    try aa_path.fill(gpa, path, whole, all);
+    const buffer = try gpa.alloc(u8, all.len);
+    defer gpa.free(buffer);
+    for (columns) |column| {
+        var y0 = whole.y0;
+        while (y0 < whole.y1) : (y0 += 1) {
+            var y1 = y0 + 1;
+            while (y1 <= whole.y1) : (y1 += 1) {
+                try expectCrop(path, whole, all, .{ .x0 = column[0], .y0 = y0, .x1 = column[1], .y1 = y1 }, buffer);
+            }
+        }
+    }
+}
+
+fn expectCrop(path: aa_path.Path, whole: aa_path.Bounds, all: []const u8, area: aa_path.Bounds, buffer: []u8) !void {
+    const width = area.width();
+    const part = buffer[0 .. width * area.height()];
+    try aa_path.fill(testing.allocator, path, area, part);
+    for (0..area.height()) |y| {
+        const start = (y + @as(usize, @intCast(area.y0 - whole.y0))) * whole.width() + @as(usize, @intCast(area.x0 - whole.x0));
+        for (all[start..][0..width], part[y * width ..][0..width], 0..) |want, got, x| {
+            errdefer std.debug.print("{any}: {d},{d} is {d} instead of {d}\n", .{ area, area.x0 + @as(i32, @intCast(x)), area.y0 + @as(i32, @intCast(y)), got, want });
+            try testing.expectEqual(want, got);
+        }
     }
 }
 
@@ -385,12 +393,24 @@ test "a rectangle that leaves the area has the same coverage in it" {
 
     var other = try polygon(&.{ .{ .x = 1.25, .y = 1.5 }, .{ .x = 8.75, .y = 1.5 }, .{ .x = 8.75, .y = 4.25 }, .{ .x = 1.25, .y = 4.25 } });
     defer other.deinit(testing.allocator);
-    // The areas also go past the rectangle. One of two columns is drawn as any other shape.
-    try expectCrops(other, .{ .x0 = 0, .y0 = 0, .x1 = 12, .y1 = 6 }, &.{ .{ 0, 12 }, .{ 1, 9 }, .{ 2, 8 }, .{ 0, 4 }, .{ 5, 12 }, .{ 9, 12 }, .{ 1, 3 }, .{ 8, 10 } }, 1);
+    // The areas also go past the rectangle.
+    try expectCrops(other, .{ .x0 = 0, .y0 = 0, .x1 = 12, .y1 = 6 }, &.{ .{ 0, 12 }, .{ 1, 9 }, .{ 2, 8 }, .{ 0, 4 }, .{ 5, 12 }, .{ 9, 12 }, .{ 1, 3 }, .{ 8, 10 } });
     var all: [12 * 6]u8 = undefined;
     try aa_path.fill(testing.allocator, other, .{ .x0 = 0, .y0 = 0, .x1 = 12, .y1 = 6 }, &all);
     try testing.expectEqualSlices(u8, &.{ 0, 95, 127, 127, 127, 127, 127, 127, 95, 0, 0, 0 }, all[12..24]);
     try testing.expectEqualSlices(u8, &.{ 0, 191, 255, 255, 255, 255, 255, 255, 191, 0, 0, 0 }, all[24..36]);
+}
+
+test "a rectangle between pixel rows has the same coverage in a narrow area" {
+    var path = try polygon(&.{ .{ .x = 0, .y = 0.0625 }, .{ .x = 4, .y = 0.0625 }, .{ .x = 4, .y = 0.9375 }, .{ .x = 0, .y = 0.9375 } });
+    defer path.deinit(testing.allocator);
+    var whole: [4]u8 = undefined;
+    try aa_path.fill(testing.allocator, path, .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 1 }, &whole);
+    try testing.expectEqualSlices(u8, &.{ 223, 223, 223, 223 }, &whole);
+    var narrow: [2]u8 = undefined;
+    try aa_path.fill(testing.allocator, path, .{ .x0 = 1, .y0 = 0, .x1 = 3, .y1 = 1 }, &narrow);
+    try testing.expectEqualSlices(u8, &.{ 223, 223 }, &narrow);
+    try expectCrops(path, .{ .x0 = -1, .y0 = -1, .x1 = 40, .y1 = 2 }, &.{ .{ 0, 1 }, .{ 1, 2 }, .{ 0, 4 }, .{ 3, 5 }, .{ -1, 40 } });
 }
 
 test "a shape that leaves the area at its sides has the same coverage in it" {
@@ -401,21 +421,94 @@ test "a shape that leaves the area at its sides has the same coverage in it" {
     // The left edge enters the area in the fourth row.
     for (0..4) |y| try testing.expectEqual(255, pixels[y * 8]);
     const narrow = [_][2]i32{ .{ 0, 8 }, .{ -4, 4 }, .{ -1, 1 }, .{ 2, 5 }, .{ 7, 8 } };
-    try expectCrops(triangle, .{ .x0 = -4, .y0 = 0, .x1 = 8, .y1 = 8 }, &narrow, 0);
+    try expectCrops(triangle, .{ .x0 = -4, .y0 = 0, .x1 = 8, .y1 = 8 }, &narrow);
 
-    // Edges that cross many pixels of a row, for a convex shape and for one that is not. The larger
-    // areas are drawn as large shapes, as the whole is.
-    const crops = [_][2]i32{ .{ 0, 40 }, .{ 7, 60 }, .{ -20, 30 }, .{ 20, 60 } };
+    // Edges that cross many pixels of a row, for a convex shape and for one that is not. Some areas
+    // are as small as those of small shapes, which round in another way.
+    const crops = [_][2]i32{ .{ 0, 40 }, .{ 7, 60 }, .{ -20, 30 }, .{ 20, 60 }, .{ 0, 8 }, .{ 25, 40 }, .{ 59, 60 } };
     var slab = try polygon(&.{ .{ .x = -20, .y = 0.25 }, .{ .x = 60, .y = 3 }, .{ .x = 60, .y = 9.5 }, .{ .x = -20, .y = 5 } });
     defer slab.deinit(testing.allocator);
-    try expectCrops(slab, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &crops, 0);
+    try expectCrops(slab, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &crops);
     var arrow = try polygon(&.{ .{ .x = -20, .y = 0.25 }, .{ .x = 60, .y = 5 }, .{ .x = -20, .y = 9.5 }, .{ .x = 30, .y = 5 } });
     defer arrow.deinit(testing.allocator);
-    try expectCrops(arrow, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &crops, 0);
-    // Small areas round in another way.
-    const small = [_][2]i32{ .{ 0, 8 }, .{ 25, 40 }, .{ 59, 60 } };
-    try expectCrops(slab, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &small, 9);
-    try expectCrops(arrow, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &small, 9);
+    try expectCrops(arrow, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &crops);
+}
+
+test "a convex shape that goes on below the area has the same coverage in it" {
+    var path = try polygon(&.{ .{ .x = 0, .y = 0 }, .{ .x = 10, .y = 0 }, .{ .x = 10, .y = 2 }, .{ .x = 8, .y = 4 }, .{ .x = 2.75, .y = 4 }, .{ .x = 0, .y = 1.25 } });
+    defer path.deinit(testing.allocator);
+    var whole: [10 * 4]u8 = undefined;
+    try aa_path.fill(testing.allocator, path, .{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 4 }, &whole);
+    try testing.expectEqual(255, whole[10]);
+    var top: [10 * 2]u8 = undefined;
+    try aa_path.fill(testing.allocator, path, .{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 2 }, &top);
+    try testing.expectEqualSlices(u8, whole[0..20], &top);
+}
+
+test "edges that cross above the area have the same coverage in it" {
+    var path = try polygon(&.{ .{ .x = 0, .y = 0 }, .{ .x = 16, .y = 4 }, .{ .x = -4, .y = 4 }, .{ .x = 12, .y = 0 } });
+    defer path.deinit(testing.allocator);
+    var whole: [20 * 4]u8 = undefined;
+    try aa_path.fill(testing.allocator, path, .{ .x0 = -4, .y0 = 0, .x1 = 16, .y1 = 4 }, &whole);
+    try testing.expectEqual(64, whole[20 + 8]);
+    var below: [20 * 3]u8 = undefined;
+    try aa_path.fill(testing.allocator, path, .{ .x0 = -4, .y0 = 1, .x1 = 16, .y1 = 4 }, &below);
+    try testing.expectEqualSlices(u8, whole[20..], &below);
+}
+
+test "every part of a shape looks as it does in the whole" {
+    const shapes = [_][]const Point{
+        // Convex: the one above, a small one with many corners, and a large one.
+        &.{ .{ .x = 0, .y = 0 }, .{ .x = 10, .y = 0 }, .{ .x = 10, .y = 2 }, .{ .x = 8, .y = 4 }, .{ .x = 2.75, .y = 4 }, .{ .x = 0, .y = 1.25 } },
+        &.{ .{ .x = 5.3, .y = 0.2 }, .{ .x = 9.1, .y = 0.9 }, .{ .x = 12.6, .y = 3.4 }, .{ .x = 13.2, .y = 6.3 }, .{ .x = 9.7, .y = 9.6 }, .{ .x = 4.1, .y = 10.4 }, .{ .x = 0.6, .y = 6.1 }, .{ .x = 0.9, .y = 3.2 } },
+        &.{ .{ .x = 3, .y = 0.3 }, .{ .x = 38.5, .y = 1.6 }, .{ .x = 44.2, .y = 4.1 }, .{ .x = 41, .y = 9.4 }, .{ .x = 20.4, .y = 11.8 }, .{ .x = 0.3, .y = 7.2 } },
+        // Edges that cross: the one above, a small star, and a large shape.
+        &.{ .{ .x = 0, .y = 0 }, .{ .x = 16, .y = 4 }, .{ .x = -4, .y = 4 }, .{ .x = 12, .y = 0 } },
+        &.{ .{ .x = 7.2, .y = 0.1 }, .{ .x = 11.6, .y = 11.7 }, .{ .x = 0.2, .y = 4.4 }, .{ .x = 14.1, .y = 4.6 }, .{ .x = 2.7, .y = 11.9 } },
+        &.{ .{ .x = 0.4, .y = 0.6 }, .{ .x = 45.3, .y = 9.7 }, .{ .x = 30.2, .y = 0.2 }, .{ .x = 3.6, .y = 11.3 }, .{ .x = 41.5, .y = 3.1 }, .{ .x = 12.8, .y = 10.9 } },
+        // Rectangles, one of them narrower than those that Skia draws as such.
+        &.{ .{ .x = 0.3, .y = 0.7 }, .{ .x = 41.6, .y = 0.7 }, .{ .x = 41.6, .y = 5.4 }, .{ .x = 0.3, .y = 5.4 } },
+        &.{ .{ .x = 0.3, .y = 0.7 }, .{ .x = 1.6, .y = 0.7 }, .{ .x = 1.6, .y = 5.4 }, .{ .x = 0.3, .y = 5.4 } },
+    };
+    for (shapes, 0..) |points, i| for ([_]bool{ false, true }) |curved| {
+        errdefer std.debug.print("shape {d}, curved: {}\n", .{ i, curved });
+        var path: aa_path.Path = .{};
+        defer path.deinit(testing.allocator);
+        try path.moveTo(testing.allocator, points[0]);
+        // The same corners, or curves that every second one bends.
+        for (points[1..], 1..) |p, k| {
+            if (!curved) try path.lineTo(testing.allocator, p) else if (k % 2 == 0) try path.quadTo(testing.allocator, points[k - 1], p);
+        }
+        // With pixels on every side that nothing covers.
+        var whole = path.bounds().?;
+        whole = .{ .x0 = whole.x0 - 2, .y0 = whole.y0 - 1, .x1 = whole.x1 + 2, .y1 = whole.y1 + 1 };
+        var columns: [64][2]i32 = undefined;
+        var count: usize = 0;
+        var x0 = whole.x0;
+        while (x0 < whole.x1) : (x0 += 7) for ([_]i32{ 1, 3, 10, 33, 60 }) |width| {
+            columns[count] = .{ x0, @min(x0 + width, whole.x1) };
+            count += 1;
+        };
+        try expectCrops(path, whole, columns[0..count]);
+    };
+}
+
+test "a small part of a very tall shape looks as it does in the whole" {
+    // The one that is not convex crosses itself near -2038, in the second part.
+    const convex = [_]Point{ .{ .x = 0, .y = -3900 }, .{ .x = 20, .y = -3899.5 }, .{ .x = 24, .y = 90 }, .{ .x = 7, .y = 90.5 } };
+    const crossing = [_]Point{ .{ .x = 0, .y = -3900 }, .{ .x = 24, .y = 90 }, .{ .x = 0, .y = 90 }, .{ .x = 21, .y = -3900 } };
+    for ([_][]const Point{ &convex, &crossing }) |points| {
+        var path = try polygon(points);
+        defer path.deinit(testing.allocator);
+        const whole = path.bounds().?;
+        const all = try testing.allocator.alloc(u8, whole.width() * whole.height());
+        defer testing.allocator.free(all);
+        try aa_path.fill(testing.allocator, path, whole, all);
+        var buffer: [24 * 16]u8 = undefined;
+        for ([_]i32{ whole.y0, -2044, -7, whole.y1 - 16 }) |y0| for ([_][2]i32{ .{ 0, 24 }, .{ 5, 9 } }) |column| {
+            try expectCrop(path, whole, all, .{ .x0 = column[0], .y0 = y0, .x1 = column[1], .y1 = y0 + 16 }, &buffer);
+        };
+    }
 }
 
 test "a part of a shape far wider than any area is drawn" {

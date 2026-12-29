@@ -136,3 +136,76 @@ test "a repeated gradient starts again just where a period ends, whatever moves 
     try expectShares("<svg width='24' height='24'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='.5' spreadMethod='repeat' gradientTransform='matrix(2 -1 -1 -2 0 0)'>" ++ stops ++
         "</linearGradient><rect width='24' height='24' fill='url(#g)' transform='matrix(2 1 -1 2 0 0)'/></svg>", null, &.{.{ 2, 6, 0 }});
 }
+
+test "a repeated gradient starts again where a period ends, though its lengths are rounded" {
+    const start = "<svg width='120' height='2'><linearGradient id='g' gradientUnits='userSpaceOnUse' ";
+    const end = "</linearGradient><rect width='120' height='2' fill='url(#g)'/></svg>";
+    // 1.5 is three times five times .1, and 100.5 four times .1 after 100.1.
+    try expectShares(start ++ "x2='.1' gradientTransform='scale(5)' spreadMethod='repeat'>" ++ stops ++ end, null, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 2, 0, 0 }, .{ 23, 0, 0 } });
+    try expectShares(start ++ "x1='100.1' x2='100.2' spreadMethod='repeat'>" ++ stops ++ end, null, &.{ .{ 100, 0, 0 }, .{ 99, 0, 0 } });
+    try expectShares("<svg width='120' height='2'><radialGradient id='g' gradientUnits='userSpaceOnUse' cx='100.1' cy='.5' r='.1' spreadMethod='repeat'>" ++ stops ++
+        "</radialGradient><rect width='120' height='2' fill='url(#g)'/></svg>", null, &.{ .{ 100, 0, 0 }, .{ 99, 0, 0 } });
+
+    // Stops that share an offset have an edge there in the other ways to spread as well.
+    const edges = "<stop stop-color='red'/><stop offset='1' stop-color='red'/><stop offset='1' stop-color='blue'/>";
+    try expectShares(start ++ "x2='.1' gradientTransform='scale(5)' spreadMethod='reflect'>" ++ edges ++ end, null, &.{.{ 1, 0, 1 }});
+    // The end of the gradient lies on the same line across it as 1.5, .5.
+    try expectShares(start ++ "x2='.3' y2='.9'>" ++ edges ++ end, null, &.{ .{ 1, 0, 1 }, .{ 0, 0, 0 } });
+}
+
+test "an offset just beside the edge of a period stays there" {
+    const start = "<svg width='2' height='2'><linearGradient id='g' gradientUnits='userSpaceOnUse' gradientTransform='scale(.5)' ";
+    const end = "</linearGradient><rect width='2' height='2' fill='url(#g)'/></svg>";
+    // The first pixel is at 1.
+    inline for (.{ .{ "1.00000002", 1, 0 }, .{ "1.0000000000001", 1, 0 }, .{ ".99999998", 0, 1 }, .{ ".9999999999999", 0, 1 } }) |case| {
+        try expectShares(start ++ "spreadMethod='repeat' x2='" ++ case[0] ++ "'>" ++ stops ++ end, null, &.{.{ 0, 0, case[1] }});
+        const edges = "<stop stop-color='red'/><stop offset='1' stop-color='red'/><stop offset='1' stop-color='blue'/>";
+        try expectShares(start ++ "x2='" ++ case[0] ++ "'>" ++ edges ++ end, null, &.{.{ 0, 0, case[2] }});
+    }
+}
+
+test "an offset just before the edge of a period stays there far from zero" {
+    // The pixel is a ten-thousand-millionth of a period before the edge, or after it.
+    inline for (.{ .{ "1001.5000000001", 1 }, .{ "1001.4999999999", 0 } }) |case| {
+        try expectShares("<svg width='1002' height='1'><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='1000.5' x2='" ++ case[0] ++ "' spreadMethod='repeat'>" ++ stops ++
+            "</linearGradient><rect width='1002' height='1' fill='url(#g)'/></svg>", null, &.{.{ 1001, 0, case[1] }});
+    }
+}
+
+test "an offset just before stops that share one has the color before them" {
+    const start = "<svg width='1' height='1'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='";
+    const end = "'><stop stop-color='red'/><stop offset='.5' stop-color='red'/><stop offset='.5' stop-color='blue'/><stop offset='1' stop-color='blue'/>" ++
+        "</linearGradient><rect width='1' height='1' fill='url(#g)'/></svg>";
+    try expectShares(start ++ "1.00000002" ++ end, null, &.{.{ 0, 0, 0 }});
+    try expectShares(start ++ "1" ++ end, null, &.{.{ 0, 0, 1 }});
+    try expectShares(start ++ ".99999998" ++ end, null, &.{.{ 0, 0, 1 }});
+}
+
+test "stops that share an offset keep their edge many periods on" {
+    // The pixels are 87.5 and 122.5 periods from the start.
+    const edges = "<stop stop-color='red'/><stop offset='.5' stop-color='red'/><stop offset='.5' stop-color='blue'/><stop offset='1' stop-color='blue'/>";
+    try expectShares("<svg width='130' height='1'><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='100' x2='100.2' spreadMethod='repeat'>" ++ edges ++
+        "</linearGradient><rect width='130' height='1' fill='url(#g)'/></svg>", null, &.{ .{ 117, 0, 1 }, .{ 124, 0, 1 } });
+}
+
+test "a pixel that only just misses a stop has no color outside the two around it" {
+    // The first pixel is at .5, which passes for the second stop but not for the third.
+    var image = try root.renderSvg(gpa, "<svg width='1' height='1'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='1'>" ++
+        "<stop stop-color='#808080'/><stop offset='.5000000000000008' stop-color='#808080'/><stop offset='.500000000000001' stop-color='#fff'/>" ++
+        "</linearGradient><rect width='1' height='1' fill='url(#g)'/></svg>", null, null, .{});
+    defer image.deinit();
+    const c = image.getPixel(0, 0);
+    try std.testing.expectEqual([4]u8{ 128, 128, 128, 255 }, [4]u8{ c.r, c.g, c.b, c.a });
+}
+
+test "a pixel just where stops share an offset has the color after them" {
+    // Few of these offsets are exact in either precision.
+    inline for (.{ .{ ".4", "1.25", 0 }, .{ ".1", "5", 0 }, .{ ".3", "5", 1 }, .{ "35%", "10", 3 }, .{ "70%", "5", 3 }, .{ "95%", "10", 9 } }) |case| {
+        inline for (.{ "pad", "repeat", "reflect" }) |spread| {
+            const start = "<svg width='10' height='2'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='" ++ case[1] ++ "' spreadMethod='" ++ spread ++ "'>";
+            const edge = "<stop stop-color='red'/><stop offset='" ++ case[0] ++ "' stop-color='red'/><stop offset='" ++ case[0] ++ "' stop-color='blue'/>";
+            try expectShares(start ++ edge ++ "</linearGradient><rect width='10' height='2' fill='url(#g)'/></svg>", null, &.{.{ case[2], 0, 1 }});
+            if (case[2] > 0) try expectShares(start ++ edge ++ "</linearGradient><rect width='10' height='2' fill='url(#g)'/></svg>", null, &.{.{ case[2] - 1, 0, 0 }});
+        }
+    }
+}
