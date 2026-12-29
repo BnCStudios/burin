@@ -231,6 +231,77 @@ test "a font without the character x still has lines" {
     try testing.expectEqual(13, (try both.lineMetrics(choice, 16)).?.ascent);
 }
 
+test "a glyph that lay past the budget of faces is found once its face is loaded" {
+    const letters = try synthetic.build(testing.allocator, .{ .family = "Letters", .include_format12 = false });
+    defer testing.allocator.free(letters);
+    const full = try synthetic.build(testing.allocator, .{ .family = "Full" });
+    defer testing.allocator.free(full);
+    for ([_]bool{ false, true }) |loaded_before| {
+        var l: Library = .init(testing.allocator, .{});
+        defer l.deinit();
+        for (0..35) |_| try l.addBytes(letters);
+        try l.addBytes(full);
+        const last: library.Library.Found = .{ .use = .{ .face = 35 }, .glyph = 4 };
+        const choice = try l.select("Letters", 400, false);
+        if (!loaded_before) {
+            // The first face and 32 more are read, and looking again does not read others.
+            for (0..3) |_| {
+                try testing.expectEqual(0, (try l.find(choice, 0x1F600)).?.glyph);
+                try testing.expect(l.faces.items[32].state == .ready);
+                for (l.faces.items[33..]) |face| try testing.expect(face.state == .idle);
+            }
+        }
+        _ = try l.loadedFace(35);
+        for (0..2) |_| try testing.expectEqual(last, (try l.find(choice, 0x1F600)).?);
+        try testing.expect(l.faces.items[34].state == .idle);
+    }
+}
+
+test "text goes on when only a face after many broken ones can be read" {
+    const good = try synthetic.build(testing.allocator, .{});
+    defer testing.allocator.free(good);
+    var files: Files = .{ .good = good };
+    var l: Library = .init(testing.allocator, .{ .loader = .{ .ctx = &files, .load = Files.load } });
+    defer l.deinit();
+    var description: describe.Description = .{};
+    @memcpy(description.names[0].bytes[0..4], "gone");
+    description.names[0].len = 4;
+    for (0..32) |_| try l.addPath("gone", 0, description);
+    try l.addBytes(good);
+    var glyphs = l.shaper(try l.select("gone", 400, false), 16, "\u{4E2D}A");
+    for ([_]u16{ 0, 1 }) |glyph| {
+        const g = try glyphs.next() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(glyph, g.glyph);
+        try testing.expectEqual(32, g.use.face);
+    }
+    try testing.expectEqual(null, try glyphs.next());
+}
+
+test "a comma in a quoted family name does not end it" {
+    var fonts: Fonts = try .init(.{ .families = .{ .monospace = &.{"Code"} } }, &.{
+        .{ .family = "Last" },
+        .{ .family = "Backup" },
+        .{ .family = "Example, Display" },
+        .{ .family = "Code" },
+    });
+    defer fonts.deinit();
+    for ([_]struct { []const u8, u16 }{
+        .{ "'Example, Display', Backup", 2 },
+        .{ " \"example, display\" ,Backup", 2 },
+        .{ "Nowhere, 'Example, Display'", 2 },
+        .{ "'Example, Display", 2 },
+        .{ "Example, Display, Backup", 1 },
+        .{ "'Example', 'Display', 'Backup'", 1 },
+        .{ "\"Bob's, own\", Backup", 1 },
+        .{ "Bob's, Backup", 1 },
+        .{ "'a, monospace, b'", 0 },
+        .{ ", ,'', Backup", 1 },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try testing.expectEqual(c[1], (try fonts.faceOf(c[0], 400, false)).face);
+    }
+}
+
 test "without fonts there are no glyphs" {
     var l: Library = .init(testing.allocator, .{});
     defer l.deinit();
@@ -260,6 +331,50 @@ test "text drawing survives running out of memory at any point" {
     const bytes = try synthetic.build(testing.allocator, .{ .ligature = true, .pair_table = true });
     defer testing.allocator.free(bytes);
     try testing.checkAllAllocationFailures(testing.allocator, drawText, .{bytes});
+}
+
+test "shaping goes on where it was after running out of memory" {
+    const gpa = testing.allocator;
+    const letters = try synthetic.build(gpa, .{ .family = "Letters", .include_format12 = false, .ligature = true, .pair_table = true });
+    defer gpa.free(letters);
+    const full = try synthetic.build(gpa, .{ .family = "Full" });
+    defer gpa.free(full);
+    var wanted: std.ArrayList(@import("shaper.zig").Glyph) = .empty;
+    defer wanted.deinit(gpa);
+    // The first round has the memory it needs, and each other round lacks it once.
+    for (0..1000) |round| {
+        var failing: testing.FailingAllocator = .init(gpa, .{});
+        var l: Library = .init(failing.allocator(), .{ .families = .{ .fallback = &.{"Letters"}, .whole_pixels = true } });
+        defer l.deinit();
+        try l.addBytes(letters);
+        try l.addBytes(full);
+        const choice = try l.select("Nowhere", 400, false);
+        if (round > 0) failing.fail_index = failing.alloc_index + round - 1;
+        var glyphs = l.shaper(choice, 16, "ACAB\u{1F600}CA");
+        var count: usize = 0;
+        while (true) {
+            const next = glyphs.next() catch {
+                failing.fail_index = std.math.maxInt(usize);
+                continue;
+            };
+            const g = next orelse break;
+            errdefer std.debug.print("round {d}, glyph {d}\n", .{ round, count });
+            if (round == 0) try wanted.append(gpa, g) else {
+                try testing.expect(count < wanted.items.len);
+                try testing.expectEqual(wanted.items[count], g);
+            }
+            count += 1;
+        }
+        try testing.expectEqual(wanted.items.len, count);
+        if (round == 0) {
+            // A and C with kerning, a ligature, and a glyph of another font.
+            try testing.expectEqual(6, count);
+            try testing.expect(wanted.items[1].x < wanted.items[0].advance);
+        } else if (!failing.has_induced_failure) {
+            return testing.expect(round > 5);
+        }
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "a damaged font draws something or nothing" {

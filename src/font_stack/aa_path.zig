@@ -147,8 +147,12 @@ pub const Bounds = struct {
     }
 };
 
+/// The widest area that is filled.
+pub const max_width = trapezoid.max_width;
+
 /// Writes the coverage of the path into `pixels`, one byte for each pixel of
-/// `area`, row by row. The area may leave out parts of the path.
+/// `area`, row by row. The area may leave out parts of the path. One wider than
+/// `max_width` stays blank.
 pub fn fill(allocator: std.mem.Allocator, path: Path, area: Bounds, pixels: []u8) error{OutOfMemory}!void {
     return fillMarking(allocator, path, area, pixels, &.{});
 }
@@ -160,7 +164,7 @@ pub fn fillMarking(allocator: std.mem.Allocator, path: Path, area: Bounds, pixel
     @memset(pairs, false);
     std.debug.assert(pixels.len == @as(usize, area.width()) * area.height());
     @memset(pixels, 0);
-    if (area.width() > trapezoid.max_width) return;
+    if (area.width() > max_width) return;
     const masked = area.width() <= 32 and std.mem.alignForward(u32, area.width(), 4) * area.height() <= 1024;
     if (masked and area.width() >= 3) if (path.rect()) |r| return fillRect(r, area, pixels);
 

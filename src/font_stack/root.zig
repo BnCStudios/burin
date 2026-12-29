@@ -1,15 +1,21 @@
 //! Text from TrueType fonts as desktop browsers draw it: font selection by CSS family, weight and
-//! slant, shaping with ligatures and kerning, the levels of the Unicode Bidirectional Algorithm,
+//! slant, ligatures and kerning, the levels of the Unicode Bidirectional Algorithm,
 //! the font's own instructions or an automatic hinter, and exact coverage masks. It imports only
 //! `std`, allocates only from the allocator it is given and, but for `InstalledFonts`, makes no
 //! system calls. Any bytes may be given as a font: what cannot be read draws nothing or is an error.
+//!
+//! Shaping takes the ligatures (`liga`) and the kerning (`kern`) that a font has for Latin or by
+//! default, and nothing else: letters are not joined, reordered or replaced by their context, and
+//! marks are not moved to their letters. So Arabic, the scripts of India and others like them come
+//! out as separate letters.
 //!
 //! Start with `Library`: `addBytes`, `select`, then `shaper` for placed glyphs and `mask` for their
 //! coverage. `InstalledFonts` is a library of the fonts of this machine.
 //!
 //! Which text module to use:
-//! - `font_stack`: text in any script that a font covers, at the size and the look of a browser. It
-//!   needs an allocator and gives masks of bytes; the caller blends them.
+//! - `font_stack`: text at the size and the look of a browser, for scripts whose letters stand one
+//!   after another, such as Latin, Greek, Cyrillic, Hebrew and Chinese. It needs an allocator and
+//!   gives masks of bytes; the caller blends them.
 //! - `burin.ttf`: the letters of a user interface without allocations: ASCII and some punctuation of
 //!   one face, unhinted, also as curves for the GPU.
 //! - `burin.vector_font`: a few symbols from outlines written in code.

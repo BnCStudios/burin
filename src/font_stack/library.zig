@@ -21,7 +21,7 @@ const max_families = 8;
 const max_remembered = 4096;
 const max_remembered_list = 256;
 const max_loaded_bytes = 512 << 20;
-/// How many faces are searched for a character that the chosen ones lack.
+/// How many faces are read to search for a character that the chosen ones lack.
 const max_fallback_loads = 32;
 const max_fallback_entries = 8192;
 const max_widths = 4096;
@@ -168,6 +168,25 @@ pub const Use = struct {
     whole: bool = false,
 };
 
+/// The names of a CSS family list. Escapes are not decoded.
+const Names = struct {
+    rest: []const u8,
+
+    const space = " \t\r\n\x0c";
+
+    fn next(self: *Names) ?struct { text: []const u8, quoted: bool } {
+        const list = std.mem.trimStart(u8, self.rest, space ++ ",");
+        if (list.len == 0) return null;
+        const quoted = list[0] == '"' or list[0] == '\'';
+        const start = @intFromBool(quoted);
+        // A quote that is not closed ends with the list.
+        const end = std.mem.findScalarPos(u8, list, start, if (quoted) list[0] else ',') orelse list.len;
+        const comma = std.mem.findScalarPos(u8, list, end, ',') orelse list.len;
+        self.rest = list[comma..];
+        return .{ .text = std.mem.trim(u8, list[start..end], space), .quoted = quoted };
+    }
+};
+
 const Choice = struct {
     weight: u16,
     italic: bool,
@@ -198,7 +217,9 @@ pub const Library = struct {
     selected: std.StringHashMapUnmanaged(u32) = .empty,
     paths: std.heap.ArenaAllocator.State = .{},
     loaded_bytes: usize = 0,
-    fallbacks: std.AutoHashMapUnmanaged(FallbackKey, ?Found) = .empty,
+    fallbacks: std.AutoHashMapUnmanaged(FallbackKey, Fallback) = .empty,
+    /// How many faces were read.
+    ready_faces: usize = 0,
     glyphs: cache.GlyphCache = .{ .max_entries = 8192, .max_bytes = 16 << 20 },
     /// The last mask that was too large to keep.
     large: glyph_mod.Mask = .{},
@@ -216,6 +237,13 @@ pub const Library = struct {
     const FallbackKey = struct { choice: u32, character: u21 };
 
     pub const Found = struct { use: Use, glyph: u16 };
+
+    const Fallback = struct {
+        found: ?Found,
+        /// `ready_faces` after a search that left out faces that were not read.
+        /// It is worth another look once there are more.
+        left_out_at: ?usize = null,
+    };
 
     pub fn init(allocator: std.mem.Allocator, options: Options) Library {
         return .{
@@ -305,12 +333,10 @@ pub const Library = struct {
 
     fn choose(self: *Library, list: []const u8, weight: u16, italic: bool) error{OutOfMemory}!u32 {
         var c: Choice = .{ .weight = weight, .italic = italic };
-        var names = std.mem.tokenizeScalar(u8, list, ',');
-        while (names.next()) |raw| {
-            const name = std.mem.trim(u8, raw, " \t\r\n\x0c\"'");
-            const quoted = std.mem.findAny(u8, raw, "\"'") != null;
-            const generic = if (quoted) null else self.families.generic(name);
-            for (generic orelse &.{name}) |family| {
+        var names: Names = .{ .rest = list };
+        while (names.next()) |name| {
+            const generic = if (name.quoted) null else self.families.generic(name.text);
+            for (generic orelse &.{name.text}) |family| {
                 c.add(self.match(family, weight, italic) orelse continue);
                 break;
             }
@@ -418,6 +444,7 @@ pub const Library = struct {
         if (font.?.lookupTable("post".*)) |post| loaded.fixed_pitch = (ttf.readU32(post, 12) catch 0) != 0;
         if (owned != null) self.loaded_bytes += bytes.len;
         face.state = .{ .ready = loaded };
+        self.ready_faces += 1;
         return loaded;
     }
 
@@ -444,7 +471,8 @@ pub const Library = struct {
     }
 
     fn anyFace(self: *Library) error{OutOfMemory}!?Use {
-        for (0..@min(self.faces.items.len, max_fallback_loads)) |i| {
+        for (self.faces.items, 0..) |*face, i| {
+            if (i >= max_fallback_loads and face.state != .ready) continue;
             if (try self.loadedFace(@intCast(i)) != null) return .{ .face = @intCast(i) };
         }
         return null;
@@ -452,9 +480,12 @@ pub const Library = struct {
 
     fn findElsewhere(self: *Library, choice: u32, character: u21) error{OutOfMemory}!?Found {
         const key: FallbackKey = .{ .choice = choice, .character = character };
-        if (self.fallbacks.get(key)) |known| return known;
+        const known = self.fallbacks.get(key);
+        if (known) |k| if (k.left_out_at == null or k.left_out_at.? == self.ready_faces) return k.found;
         const c = self.choices.items[choice];
-        var loads: u32 = 0;
+        // One character reads no more faces than this, however often it is looked up.
+        var loads: u32 = if (known == null) 0 else max_fallback_loads;
+        var left_out = false;
         const found: ?Found = blk: {
             // Upright faces of normal weight come first, even for bold text.
             const wanted: Use = .{ .face = 0, .bold = c.weight >= 600, .oblique = c.italic, .whole = self.families.whole_pixels };
@@ -464,13 +495,16 @@ pub const Library = struct {
             }
             for ([_]bool{ true, false }) |plain| for (self.faces.items, 0..) |*face, i| {
                 if (plain != face.description.isPlain()) continue;
-                if (loads >= max_fallback_loads) break;
+                if (face.state == .idle and loads >= max_fallback_loads) {
+                    left_out = true;
+                    continue;
+                }
                 if (try self.glyphIn(@intCast(i), wanted, character, &loads)) |found| break :blk found;
             };
             break :blk null;
         };
         if (self.fallbacks.count() >= max_fallback_entries) self.fallbacks.clearRetainingCapacity();
-        try self.fallbacks.put(self.allocator, key, found);
+        try self.fallbacks.put(self.allocator, key, .{ .found = found, .left_out_at = if (found == null and left_out) self.ready_faces else null });
         return found;
     }
 

@@ -71,14 +71,12 @@ pub const Shaper = struct {
                 item.end = self.ahead[taken - 1].end;
             }
         }
-        std.mem.copyForwards(Item, self.ahead[0 .. self.ahead_count - taken], self.ahead[taken..self.ahead_count]);
-        self.ahead_count -= taken;
-
+        var x = self.x;
         const units_per_em: f32 = @floatFromInt(loaded.font.head.units_per_em);
         if (item.kind == .letter) {
             if (self.previous) |before| if (before.kind == .letter and std.meta.eql(before.found.use, item.found.use)) {
                 const closer = @as(f32, @floatFromInt(loaded.kern(before.found.glyph, item.found.glyph))) * self.size / units_per_em;
-                self.x += if (item.found.use.whole) @round(closer) else closer;
+                x += if (item.found.use.whole) @round(closer) else closer;
             };
         }
         const advance = switch (item.kind) {
@@ -89,14 +87,17 @@ pub const Shaper = struct {
         const glyph: Glyph = .{
             .use = item.found.use,
             .glyph = item.found.glyph,
-            .x = self.x,
+            .x = x,
             .advance = advance,
             .start = item.start,
             .end = item.end,
             .visible = item.kind == .letter or item.kind == .mark,
             .joined = item.kind == .mark or item.kind == .invisible,
         };
-        self.x += advance;
+        // Nothing fails from here on, so a call that ran out of memory can be made again.
+        std.mem.copyForwards(Item, self.ahead[0 .. self.ahead_count - taken], self.ahead[taken..self.ahead_count]);
+        self.ahead_count -= taken;
+        self.x = x + advance;
         // A mark or an invisible character does not come between two letters.
         if (item.kind == .letter or item.kind == .tab) self.previous = item;
         return glyph;
@@ -113,6 +114,7 @@ pub const Shaper = struct {
     fn fill(self: *Shaper, count: usize) error{OutOfMemory}!bool {
         while (self.ahead_count < count and self.at < self.text.len) {
             const start = self.at;
+            errdefer self.at = start;
             const character = self.decode();
             const kind: Kind = if (character == '\t') .tab else if (isInvisible(character)) .invisible else if (isMark(character)) .mark else .letter;
             const shown: u21 = if (kind == .tab or kind == .invisible) ' ' else if (self.rtl) bidi_tables.mirrored(character) else character;

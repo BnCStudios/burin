@@ -115,6 +115,8 @@ pub fn rasterize(
     };
     path.translate(@as(f32, @floatFromInt(options.offset)) / 4, 0);
     const area = path.bounds() orelse return .{};
+    // `aa_path.fill` would leave it blank.
+    if (area.width() > aa_path.max_width) return .{};
     const pixels = try allocator.alloc(u8, @as(usize, area.width()) * area.height());
     errdefer allocator.free(pixels);
     try aa_path.fill(allocator, path, area, pixels);

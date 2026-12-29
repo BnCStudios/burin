@@ -167,6 +167,20 @@ test "glyph sizes without sense draw nothing" {
     }
 }
 
+test "a glyph that is too wide to draw has no mask" {
+    // At 1000 pixels a unit is a pixel. The widest row that can be drawn has 4004.
+    for ([_]struct { i16, u32 }{ .{ 2002, 4004 }, .{ 2003, 0 }, .{ 2500, 0 } }) |c| {
+        const outline = [_]synthetic.Point{ .{ .x = -c[0], .y = 0 }, .{ .x = -c[0], .y = 100 }, .{ .x = c[0], .y = 100 }, .{ .x = c[0], .y = 0 } };
+        const bytes = try synthetic.build(testing.allocator, .{ .outline = &outline });
+        defer testing.allocator.free(bytes);
+        var mask = try glyph_mod.rasterize(testing.allocator, try .parse(bytes), 1, .none, .{ .size = 1000 });
+        defer mask.deinit(testing.allocator);
+        try testing.expectEqual(c[1], mask.width);
+        try testing.expectEqual(c[1] * 100, mask.pixels.len);
+        for (mask.pixels) |v| try testing.expectEqual(255, v);
+    }
+}
+
 test "shapes that overlap are filled once and a hole stays open" {
     var path: aa_path.Path = .{};
     defer path.deinit(testing.allocator);
