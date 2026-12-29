@@ -25,7 +25,7 @@ pub const Rank = enum {
 };
 
 /// Whether the interval goes too far to either side of the median.
-fn isNoisy(median: f64, interval: stats.Summary.Interval) bool {
+pub fn isNoisy(median: f64, interval: stats.Summary.Interval) bool {
     return @max(median - interval.low, interval.high - median) > max_uncertainty * median;
 }
 

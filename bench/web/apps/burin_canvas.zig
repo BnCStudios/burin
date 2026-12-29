@@ -15,11 +15,12 @@ const Allocator = std.mem.Allocator;
 
 const header_height = 150;
 const row_height = 37;
+const scrollbar_width = 8;
 const text_size = 14;
 const button_names = [_][]const u8{ "Create 1,000 rows", "Create 10,000 rows", "Append 1,000 rows", "Update every 10th row", "Clear", "Swap Rows" };
 const Button = enum(u32) { run = 1, runlots, add, update, clear, swaprows };
 
-const Row = struct { key: u32, label: labels.Label };
+const Row = struct { key: u32, label: labels.Text };
 const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
 
 /// Ids to hit: a button, or for each row its label and its cross.
@@ -63,12 +64,14 @@ pub const App = struct {
         return .{ .x = width * 0.42, .y = self.rowTop(index), .w = 40, .h = row_height };
     }
 
-    /// Where to click for a button, or for the label or the cross of the row at `index`.
+    /// Where to click for a button, or for the label or the cross of the row at `index`. Kind 3 is
+    /// the part of the page that has rows, without the scrollbar.
     pub fn target(self: *const App, kind: u32, index: u32) ?Rect {
         const rect = switch (kind) {
             0 => self.buttonRect(std.enums.fromInt(Button, index) orelse return null),
             1 => if (index < self.rows.items.len) self.labelRect(index) else return null,
             2 => if (index < self.rows.items.len) self.removeRect(index) else return null,
+            3 => Rect{ .x = 0, .y = header_height, .w = @as(f32, @floatFromInt(self.bridge.width)) - scrollbar_width, .h = self.listHeight() },
             else => return null,
         };
         return if (rect.y + rect.h <= @as(f32, @floatFromInt(self.bridge.height))) rect else null;
@@ -78,19 +81,19 @@ pub const App = struct {
         if (id < 16) {
             switch (std.enums.fromInt(Button, id) orelse return) {
                 .run => {
-                    self.rows.clearRetainingCapacity();
+                    self.clear(gpa);
                     try self.append(gpa, 1000);
                 },
                 .runlots => {
-                    self.rows.clearRetainingCapacity();
+                    self.clear(gpa);
                     try self.append(gpa, 10_000);
                 },
                 .add => try self.append(gpa, 1000),
                 .update => {
                     var i: usize = 0;
-                    while (i < self.rows.items.len) : (i += 10) self.rows.items[i].label.updates += 1;
+                    while (i < self.rows.items.len) : (i += 10) try self.rows.items[i].label.update(gpa);
                 },
-                .clear => self.rows.clearRetainingCapacity(),
+                .clear => self.clear(gpa),
                 .swaprows => if (self.rows.items.len > 998) std.mem.swap(Row, &self.rows.items[1], &self.rows.items[998]),
             }
         } else {
@@ -98,16 +101,26 @@ pub const App = struct {
             const place = for (self.rows.items, 0..) |row, i| {
                 if (row.key == key) break i;
             } else return;
-            if (id % 2 == 0) self.selected = key else _ = self.rows.orderedRemove(place);
+            if (id % 2 == 0) {
+                self.selected = key;
+            } else {
+                var row = self.rows.orderedRemove(place);
+                row.label.deinit(gpa);
+            }
         }
         self.list.item_count = @intCast(self.rows.items.len);
         self.list.scrollBy(0, self.listHeight());
     }
 
+    fn clear(self: *App, gpa: Allocator) void {
+        for (self.rows.items) |*row| row.label.deinit(gpa);
+        self.rows.clearRetainingCapacity();
+    }
+
     fn append(self: *App, gpa: Allocator, count: u32) Allocator.Error!void {
         try self.rows.ensureUnusedCapacity(gpa, count);
         for (0..count) |_| {
-            self.rows.appendAssumeCapacity(.{ .key = self.next_key, .label = .draw(&self.random) });
+            self.rows.appendAssumeCapacity(.{ .key = self.next_key, .label = try .draw(gpa, &self.random, variant) });
             self.next_key += 1;
         }
     }
@@ -120,7 +133,7 @@ pub const App = struct {
         var ui = self.bridge.beginFrame(theme, atlas);
         try ui.rect(0, 0, width, height, theme.bg, none, 0, 0);
 
-        var buf: [labels.max_len]u8 = undefined;
+        var buf: [16]u8 = undefined;
         ui.pushClip(.{ 0, header_height, width, self.listHeight() });
         var index: u32 = self.list.indexAtY(self.list.scroll_y) orelse 0;
         while (index < self.rows.items.len) : (index += 1) {
@@ -133,7 +146,7 @@ pub const App = struct {
             try ui.emitText(std.fmt.bufPrint(&buf, "{d}", .{row.key}) catch unreachable, 20, text_y, text_size, theme.text_primary, null);
             const label = self.labelRect(index);
             try ui.rectId(label.x, label.y, label.w, label.h, none, none, 0, 0, labelNode(row.key));
-            try ui.textBox(label.x, text_y, label.w, text_size + 2, row.label.write(variant, &buf), text_size, theme.accent, .ellipsis, 0);
+            try ui.textBox(label.x, text_y, label.w, text_size + 2, row.label.bytes, text_size, theme.accent, .ellipsis, 0);
             const cross = self.removeRect(index);
             try ui.rectId(cross.x, cross.y, cross.w, cross.h, none, none, 0, 0, removeNode(row.key));
             try ui.emitText("x", cross.x + 16, text_y, text_size, theme.text_muted, null);
@@ -143,7 +156,7 @@ pub const App = struct {
         if (total > self.listHeight()) {
             const shown = self.listHeight() / total;
             const at: f32 = @floatCast(self.list.scroll_y);
-            try ui.rect(width - 8, header_height + at * shown, 6, @max(12, self.listHeight() * shown), theme.control_off, none, 0, 3);
+            try ui.rect(width - scrollbar_width, header_height + at * shown, 6, @max(12, self.listHeight() * shown), theme.control_off, none, 0, 3);
         }
         ui.popClip();
 
@@ -167,7 +180,7 @@ const exports = struct {
     var described: burin.wasm_bridge.AtlasTextureDescriptor = undefined;
     var frames: u32 = 0;
     var rect: [4]f32 = undefined;
-    var label: [labels.max_len]u8 = undefined;
+    var label: []const u8 = "";
 
     fn init(width: u32, height: u32) callconv(.c) i32 {
         atlas.initInPlace();
@@ -221,10 +234,11 @@ const exports = struct {
         return app.selected;
     }
     fn benchLabel(index: u32) callconv(.c) u32 {
-        return @intCast(app.rows.items[index].label.write(variant, &label).len);
+        label = app.rows.items[index].label.bytes;
+        return @intCast(label.len);
     }
     fn benchLabelPtr() callconv(.c) [*]const u8 {
-        return &label;
+        return label.ptr;
     }
     fn benchTarget(kind: u32, index: u32) callconv(.c) ?*const [4]f32 {
         const found = app.target(kind, index) orelse return null;

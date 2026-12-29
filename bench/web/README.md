@@ -33,15 +33,23 @@ Zig fetches the rest, at the versions and hashes in `build.zig.zon`: Chrome for 
 
 `src/driver.zig` runs them in the browser through [loupe](https://github.com/William-BnCRocks/loupe).
 
-1. Each operation runs once without a clock. The driver compares the id, label and selection of every row with a model, and checks that rows kept their elements. A target that fails gets no time for that operation.
-2. The operations are timed from the input to the end of the commit, with upstream's warmup, CPU slowdown and rules for reading the trace. The targets take turns, in an order that changes each round.
-3. Transfer size, memory and start follow.
+1. Each operation runs once without a clock. The driver compares the id, label and selection of every row with a model, and checks that rows kept their elements. For the canvas it also looks at the rows in view in screenshots, apart from the header and the scrollbar. A target that fails gets no time for that operation.
+2. The operations are timed from the input to the end of the commit, with upstream's warmup, CPU slowdown and rules for reading the trace. The targets take turns, in an order that changes each round. A sample is taken again if the page still worked after its last commit.
+3. File sizes and memory follow, one target after the other. For the start the targets take turns again.
 
-Each median comes with a 95% interval. A cell whose interval is wider than 10% to either side is marked as too noisy instead of getting a ratio. The scorecard also records the load of the machine during the run.
+Each median comes with a 95% interval. A cell whose interval is wider than 10% to either side is marked as too noisy instead of getting a ratio, and so is one that never settled. Either also withholds the mean of its target. The scorecard also records the load of the machine during the run.
 
-The memory gate was fixed before the first measurement. Creating and clearing 10,000 rows may leave at most 1 MiB in the page heap, and at most 1 MiB in WebAssembly memory, over the idle page.
+Only targets that do the same work are compared by ratios and a mean, and each kind of work has a table of its own:
 
-The scorecard lists every difference from upstream, and what is particular about a target. The canvas target in particular is **not the same work**: it has no elements and draws only the rows in view.
+- **Keyed HTML table**: Vanilla JS, SolidJS, Svelte, Dioxus and blood-web.
+- **Other elements**: Burin DOM patches. Its rows are not a table, and the app writes each patch by hand instead of comparing lists.
+- **Canvas**: Burin canvas. It has no elements and draws only the rows in view.
+
+The memory gate was fixed before the first measurement. Creating and clearing 10,000 rows may leave at most 1 MiB in the page heap over the idle page. WebAssembly memory cannot shrink, so the scorecard has its peak growth and does not judge it.
+
+All targets show the same labels. Vanilla JS, SolidJS, Svelte and Dioxus call `Math.random`, which the driver replaces by a seeded generator. blood-web and the Burin apps never call it and have that generator in their WebAssembly.
+
+The scorecard lists the known differences from upstream, and what is particular about a target. It leaves out the name of the machine unless `--host-name` asks for it.
 
 What needs no browser is in `src/core.zig`. `zig build test` in the root runs its tests.
 

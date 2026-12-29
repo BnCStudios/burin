@@ -26,6 +26,7 @@ const usage =
     \\                      zig-out/results; the audit refuses them elsewhere in the repository)
     \\  --commit SHA        Burin's commit for the scorecard (default: asks git)
     \\  --note TEXT         something to know about the machine
+    \\  --host-name         put the name of the machine in the scorecard
     \\
 ;
 
@@ -54,6 +55,7 @@ const Options = struct {
     samples: usize = 15,
     smoke: bool = false,
     @"no-ops": bool = false,
+    @"host-name": bool = false,
     help: bool = false,
 
     fn parse(args: []const []const u8) !Options {
@@ -94,6 +96,7 @@ const Entry = struct {
     totals: std.ArrayList(f64) = .empty,
     scripts: std.ArrayList(f64) = .empty,
     unsettled: usize = 0,
+    resettled: usize = 0,
     retaken: usize = 0,
 
     fn fail(self: *Entry, status: scorecard.Status, detail: []const u8) void {
@@ -210,7 +213,10 @@ const Runner = struct {
         const before = if (has_dom) blk: {
             _ = try self.value(&page, scratch, usize, "__bench.stash()");
             break :blk null;
-        } else try self.picture(&page, scratch);
+        } else try self.view(&page, scratch, &model);
+        if (before) |*seen| if (core.canvas.check(&seen.picture, seen.list, seen.rows)) |found| {
+            return entry.fail(.failed_check, try std.fmt.allocPrint(self.arena, "in the picture before the operation, {f}", .{found}));
+        };
         const all_elements = "document.querySelectorAll('*').length";
         const elements_before = try self.value(&page, scratch, f64, all_elements);
         try self.act(&page, scratch, &model, entry.op.timed());
@@ -219,12 +225,23 @@ const Runner = struct {
             const identity = try self.value(&page, scratch, core.model.Identity, "__bench.identity()");
             if (!identity.isKeyed()) return entry.fail(.failed_check, try std.fmt.allocPrint(self.arena, "not keyed: {d} rows kept their element, {d} got another one, and {d} new rows took over an old one", .{ identity.kept, identity.remade, identity.recycled }));
         } else {
-            const after = try self.picture(&page, scratch);
-            const changed = differences(before.?, after);
-            self.say("    {d} pixels changed", .{changed});
+            const after = try self.view(&page, scratch, &model);
+            const changed = differences(before.?.picture, after.picture);
+            self.say("    {d} pixels changed, with {d} rows in view", .{ changed, after.list.labels.len });
             if (changed == 0) return entry.fail(.failed_check, "no pixel of the canvas changed");
+            const found = core.canvas.check(&after.picture, after.list, after.rows) orelse
+                core.canvas.compare(&before.?.picture, &after.picture, before.?.list, after.list, before.?.rows, after.rows);
+            if (found) |fault_seen| return entry.fail(.failed_check, try std.fmt.allocPrint(self.arena, "in the picture, {f}", .{fault_seen}));
         }
         if (entry.op == .create_1k and entry.variant == .ascii) elements.* = (try self.value(&page, scratch, f64, all_elements) - elements_before) / 1000;
+    }
+
+    /// What a canvas shows, and what it should.
+    const View = struct { picture: loupe.png.Picture, list: core.canvas.List, rows: []const core.canvas.Shown };
+
+    fn view(self: *Runner, page: *Page, scratch: Allocator, model: *const Model) !View {
+        const taken = try self.picture(page, scratch);
+        return .{ .picture = taken, .list = try self.value(page, scratch, core.canvas.List, "__bench.list()"), .rows = try core.canvas.Shown.of(scratch, model) };
     }
 
     fn picture(self: *Runner, page: *Page, scratch: Allocator) !loupe.png.Picture {
@@ -236,7 +253,8 @@ const Runner = struct {
         return (try loupe.png.Picture.read(scratch, png)) orelse error.BadPicture;
     }
 
-    fn sample(self: *Runner, entry: *Entry) !void {
+    /// `patience` is how often to wait for the page after the action.
+    fn sample(self: *Runner, entry: *Entry, patience: usize) !?core.trace.Timing {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
@@ -251,37 +269,42 @@ const Runner = struct {
         var tracer: Tracer = .{ .gpa = scratch };
         try page.addObserver(.{ .context = &tracer, .onEvent = Tracer.onEvent });
         defer page.removeObserver(&tracer);
+        try self.record(&page, scratch, entry, &tracer, at, patience);
+        if (!tracer.is_whole) return error.TraceIncomplete;
+
+        try model.apply(self.gpa, action);
+        if (try self.fault(&page, scratch, &model)) |text| {
+            entry.fail(.failed_check, try std.fmt.allocPrint(self.arena, "in sample {d}, {s}", .{ entry.totals.items.len + 1, text }));
+            return null;
+        }
+        return try core.trace.measure(tracer.events.items, if (entry.target.layout == null) .next_frame else .until_quiet);
+    }
+
+    /// Clicks and traces what comes of it, on a processor made slower for that.
+    fn record(self: *Runner, page: *Page, scratch: Allocator, entry: *const Entry, tracer: *Tracer, at: [2]f64, patience: usize) !void {
         const slowdown = entry.op.slowdown();
         if (slowdown > 1) _ = try page.call(scratch, "Emulation.setCPUThrottlingRate", .{ .rate = slowdown });
+        defer if (slowdown > 1) if (page.call(scratch, "Emulation.setCPUThrottlingRate", .{ .rate = 1 })) |_| {} else |err| {
+            self.say("    the processor of {s} stays slow: {t}", .{ entry.target.id, err });
+        };
         _ = try page.call(scratch, "Tracing.start", .{
             .transferMode = "ReportEvents",
             .traceConfig = .{ .includedCategories = trace_categories, .excludedCategories = [_][]const u8{"*"} },
         });
         // Tracing belongs to the whole browser. Left on, it would fail every sample after this one.
-        errdefer stopTracing(&page, scratch, &tracer) catch {};
-        try self.rest(&page, 50);
-        _ = try self.value(&page, scratch, ?bool, "(window.gc({ type: 'major', execution: 'sync', flavor: 'last-resort' }), null)");
+        errdefer stopTracing(page, scratch, tracer) catch {};
+        try self.rest(page, 50);
+        _ = try self.value(page, scratch, ?bool, "(window.gc({ type: 'major', execution: 'sync', flavor: 'last-resort' }), null)");
         try page.clickPoint(at[0], at[1]);
         // The page answers only between its tasks, so each answer means that a frame that had
         // begun is committed. This runs no function in the page, which the timing would notice.
-        for (0..3) |_| {
-            try self.rest(&page, 50);
-            _ = try self.value(&page, scratch, i64, "0");
+        for (0..patience) |_| {
+            try self.rest(page, 50);
+            _ = try self.value(page, scratch, i64, "0");
         }
         // A page that always draws can be further behind than that, waiting for the GPU process.
-        if (entry.target.layout == null) _ = try self.value(&page, scratch, ?bool, two_frames);
-        try stopTracing(&page, scratch, &tracer);
-        if (!tracer.is_whole) return error.TraceIncomplete;
-        if (slowdown > 1) _ = try page.call(scratch, "Emulation.setCPUThrottlingRate", .{ .rate = 1 });
-
-        try model.apply(self.gpa, action);
-        if (try self.fault(&page, scratch, &model)) |text| {
-            return entry.fail(.failed_check, try std.fmt.allocPrint(self.arena, "in sample {d}, {s}", .{ entry.totals.items.len + 1, text }));
-        }
-        const timing = try core.trace.measure(tracer.events.items, if (entry.target.layout == null) .next_frame else .until_quiet);
-        try entry.totals.append(self.arena, timing.total);
-        try entry.scripts.append(self.arena, timing.script);
-        entry.unsettled += @intFromBool(!timing.is_settled);
+        if (entry.target.layout == null) _ = try self.value(page, scratch, ?bool, two_frames);
+        try stopTracing(page, scratch, tracer);
     }
 
     fn stopTracing(page: *Page, scratch: Allocator, tracer: *Tracer) !void {
@@ -290,18 +313,29 @@ const Runner = struct {
         while (!tracer.is_done) if (!try page.pump(page.timeout_ms)) return error.TraceLost;
     }
 
-    /// One sample, again if the browser lost a part of the trace.
-    fn sampleWhole(self: *Runner, entry: *Entry) void {
+    /// One sample, again if the browser lost a part of the trace or the page was not done. After
+    /// the last attempt a sample of a page that is still not done stays, and says so.
+    fn sampleWhole(self: *Runner, entry: *Entry) !void {
         const attempts = 3;
+        const number = entry.totals.items.len + 1;
         for (1..attempts + 1) |attempt| {
-            return self.sample(entry) catch |err| {
+            const timing = self.sample(entry, 3 * attempt) catch |err| {
                 if (err == error.TraceIncomplete and attempt < attempts) {
                     entry.retaken += 1;
-                    self.say("  {t} {s}: the trace of sample {d} is incomplete, again", .{ entry.op, entry.target.id, entry.totals.items.len + 1 });
+                    self.say("  {t} {s}: the trace of sample {d} is incomplete, again", .{ entry.op, entry.target.id, number });
                     continue;
                 }
-                return entry.fail(.not_measured, std.fmt.allocPrint(self.arena, "sample {d} stopped with {t}", .{ entry.totals.items.len + 1, err }) catch "out of memory");
-            };
+                return entry.fail(.not_measured, try std.fmt.allocPrint(self.arena, "sample {d} stopped with {t}", .{ number, err }));
+            } orelse return;
+            if (!timing.is_settled and attempt < attempts) {
+                entry.resettled += 1;
+                self.say("  {t} {s}: the page still worked after the last commit of sample {d}, again", .{ entry.op, entry.target.id, number });
+                continue;
+            }
+            try entry.totals.append(self.arena, timing.total);
+            try entry.scripts.append(self.arena, timing.script);
+            entry.unsettled += @intFromBool(!timing.is_settled);
+            return;
         }
     }
 
@@ -377,32 +411,60 @@ const Runner = struct {
         };
     }
 
-    fn startup(self: *Runner, target: *const Target, samples: usize) !scorecard.Startup {
-        var ready: std.ArrayList(f64) = .empty;
-        var painted: std.ArrayList(f64) = .empty;
-        for (0..samples) |_| {
-            var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
-            defer scratch_state.deinit();
-            const scratch = scratch_state.allocator();
-            var page = try self.browser.openPage();
-            defer page.deinit();
-            try page.setViewport(viewport[0], viewport[1], pixel_ratio);
-            _ = try page.call(scratch, "Page.addScriptToEvaluateOnNewDocument", .{
-                .source = try std.mem.concat(scratch, u8, &.{ try core.page.script(scratch, target), "\n__bench.readyAt = __bench.whenReady();" }),
-            });
-            try page.navigate(try self.server.url(scratch, try std.fmt.allocPrint(scratch, "/{s}-ascii/index.html", .{target.id})));
-            try ready.append(self.arena, try self.value(&page, scratch, f64, "__bench.readyAt"));
-            try self.rest(&page, 100);
-            if (try self.value(&page, scratch, ?f64, "performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null")) |at| try painted.append(self.arena, at);
-        }
-        return .{
-            .ready = .of(ready.items),
-            .first_contentful_paint = if (painted.items.len == samples) .of(painted.items) else null,
-            .detail = if (painted.items.len == samples) "" else "Chromium reported no first contentful paint",
-        };
+    const Loads = struct {
+        ready: std.ArrayList(f64) = .empty,
+        painted: std.ArrayList(f64) = .empty,
+        failure: ?anyerror = null,
+    };
+
+    /// Loads the page of one target once.
+    fn load(self: *Runner, target: *const Target, loads: *Loads) !void {
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        var page = try self.browser.openPage();
+        defer page.deinit();
+        try page.setViewport(viewport[0], viewport[1], pixel_ratio);
+        _ = try page.call(scratch, "Page.addScriptToEvaluateOnNewDocument", .{
+            .source = try std.mem.concat(scratch, u8, &.{ try core.page.script(scratch, target), "\n__bench.readyAt = __bench.whenReady();" }),
+        });
+        try page.navigate(try self.server.url(scratch, try std.fmt.allocPrint(scratch, "/{s}-ascii/index.html", .{target.id})));
+        try loads.ready.append(self.arena, try self.value(&page, scratch, f64, "__bench.readyAt"));
+        try self.rest(&page, 100);
+        if (try self.value(&page, scratch, ?f64, "performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null")) |at| try loads.painted.append(self.arena, at);
     }
 
-    /// Everything that a first visit asks for.
+    /// Every target once in each round, in the order that the timed operations have.
+    fn startups(self: *Runner, chosen: []const *const Target, order: []usize, samples: usize) ![]const scorecard.Startup {
+        const all = try self.arena.alloc(Loads, chosen.len);
+        @memset(all, .{});
+        for (0..samples) |round| {
+            core.plan.turns(order, round);
+            for (order) |index| {
+                const loads = &all[index];
+                if (loads.failure == null) self.load(chosen[index], loads) catch |err| {
+                    loads.failure = err;
+                };
+            }
+        }
+        const out = try self.arena.alloc(scorecard.Startup, chosen.len);
+        for (out, all) |*startup, *loads| {
+            if (loads.failure) |err| {
+                startup.* = .{ .detail = try std.fmt.allocPrint(self.arena, "it stopped with {t}", .{err}) };
+                continue;
+            }
+            const is_painted = loads.painted.items.len == samples;
+            startup.* = .{
+                .ready = .of(loads.ready.items),
+                .first_contentful_paint = if (is_painted) .of(loads.painted.items) else null,
+                .detail = if (is_painted) "" else "Chromium reported no first contentful paint",
+            };
+        }
+        return out;
+    }
+
+    /// The files that a first visit asks for, each once and as staged. This is not a measurement
+    /// of the network, which has headers and may send a file twice.
     fn size(self: *Runner, target: *const Target) !scorecard.Size {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
@@ -506,11 +568,11 @@ fn procValue(text: []const u8, key: []const u8) []const u8 {
     return "unknown";
 }
 
-fn describeHost(arena: Allocator, io: Io, note: []const u8) !scorecard.Host {
+fn describeHost(arena: Allocator, io: Io, note: []const u8, has_name: bool) !scorecard.Host {
     const names = std.posix.uname();
     const memory = std.mem.trimEnd(u8, procValue(readText(arena, io, "/proc/meminfo"), "MemTotal"), " kB");
     return .{
-        .name = try arena.dupe(u8, std.mem.sliceTo(&names.nodename, 0)),
+        .name = if (has_name) try arena.dupe(u8, std.mem.sliceTo(&names.nodename, 0)) else null,
         .system = try std.fmt.allocPrint(arena, "Linux {s}", .{std.mem.sliceTo(&names.release, 0)}),
         .processor = procValue(readText(arena, io, "/proc/cpuinfo"), "model name"),
         .cpus = try std.Thread.getCpuCount(),
@@ -538,15 +600,17 @@ fn gitCommit(arena: Allocator, io: Io) ![]const u8 {
 
 const deviations = [_][]const u8{
     "The driver is written in Zig on top of loupe instead of Puppeteer. It clicks with real mouse events, traces the same categories and applies the rules of upstream's `computeResultsCPU`.",
-    "Samples of all targets take turns, in an order that changes with each round. Upstream finishes one target before it starts the next.",
+    "For the timed operations and the starts all targets take turns, in an order that changes with each round. Upstream finishes one target before it starts the next. Memory is measured like that too, one target after the other.",
     "Selecting a row has as many samples as everything else. Upstream takes ten more.",
-    "`Math.random` is replaced by a seeded generator before the page loads, so that every target shows the same labels.",
+    "Every target shows the same labels. For Vanilla JS, SolidJS, Svelte and Dioxus, which call `Math.random`, a seeded generator takes its place before the page loads. blood-web and the Burin apps never call it: they have the same generator with the same seed in their WebAssembly, and so do not pay for calls from there to JavaScript.",
     "The page is a server's answer with cross-origin isolation, which `measureUserAgentSpecificMemory` needs. Nothing is cached.",
-    "After the timed click the driver waits for 150 ms and for the page to answer three times, instead of looking for the changed row, so that no script of its own runs during the trace.",
-    "Sizes are compressed with gzip at level 9. Upstream uses Brotli.",
+    "Upstream accepts a sample whose last commit came before the last script or layout. Here it is taken again, up to twice and with a longer wait, and a cell that still has one gets no ratio. Script of any kind counts for that, not only that of timers, frames and functions.",
+    "Upstream takes off what a click waits for its one animation frame beyond 16 ms. Here only time in which the page did nothing counts as waiting.",
+    "After the timed click the driver waits for 150 ms and for the page to answer three times, instead of looking for the changed row, so that nothing of its own runs in the page during the trace but those three empty questions, which do not count.",
+    "Sizes are those of the staged files, each once, and compressed with gzip at level 9. Upstream uses Brotli.",
     "Memory is read after `HeapProfiler.collectGarbage` as `usedSize` and `embedderHeapUsedSize` of `Runtime.getHeapUsage`, and apart from that as the size of WebAssembly memories. Upstream's number, `measureUserAgentSpecificMemory`, is in the JSON as `total`.",
-    "The memory gate, and the number of DOM nodes that are alive, are not upstream's.",
-    "The mean over the operations is a plain geometric mean. Upstream weighs them.",
+    "The memory gate, which is about the page heap alone, and the number of DOM nodes that are alive, are not upstream's.",
+    "Only targets that do the work of upstream's table have ratios and a mean. The mean over the operations is a plain geometric mean, and is withheld when one of its ratios is too noisy or never settled. Upstream weighs the operations.",
     "\"Usable after\" is the first animation frame after the page and its scripts have loaded, the buttons are there and WebAssembly, if any, has started. Upstream reports the first paint.",
     "The canvas target is timed from `pointerup`, to which it reacts, instead of `click`.",
 };
@@ -569,7 +633,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    var host = try describeHost(arena, io, options.note);
+    var host = try describeHost(arena, io, options.note, options.@"host-name");
     var sites = try Io.Dir.cwd().openDir(io, options.sites, .{});
     defer sites.close(io);
     const server: *loupe.Server = try .start(gpa, io, .{ .dir = sites, .headers = &loupe.cross_origin_isolation });
@@ -634,7 +698,7 @@ pub fn main(init: std.process.Init) !u8 {
             for (order) |index| {
                 const entry = &group[index];
                 if (entry.status != .measured) continue;
-                runner.sampleWhole(entry);
+                try runner.sampleWhole(entry);
                 if (entry.status != .measured) runner.say("  {t} {s}: {s}", .{ entry.op, entry.target.id, entry.detail });
             }
         }
@@ -662,7 +726,7 @@ pub fn main(init: std.process.Init) !u8 {
         const cells = try arena.alloc(scorecard.Cell, groups.items.len);
         for (cells, groups.items) |*cell, group| {
             const entry = &group[index];
-            cell.* = .{ .op = entry.op, .labels = entry.variant, .status = entry.status, .detail = entry.detail, .retaken = entry.retaken };
+            cell.* = .{ .op = entry.op, .labels = entry.variant, .status = entry.status, .detail = entry.detail, .retaken = entry.retaken, .resettled = entry.resettled };
             // Samples from before a failure are not to be mistaken for a result.
             if (entry.status != .measured) continue;
             cell.samples = entry.totals.items;
@@ -676,6 +740,7 @@ pub fn main(init: std.process.Init) !u8 {
             .version = versions.object.get(target.id).?.string,
             .source = target.source,
             .license = target.license,
+            .workload = target.workload,
             .elements_per_row = count,
             .notes = target.notes,
             .cells = cells,
@@ -687,11 +752,11 @@ pub fn main(init: std.process.Init) !u8 {
         } else |err| result.size_detail = try std.fmt.allocPrint(arena, "adding it up stopped with {t}", .{err});
         if (runner.memory(target, memory_samples)) |memory| {
             result.memory = memory;
-            runner.say("  memory {s}: kept {d:.0} + {d:.0} bytes, {s}", .{ target.id, memory.retained.heap, memory.retained.wasm, if (memory.retained.ok) "pass" else "FAIL" });
+            runner.say("  memory {s}: kept {d:.0} bytes, {s}, and grew by {d:.0} of linear memory", .{ target.id, memory.retained.heap, if (memory.retained.ok) "pass" else "FAIL", memory.retained.wasm_peak_growth });
         } else |err| result.memory_detail = try std.fmt.allocPrint(arena, "it stopped with {t}", .{err});
     }
-    if (options.ops == null) for (results, chosen.items) |*result, target| {
-        result.startup = runner.startup(target, startup_samples) catch |err| .{ .detail = try std.fmt.allocPrint(arena, "it stopped with {t}", .{err}) };
+    if (options.ops == null) for (results, try runner.startups(chosen.items, order, startup_samples)) |*result, startup| {
+        result.startup = startup;
     };
     host.load_after = readText(arena, io, "/proc/loadavg");
 

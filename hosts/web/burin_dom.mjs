@@ -742,6 +742,88 @@ export class BurinWebGL2Island {
   }
 }
 
+/**
+ * The retained nodes as they would be after the patches validated so far. It reads the page only
+ * for the nodes that a patch touches and keeps every change to itself, so a batch costs what it
+ * changes and not what the page holds, and a rejected batch leaves nothing behind.
+ */
+class RetainedNodeOverlay {
+  constructor(host) {
+    this._host = host;
+    this.size = host.nodes.size;
+    // Nodes read or written so far. For these, the page no longer counts.
+    this._metas = new Map();
+    // Nodes of the page that were removed. One inserted again is only in `_metas`.
+    this._removed = new Set();
+    // Parent id to the ids that were written with that parent. May be out of date.
+    this._written = new Map();
+  }
+
+  _isInPage(id) {
+    return !this._removed.has(id) && this._host.nodes.has(id);
+  }
+
+  has(id) {
+    return this._metas.has(id) || this._isInPage(id);
+  }
+
+  get(id) {
+    let meta = this._metas.get(id);
+    if (!meta && this._isInPage(id)) {
+      meta = this._host._describeRetainedNode(this._host.nodes.get(id));
+      this._metas.set(id, meta);
+    }
+    return meta;
+  }
+
+  set(id, meta) {
+    if (!this.has(id)) this.size += 1;
+    this._metas.set(id, meta);
+    if (meta.parentId > 0) {
+      const written = this._written.get(meta.parentId);
+      if (written) written.add(id);
+      else this._written.set(meta.parentId, new Set([id]));
+    }
+  }
+
+  delete(id) {
+    if (!this.has(id)) return;
+    this.size -= 1;
+    this._metas.delete(id);
+    if (this._host.nodes.has(id)) this._removed.add(id);
+  }
+
+  childrenOf(id) {
+    const found = new Set();
+    const { nodes } = this._host;
+    const stack = this._isInPage(id) ? [nodes.get(id)] : [];
+    while (stack.length > 0) {
+      const el = stack.pop();
+      if (!el.children) continue;
+      for (const child of Array.from(el.children)) {
+        const childId = Number(child.getAttribute?.("data-node-id"));
+        if (!(childId > 0 && nodes.has(childId))) {
+          stack.push(child);
+        } else if (nodes.get(childId) === child && this._isInPage(childId)) {
+          const meta = this._metas.get(childId);
+          if (!meta || meta.parentId === id) found.add(childId);
+        }
+      }
+    }
+    for (const childId of this._written.get(id) || []) {
+      if (this._metas.get(childId)?.parentId === id) found.add(childId);
+    }
+    return found;
+  }
+
+  /** Every retained id. Only for patches that are about the whole page or a whole surface. */
+  ids() {
+    const all = Array.from(this._host.nodes.keys()).filter((id) => !this._removed.has(id));
+    for (const id of this._metas.keys()) if (!this._isInPage(id)) all.push(id);
+    return all;
+  }
+}
+
 export class BurinDomHost {
   constructor({ root, externalRoots = [], callbacks = {}, limits = null }) {
     this.root = root;
@@ -948,9 +1030,9 @@ export class BurinDomHost {
 
   _cleanupSubtree(rootId, el, keepSeenSet = null) {
     if (typeof el.querySelectorAll === "function") {
-      const fallbackRoot =
-        (typeof this.root?.querySelector === "function" ? this.root.querySelector("main") : null) ||
-        this.root;
+      const fallbackRoot = keepSeenSet
+        ? (typeof this.root?.querySelector === "function" ? this.root.querySelector("main") : null) || this.root
+        : null;
       for (const desc of Array.from(el.querySelectorAll("[data-node-id]"))) {
         const did = Number(desc.getAttribute("data-node-id"));
         if (Number.isFinite(did) && did > 0) {
@@ -1145,60 +1227,33 @@ export class BurinDomHost {
     return role === 9 || role === 10;
   }
 
-  _linkShadowChild(shadowChildren, parentId, childId) {
-    if (parentId > 0) {
-      let set = shadowChildren.get(parentId);
-      if (!set) {
-        set = new Set();
-        shadowChildren.set(parentId, set);
-      }
-      set.add(childId);
-    }
-  }
-
-  _unlinkShadowChild(shadowChildren, parentId, childId) {
-    if (parentId > 0) {
-      const set = shadowChildren.get(parentId);
-      if (set) {
-        set.delete(childId);
-        if (set.size === 0) shadowChildren.delete(parentId);
-      }
-    }
-  }
-
-  _removeShadowSubtree(nodeId, shadowNodes, shadowChildren, shadowIslands, keepSet = null, shadowSeenLiveNodes = null) {
+  _removeShadowSubtree(nodeId, shadowNodes, shadowIslands, keepSet = null, shadowSeenLiveNodes = null) {
     const queue = [nodeId];
     const visited = new Set();
     while (queue.length > 0) {
       const cur = queue.pop();
       if (visited.has(cur)) continue;
       visited.add(cur);
-      const children = shadowChildren.get(cur);
-      if (children) {
-        for (const cid of Array.from(children)) {
-          if (!visited.has(cid)) queue.push(cid);
-        }
+      for (const cid of shadowNodes.childrenOf(cur)) {
+        if (!visited.has(cid)) queue.push(cid);
       }
-      const meta = shadowNodes.get(cur);
       if (!keepSet || !keepSet.has(cur)) {
-        if (meta && meta.parentId > 0) {
-          this._unlinkShadowChild(shadowChildren, meta.parentId, cur);
-        }
-        shadowChildren.delete(cur);
         shadowNodes.delete(cur);
         shadowIslands.delete(cur);
         shadowSeenLiveNodes?.delete(cur);
-      } else if (meta && (meta.parentId === nodeId || !keepSet.has(meta.parentId))) {
-        this._unlinkShadowChild(shadowChildren, meta.parentId, cur);
+        continue;
+      }
+      const meta = shadowNodes.get(cur);
+      if (meta && (meta.parentId === nodeId || !keepSet.has(meta.parentId))) {
         meta.parentId = 0;
         meta.surfaceId = 0;
         meta.inExternalRoot = false;
-        this._updateShadowDescendants(cur, shadowNodes, shadowChildren, 0, false);
+        this._updateShadowDescendants(cur, shadowNodes, 0, false);
       }
     }
   }
 
-  _shadowSubtreeHeight(rootId, shadowChildren, maxDepth) {
+  _shadowSubtreeHeight(rootId, shadowNodes, maxDepth) {
     let maxH = 0;
     const stack = [[rootId, 0]];
     const visited = new Set([rootId]);
@@ -1206,27 +1261,21 @@ export class BurinDomHost {
       const [cur, h] = stack.pop();
       if (h > maxH) maxH = h;
       if (h > maxDepth) return h;
-      const children = shadowChildren.get(cur);
-      if (children) {
-        for (const cid of children) {
-          if (!visited.has(cid)) {
-            visited.add(cid);
-            stack.push([cid, h + 1]);
-          }
+      for (const cid of shadowNodes.childrenOf(cur)) {
+        if (!visited.has(cid)) {
+          visited.add(cid);
+          stack.push([cid, h + 1]);
         }
       }
     }
     return maxH;
   }
 
-  _updateShadowDescendants(rootId, shadowNodes, shadowChildren, surfaceId, inExternalRoot) {
+  _updateShadowDescendants(rootId, shadowNodes, surfaceId, inExternalRoot) {
     const stack = [rootId];
     const visited = new Set([rootId]);
     while (stack.length > 0) {
-      const cur = stack.pop();
-      const children = shadowChildren.get(cur);
-      if (!children) continue;
-      for (const cid of children) {
+      for (const cid of shadowNodes.childrenOf(stack.pop())) {
         if (visited.has(cid)) continue;
         visited.add(cid);
         const cMeta = shadowNodes.get(cid);
@@ -1239,44 +1288,51 @@ export class BurinDomHost {
     }
   }
 
-  _validatePatches(patches) {
-    const lim = this.limits;
-    const shadowNodes = new Map();
-    const shadowChildren = new Map();
-    for (const [id, el] of this.nodes.entries()) {
-      const pEl = el.parent || el.parentNode || null;
-      let parentId = 0;
-      let anc = pEl;
-      let steps = 0;
-      while (anc && steps < 256) {
-        const pidAttr = anc.getAttribute?.("data-node-id");
-        const pid = pidAttr ? Number(pidAttr) : 0;
-        if (Number.isFinite(pid) && pid > 0 && this.nodes.has(pid)) {
-          parentId = pid;
-          break;
-        }
-        anc = anc.parent || anc.parentNode || null;
-        steps += 1;
+  /** What validation has to know about a retained element, read from the page. */
+  _describeRetainedNode(el) {
+    const pEl = el.parent || el.parentNode || null;
+    let parentId = 0;
+    let anc = pEl;
+    let steps = 0;
+    while (anc && steps < 256) {
+      const pidAttr = anc.getAttribute?.("data-node-id");
+      const pid = pidAttr ? Number(pidAttr) : 0;
+      if (Number.isFinite(pid) && pid > 0 && this.nodes.has(pid)) {
+        parentId = pid;
+        break;
       }
-      const inExternalRoot = this.externalRoots.some(
-        (r) => r && (r === pEl || (typeof r.contains === "function" && r.contains(el))),
-      );
-      shadowNodes.set(id, {
-        parentId,
-        role: this._inferElementRole(el),
-        tagName: el.tagName,
-        dataRole: el.getAttribute?.("data-role") || null,
-        surfaceId: inExternalRoot ? 0 : this._inferElementSurfaceId(el),
-        inExternalRoot,
-      });
-      this._linkShadowChild(shadowChildren, parentId, id);
+      anc = anc.parent || anc.parentNode || null;
+      steps += 1;
     }
-    const shadowIslands = new Set(this.islands.keys());
-    const shadowSurfaces = new Set();
+    const inExternalRoot = this.externalRoots.some(
+      (r) => r && (r === pEl || (typeof r.contains === "function" && r.contains(el))),
+    );
+    return {
+      parentId,
+      role: this._inferElementRole(el),
+      tagName: el.tagName,
+      dataRole: el.getAttribute?.("data-role") || null,
+      surfaceId: inExternalRoot ? 0 : this._inferElementSurfaceId(el),
+      inExternalRoot,
+    };
+  }
+
+  _retainedSurfaceIds() {
+    const ids = new Set();
     for (const sec of this._collectSurfaceSections()) {
       const sid = Number(sec.getAttribute?.("data-surface-id"));
-      if (Number.isFinite(sid) && sid > 0) shadowSurfaces.add(sid);
+      if (Number.isFinite(sid) && sid > 0) ids.add(sid);
     }
+    return ids;
+  }
+
+  _validatePatches(patches) {
+    const lim = this.limits;
+    const shadowNodes = new RetainedNodeOverlay(this);
+    const shadowIslands = new Set(this.islands.keys());
+    // Finding the surfaces searches the whole page, and few batches ask for them.
+    let surfaceIds = null;
+    const shadowSurfaces = () => (surfaceIds ??= this._retainedSurfaceIds());
 
     let shadowResyncActive = this._resyncActive;
     let shadowSeenNodes = this._resyncSeenNodes ? new Set(this._resyncSeenNodes) : null;
@@ -1285,7 +1341,7 @@ export class BurinDomHost {
       ? new Set(Array.from(shadowSeenNodes).filter((id) => shadowNodes.has(id)))
       : null;
     let shadowSeenLiveSurfaces = shadowSeenSurfaces
-      ? new Set(Array.from(shadowSeenSurfaces).filter((sid) => shadowSurfaces.has(sid)))
+      ? new Set(Array.from(shadowSeenSurfaces).filter((sid) => shadowSurfaces().has(sid)))
       : null;
     let resynced = false;
 
@@ -1301,7 +1357,7 @@ export class BurinDomHost {
           resynced = false;
           if (p.surfaceId > 0) {
             shadowSeenSurfaces.add(p.surfaceId);
-            if (shadowSurfaces.has(p.surfaceId)) {
+            if (shadowSurfaces().has(p.surfaceId)) {
               shadowSeenLiveSurfaces.add(p.surfaceId);
               if (shadowSeenLiveSurfaces.size > lim.maxRetainedSurfaces) {
                 return {
@@ -1319,25 +1375,25 @@ export class BurinDomHost {
         }
         if ((p.flags & PATCH_FLAG_RESYNC_END) !== 0) {
           if (shadowResyncActive) {
-            for (const id of Array.from(shadowNodes.keys())) {
+            for (const id of shadowNodes.ids()) {
               if (!shadowSeenNodes.has(id) && shadowNodes.has(id)) {
-                this._removeShadowSubtree(id, shadowNodes, shadowChildren, shadowIslands, shadowSeenNodes, shadowSeenLiveNodes);
+                this._removeShadowSubtree(id, shadowNodes, shadowIslands, shadowSeenNodes, shadowSeenLiveNodes);
               }
             }
-            for (const sid of Array.from(shadowSurfaces)) {
+            for (const sid of Array.from(shadowSurfaces())) {
               if (!shadowSeenSurfaces.has(sid)) {
-                for (const [id, meta] of Array.from(shadowNodes.entries())) {
+                for (const [id, meta] of shadowNodes.ids().map((id) => [id, shadowNodes.get(id)])) {
                   if (meta.surfaceId === sid) {
                     if (!shadowSeenNodes.has(id)) {
-                      this._removeShadowSubtree(id, shadowNodes, shadowChildren, shadowIslands, shadowSeenNodes, shadowSeenLiveNodes);
+                      this._removeShadowSubtree(id, shadowNodes, shadowIslands, shadowSeenNodes, shadowSeenLiveNodes);
                     } else if (meta.parentId === 0) {
                       meta.surfaceId = 0;
                       meta.inExternalRoot = false;
-                      this._updateShadowDescendants(id, shadowNodes, shadowChildren, 0, false);
+                      this._updateShadowDescendants(id, shadowNodes, 0, false);
                     }
                   }
                 }
-                shadowSurfaces.delete(sid);
+                shadowSurfaces().delete(sid);
               }
             }
             shadowResyncActive = false;
@@ -1395,7 +1451,7 @@ export class BurinDomHost {
               ),
             };
           }
-          if (shadowSurfaces.has(p.surfaceId) && shadowSeenLiveSurfaces) {
+          if (shadowSurfaces().has(p.surfaceId) && shadowSeenLiveSurfaces) {
             shadowSeenLiveSurfaces.add(p.surfaceId);
             if (shadowSeenLiveSurfaces.size > lim.maxRetainedSurfaces) {
               return {
@@ -1518,7 +1574,7 @@ export class BurinDomHost {
             }
           }
           const subH = shadowNodes.has(p.nodeId) && !this._isLeafRole(p.role)
-            ? this._shadowSubtreeHeight(p.nodeId, shadowChildren, lim.maxTreeDepth)
+            ? this._shadowSubtreeHeight(p.nodeId, shadowNodes, lim.maxTreeDepth)
             : 0;
           if (depth + subH > lim.maxTreeDepth) {
             return {
@@ -1543,14 +1599,14 @@ export class BurinDomHost {
         const finalParentId = staysInExternalRoot ? existing.parentId : effectiveParentId;
 
         if (!staysInExternalRoot && effectiveParentId === 0 && p.surfaceId > 0) {
-          const isNewSurface = !shadowSurfaces.has(p.surfaceId);
+          const isNewSurface = !shadowSurfaces().has(p.surfaceId);
           const maxSurfInFlight = shadowResyncActive ? lim.maxRetainedSurfaces * 2 : lim.maxRetainedSurfaces;
           const nextSeenLiveSurfaces =
             shadowResyncActive && shadowSeenLiveSurfaces
               ? (shadowSeenLiveSurfaces.has(p.surfaceId) ? shadowSeenLiveSurfaces.size : shadowSeenLiveSurfaces.size + 1)
               : 0;
           const resyncSurfExceeded = shadowResyncActive && nextSeenLiveSurfaces > lim.maxRetainedSurfaces;
-          const nextTotalSurfaces = isNewSurface ? shadowSurfaces.size + 1 : shadowSurfaces.size;
+          const nextTotalSurfaces = isNewSurface ? shadowSurfaces().size + 1 : shadowSurfaces().size;
           if (resyncSurfExceeded || nextTotalSurfaces > maxSurfInFlight) {
             const actualCount = resyncSurfExceeded ? nextSeenLiveSurfaces : nextTotalSurfaces;
             return {
@@ -1562,7 +1618,7 @@ export class BurinDomHost {
               ),
             };
           }
-          if (isNewSurface) shadowSurfaces.add(p.surfaceId);
+          if (isNewSurface) shadowSurfaces().add(p.surfaceId);
           if (shadowResyncActive && shadowSeenLiveSurfaces) shadowSeenLiveSurfaces.add(p.surfaceId);
         }
 
@@ -1571,11 +1627,8 @@ export class BurinDomHost {
             shadowIslands.delete(p.nodeId);
           }
           if (roleChanged && this._isLeafRole(p.role)) {
-            const children = shadowChildren.get(p.nodeId);
-            if (children) {
-              for (const cid of Array.from(children)) {
-                this._removeShadowSubtree(cid, shadowNodes, shadowChildren, shadowIslands, null, shadowSeenLiveNodes);
-              }
+            for (const cid of shadowNodes.childrenOf(p.nodeId)) {
+              this._removeShadowSubtree(cid, shadowNodes, shadowIslands, null, shadowSeenLiveNodes);
             }
           }
         }
@@ -1622,12 +1675,6 @@ export class BurinDomHost {
             ? (shadowNodes.get(finalParentId)?.surfaceId || 0)
             : (p.surfaceId > 0 ? p.surfaceId : 0));
 
-        if (existing && existing.parentId !== finalParentId) {
-          this._unlinkShadowChild(shadowChildren, existing.parentId, p.nodeId);
-        }
-        if (!existing || existing.parentId !== finalParentId) {
-          this._linkShadowChild(shadowChildren, finalParentId, p.nodeId);
-        }
         shadowNodes.set(p.nodeId, {
           parentId: finalParentId,
           role: p.role,
@@ -1640,24 +1687,24 @@ export class BurinDomHost {
           shadowSeenLiveNodes.add(p.nodeId);
         }
         if (existing && (existing.surfaceId !== resolvedSurfaceId || existing.inExternalRoot !== resolvedInExternalRoot)) {
-          this._updateShadowDescendants(p.nodeId, shadowNodes, shadowChildren, resolvedSurfaceId, resolvedInExternalRoot);
+          this._updateShadowDescendants(p.nodeId, shadowNodes, resolvedSurfaceId, resolvedInExternalRoot);
         }
       } else if (p.op === OP_REMOVE_NODE) {
         if (shadowNodes.has(p.nodeId)) {
-          this._removeShadowSubtree(p.nodeId, shadowNodes, shadowChildren, shadowIslands, null, shadowSeenLiveNodes);
+          this._removeShadowSubtree(p.nodeId, shadowNodes, shadowIslands, null, shadowSeenLiveNodes);
         }
       } else if (p.op === OP_REMOVE_SURFACE) {
         if (p.surfaceId > 0) {
-          for (const [id, meta] of Array.from(shadowNodes.entries())) {
+          for (const [id, meta] of shadowNodes.ids().map((id) => [id, shadowNodes.get(id)])) {
             if (meta.surfaceId === p.surfaceId && !meta.inExternalRoot) {
-              this._removeShadowSubtree(id, shadowNodes, shadowChildren, shadowIslands, null, shadowSeenLiveNodes);
+              this._removeShadowSubtree(id, shadowNodes, shadowIslands, null, shadowSeenLiveNodes);
             }
           }
-          shadowSurfaces.delete(p.surfaceId);
+          shadowSurfaces().delete(p.surfaceId);
           shadowSeenLiveSurfaces?.delete(p.surfaceId);
         }
         if (p.nodeId > 0 && shadowNodes.has(p.nodeId)) {
-          this._removeShadowSubtree(p.nodeId, shadowNodes, shadowChildren, shadowIslands, null, shadowSeenLiveNodes);
+          this._removeShadowSubtree(p.nodeId, shadowNodes, shadowIslands, null, shadowSeenLiveNodes);
         }
       } else if (p.op === OP_SET_RECT) {
         if (

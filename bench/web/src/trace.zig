@@ -8,7 +8,21 @@
 const std = @import("std");
 const Value = std.json.Value;
 
-pub const Kind = enum { click, pointerup, mousedown, layout, function_call, commit, animation_frame, timer, animation_request, script };
+pub const Kind = enum {
+    click,
+    pointerup,
+    mousedown,
+    layout,
+    function_call,
+    commit,
+    animation_frame,
+    timer,
+    animation_request,
+    script,
+    rendering,
+    /// Any other event of the page. Its handlers, if there are any, are function calls.
+    dispatch,
+};
 
 pub const Event = struct {
     kind: Kind,
@@ -28,10 +42,10 @@ pub const Event = struct {
         const pid: i64 = @trunc(number(object.get("pid")) orelse return null);
         const is_complete = if (string(object.get("ph"))) |phase| std.mem.eql(u8, phase, "X") else false;
         const kind: Kind = if (std.mem.eql(u8, name, "EventDispatch"))
-            std.meta.stringToEnum(Kind, eventType(object) orelse return null) orelse .script
+            std.meta.stringToEnum(Kind, eventType(object) orelse return null) orelse .dispatch
         else if (std.mem.eql(u8, name, "RequestAnimationFrame"))
             .animation_request
-        else if (!is_complete)
+        else if (!is_complete or isFromDriver(name, object))
             return null
         else
             names.get(name) orelse return null;
@@ -50,15 +64,27 @@ pub const Event = struct {
         .{ "v8.evaluateModule", .script },
         .{ "FireIdleCallback", .script },
         .{ "V8.Execute", .script },
+        .{ "UpdateLayoutTree", .rendering },
+        .{ "PrePaint", .rendering },
+        .{ "Paint", .rendering },
+        .{ "Layerize", .rendering },
     });
 
     fn isScript(self: Event) bool {
         return switch (self.kind) {
-            .layout, .commit, .animation_request => false,
+            .layout, .commit, .animation_request, .rendering => false,
             else => true,
         };
     }
 };
+
+/// Each question of the driver runs as a script that, unlike those of the page, comes without data
+/// about its source. It is not work of the page, and would keep every page from being done.
+fn isFromDriver(name: []const u8, object: std.json.ObjectMap) bool {
+    if (!std.mem.eql(u8, name, "EvaluateScript")) return false;
+    const args = object.get("args") orelse return false;
+    return args == .object and args.object.get("data") == null;
+}
 
 fn eventType(object: std.json.ObjectMap) ?[]const u8 {
     var found: Value = .{ .object = object };
@@ -113,7 +139,8 @@ pub const Timing = struct {
     /// Of `total`, the time in which some script ran.
     script: f64,
     /// Whether the commit came after everything else, as it should. Otherwise it is only the last
-    /// one there was, which upstream accepts as well.
+    /// one there was, and `total` leaves out work that came later. Upstream accepts that. Here such
+    /// a sample is taken again, and a cell that has one gets no ratio.
     is_settled: bool = true,
 };
 
@@ -143,7 +170,7 @@ pub fn measure(events: []Event, rule: Rule) Error!Timing {
         .until_quiet => blk: {
             var last = first;
             for (events) |event| if (event.pid == first.pid and event.start > first.end) switch (event.kind) {
-                .animation_frame, .timer, .layout, .function_call => last = event,
+                .animation_frame, .timer, .layout, .function_call, .script => last = event,
                 else => {},
             };
             var fallback: ?Event = null;
@@ -168,7 +195,8 @@ pub fn measure(events: []Event, rule: Rule) Error!Timing {
 }
 
 /// An action that waits for one animation frame can wait for longer than a frame takes when the
-/// browser was idle. Upstream takes off what is over 16 ms.
+/// browser was idle. Upstream takes off what is over 16 ms. This counts only the time in which the
+/// trace has nothing of the page at all, because a page that works until the frame is not idle.
 fn idleBeforeFrame(events: []const Event, input: Event, commit: Event) f64 {
     var requests: usize = 0;
     var frames: usize = 0;
@@ -181,13 +209,23 @@ fn idleBeforeFrame(events: []const Event, input: Event, commit: Event) f64 {
             frames += 1;
         }
     }
-    if (requests != 1 or frames != 1) return 0;
+    if (requests != 1 or frames != 1 or frame.start <= input.end) return 0;
     for (events) |event| if (event.pid == input.pid and event.kind == .layout and event.start > input.end and event.start < frame.start) return 0;
-    return @max(0, frame.start - input.end - 16_000);
+    const idle = frame.start - input.end - covered(events, input.pid, input.end, frame.start, isAnything);
+    return @max(0, idle - 16_000);
 }
 
-/// Counts events that lie in each other once. The events are sorted by their end.
+fn isAnything(_: Event) bool {
+    return true;
+}
+
 fn scriptBetween(events: []const Event, input: Event, end: f64) f64 {
+    return covered(events, input.pid, input.start, end, Event.isScript);
+}
+
+/// How much of the time between `start` and `end` has an event that `counts`. Events that lie in
+/// each other count once. The events are sorted by their end.
+fn covered(events: []const Event, pid: i64, start: f64, end: f64, counts: fn (Event) bool) f64 {
     var total: f64 = 0;
     // Backwards, everything after `from` is counted.
     var from = end;
@@ -195,8 +233,8 @@ fn scriptBetween(events: []const Event, input: Event, end: f64) f64 {
     while (i > 0) {
         i -= 1;
         const event = events[i];
-        if (event.pid != input.pid or !event.isScript()) continue;
-        const a = @max(event.start, input.start);
+        if (event.pid != pid or !counts(event)) continue;
+        const a = @max(event.start, start);
         const b = @min(event.end, from);
         if (b <= a) continue;
         total += b - a;
@@ -237,6 +275,20 @@ test "without a commit after the last event the last one counts, and without any
     try testing.expectError(error.NoCommit, measure(events[0..1], .until_quiet));
 }
 
+test "script after the last commit leaves a sample unsettled" {
+    var events = [_]Event{ at(.click, 0, 2), at(.layout, 3, 4), at(.commit, 5, 6), at(.script, 9, 10), at(.commit, 12, 13) };
+    // The commit after the script settles it, and counts.
+    const settled = try measure(&events, .until_quiet);
+    try testing.expect(settled.is_settled);
+    try testing.expectApproxEqAbs(13, settled.total, 1e-9);
+    const early = try measure(events[0..4], .until_quiet);
+    try testing.expect(!early.is_settled);
+    try testing.expectApproxEqAbs(6, early.total, 1e-9);
+    // The browser tells the page that something else is under the pointer, and nobody listens.
+    events[3].kind = .dispatch;
+    try testing.expect((try measure(events[0..4], .until_quiet)).is_settled);
+}
+
 test "one input, no more and no less" {
     var twice = [_]Event{ at(.click, 0, 2), at(.click, 3, 4), at(.commit, 5, 6) };
     try testing.expectError(error.NotOneInput, measure(&twice, .until_quiet));
@@ -253,6 +305,45 @@ test "waiting for an idle animation frame is not held against a page" {
         event.kind = .script;
     };
     try testing.expectApproxEqAbs(35, (try measure(&events, .until_quiet)).total, 1e-9);
+}
+
+test "a page that works until the frame was not idle" {
+    const click = at(.click, 0, 2);
+    const request = at(.animation_request, 1, 1);
+    const rest = [_]Event{ at(.animation_frame, 30, 31), at(.layout, 32, 33), at(.commit, 34, 35) };
+    for ([_]Kind{ .timer, .script, .rendering, .dispatch, .commit }) |kind| {
+        // Only 2 of the 28 ms before the frame have nothing in them.
+        var busy = [_]Event{ click, request, at(kind, 3, 29) } ++ rest;
+        try testing.expectApproxEqAbs(35, (try measure(&busy, .until_quiet)).total, 1e-9);
+    }
+    // 18 of the 28 ms are idle, 2 more than a frame takes.
+    var half = [_]Event{ click, request, at(.timer, 3, 13) } ++ rest;
+    try testing.expectApproxEqAbs(33, (try measure(&half, .until_quiet)).total, 1e-9);
+    // Another process does not make this one busy.
+    var other = [_]Event{ click, request, at(.timer, 3, 29) } ++ rest;
+    other[2].pid = 8;
+    try testing.expectApproxEqAbs(23, (try measure(&other, .until_quiet)).total, 1e-9);
+}
+
+test "script never takes longer than all of it" {
+    var random_state: std.Random.DefaultPrng = .init(1);
+    const random = random_state.random();
+    var settled: usize = 0;
+    for (0..20_000) |_| {
+        var events: [12]Event = undefined;
+        events[0] = at(.click, 0, 2);
+        events[1] = at(.animation_request, 1, 1);
+        for (events[2..], 0..) |*event, i| {
+            const start = 40 * random.float(f64);
+            const kind: Kind = if (i == 0) .animation_frame else if (i == 1) .commit else random.enumValue(Kind);
+            event.* = at(if (kind == .click or kind == .mousedown) .timer else kind, start, start + 15 * random.float(f64));
+        }
+        const timing = measure(&events, .until_quiet) catch continue;
+        settled += @intFromBool(timing.is_settled);
+        try testing.expect(timing.script >= 0);
+        try testing.expect(timing.script <= timing.total + 1e-9);
+    }
+    try testing.expect(settled > 100);
 }
 
 test "a page that always draws is done with its first frame after the event" {
@@ -289,16 +380,20 @@ test "events are read from the protocol" {
         \\{"name":"Commit","ph":"X","ts":2000.5,"dur":10,"pid":3,"args":{}},
         \\{"name":"Commit","ph":"B","ts":2000,"pid":3},
         \\{"name":"RequestAnimationFrame","ph":"I","ts":5,"pid":3,"args":{}},
+        \\{"name":"EvaluateScript","ph":"X","ts":1,"dur":1,"pid":3,"args":{"data":{"url":"http://a/b.js"}}},
+        \\{"name":"EvaluateScript","ph":"X","ts":1,"dur":1,"pid":3,"args":{}},
         \\{"name":"Other","ph":"X","ts":2000,"dur":10,"pid":3}, 7, {"name":"Commit","ph":"X","ts":"x","pid":3}]
     ;
     var parsed = try std.json.parseFromSlice(Value, testing.allocator, text, .{});
     defer parsed.deinit();
     const want = [_]?Event{
         .{ .kind = .click, .start = 1000, .end = 1050, .pid = 3 },
-        .{ .kind = .script, .start = 1000, .end = 1050, .pid = 3 },
+        .{ .kind = .dispatch, .start = 1000, .end = 1050, .pid = 3 },
         .{ .kind = .commit, .start = 2000.5, .end = 2010.5, .pid = 3 },
         null,
         .{ .kind = .animation_request, .start = 5, .end = 5, .pid = 3 },
+        .{ .kind = .script, .start = 1, .end = 2, .pid = 3 },
+        null,
         null,
         null,
         null,

@@ -722,6 +722,70 @@ function run() {
   host10.destroy();
   host11.destroy();
 
+  // 5. Validation reads only what a batch touches, however many other nodes the page retains, and
+  //    still refuses what it refused before.
+  const readsWith = (rowCount) => {
+    const root15 = makeFakeDom();
+    const host15 = new dom.BurinDomHost({
+      root: root15,
+      limits: { maxPatchOps: 8192, maxPatchBytes: 8192 * dom.PATCH_SIZE, maxRetainedNodes: 2 * rowCount + 2 },
+    });
+    const rows = [{ op: dom.OP_INSERT_NODE, role: 0, nodeId: 1, parentId: 0 }];
+    for (let i = 1; i <= rowCount; i++) {
+      rows.push({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 2 * i, parentId: 1 });
+      rows.push({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 2 * i + 1, parentId: 2 * i, text: "Row" });
+    }
+    assert.equal(host15.applyPatchBuffer(concatPatches(rows)), rows.length);
+
+    let reads = 0;
+    let walks = 0;
+    const proto = Object.getPrototypeOf(root15);
+    for (const name of ["getAttribute", "hasAttribute", "contains", "querySelector", "querySelectorAll"]) {
+      const original = proto[name];
+      proto[name] = function (...args) {
+        reads += 1;
+        return original.apply(this, args);
+      };
+    }
+    const lookUp = host15.nodes.get;
+    host15.nodes.get = function (id) {
+      reads += 1;
+      return lookUp.call(this, id);
+    };
+    for (const name of ["entries", "keys", "values", "forEach", Symbol.iterator]) {
+      const original = host15.nodes[name];
+      host15.nodes[name] = function (...args) {
+        walks += 1;
+        return original.apply(this, args);
+      };
+    }
+
+    const spare = { op: dom.OP_INSERT_NODE, role: 0, nodeId: 900001, parentId: 1 };
+    const batches = [
+      [null, [{ op: dom.OP_SET_TEXT, nodeId: 3, text: "New" }, { op: dom.OP_SET_CHECKED, role: 1, nodeId: 5 }]],
+      [null, [spare, { op: dom.OP_INSERT_NODE, role: 1, nodeId: 3, parentId: 900001 }, { op: dom.OP_REMOVE_NODE, nodeId: 4 }]],
+      ["INVALID_PARENT_MISSING", [spare, { op: dom.OP_REMOVE_NODE, nodeId: 4 }, { op: dom.OP_INSERT_NODE, role: 1, nodeId: 900002, parentId: 5 }]],
+      ["INVALID_PARENT_CYCLE", [{ op: dom.OP_SET_TEXT, nodeId: 3, text: "Lost" }, { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: 3 }]],
+      ["INVALID_RECT", [spare, { op: dom.OP_SET_RECT, nodeId: 3, rect: [0, 0, -1, 1] }]],
+      ["NODE_LIMIT_EXCEEDED", [spare, { ...spare, nodeId: 900002 }]],
+    ];
+    return batches.map(([code, patches]) => {
+      reads = 0;
+      walks = 0;
+      const result = host15.validatePatchBuffer(concatPatches(patches));
+      const found = [code, reads];
+      assert.equal(result.error?.code ?? null, code);
+      assert.equal(walks, 0, `Validation must not go through all retained nodes (${code ?? "valid batch"})`);
+      if (code) assert.equal(host15.applyPatchBuffer(concatPatches(patches)), 0);
+      assert.equal(host15.nodes.size, 2 * rowCount + 1);
+      assert.equal(host15.nodes.get(3).textContent, "Row");
+      return found;
+    });
+  };
+  const fewReads = readsWith(20);
+  assert.deepEqual(readsWith(2000), fewReads, "A batch must read as much with 2,000 rows retained as with 20");
+  for (const [code, reads] of fewReads) assert.ok(reads < 60, `${code ?? "valid batch"} took ${reads} reads`);
+
   // 15. GLB metadata complexity limits (JSON chunk size, chunk count, depth, node count, entity counts)
   //     and host isolation on rejected GLBs.
   assert.ok(dom.DEFAULT_GLB_LIMITS.maxJsonBytes > 0, "DEFAULT_GLB_LIMITS must be exported");
