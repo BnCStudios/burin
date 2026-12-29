@@ -112,3 +112,34 @@ test "random instructions end and stay in their memory" {
         _ = try fit(.{ .font = if (random.boolean()) code[0][0..] else &nothing, .control_values = if (random.boolean()) code[1][0..] else &nothing, .values = &.{ 100, -7, 650 }, .box = &code[2] }, size, glyph);
     }
 }
+
+test "all parts of a glyph share one limit of steps" {
+    // Interpolation from a point that is not there counts its loop and does nothing else: 16 of
+    // 32767 take more than half of the limit. Then come the corners.
+    const long = [_]u8{ vertical, 0xB0, 100, 0x11 } ++ @as([16 * 5]u8, @bitCast(@as([16][5]u8, @splat(.{ 0xB8, 0x7F, 0xFF, 0x17, 0x39 })))) ++ rounding;
+    const part = [_]u16{ 0x3, 1, 0, 0 };
+    const twice = [_]u16{ 0x23, 1, 0, 0 } ++ part;
+    for ([_]struct { []const u8, i32 }{ .{ &long, 538 }, .{ &rounding, 512 } }) |c| {
+        const bytes = try synthetic.build(testing.allocator, .{ .parts = .{ &twice, null }, .instructions = .{ .font = &nothing, .box = c[0] } });
+        defer testing.allocator.free(bytes);
+        const program = (try Program.create(testing.allocator, try .parse(bytes), size)).?;
+        defer program.destroy(testing.allocator);
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        // Each glyph starts anew.
+        for (0..2) |_| {
+            const drawn = (try program.draw(arena.allocator(), composite)).?;
+            try testing.expectEqual(8, drawn.outline.points.len);
+            try testing.expectEqual(512, drawn.outline.points[1].y);
+            try testing.expectEqual(c[1], drawn.outline.points[5].y);
+        }
+    }
+}
+
+test "a font with too many control values has no instructions" {
+    const values: [(1 << 15) + 1]i16 = @splat(650);
+    for ([_]usize{ values.len - 1, values.len }) |count| {
+        const got = try fit(.{ .font = &nothing, .values = values[0..count], .box = &rounding }, size, box);
+        try testing.expectEqual(count == values.len, got.y == null);
+    }
+}

@@ -28,8 +28,10 @@ pub fn isNeeded(text: []const u8) bool {
 
 /// The level of each byte. Without a direction, each paragraph takes that of
 /// its first letter. White space at the end of a line that does not end the
-/// paragraph is up to the caller: it has the level of the paragraph.
+/// paragraph is up to the caller: it has the level of the paragraph. Text of
+/// 4 GiB or more, whose places do not fit into 32 bits, is out of memory.
 pub fn levels(allocator: std.mem.Allocator, text: []const u8, direction: ?Direction) error{OutOfMemory}![]u8 {
+    if (text.len >= none) return error.OutOfMemory;
     const out = try allocator.alloc(u8, text.len);
     errdefer allocator.free(out);
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
@@ -81,6 +83,7 @@ const Characters = struct {
     }
 };
 
+/// No place in a text: all are smaller.
 const none = std.math.maxInt(u32);
 
 const Character = struct {

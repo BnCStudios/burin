@@ -177,3 +177,23 @@ test "every instruction takes any numbers" {
         }
     };
 }
+
+test "searches and pairs are counted as steps" {
+    const cases = [_]struct { usize, []const u8 }{
+        // Two pairs of nothing, for control values and then without a size that fits.
+        .{ 4, &.{ 0xB4, 0, 0, 0, 0, 2, 0x73 } },
+        .{ 2, &.{ 0xB4, 0, 0, 0, 0, 2, 0x74 } },
+        // A function with the number of its place is there at once; for another all 8 are searched.
+        .{ 14, &.{ 0xB0, 2, 0x2C, 0x2D, 0xB0, 2, 0x2B } },
+        .{ 22, &.{ 0xB0, 100, 0x2C, 0x2D, 0xB0, 100, 0x2B } },
+        // Defining and running an instruction searches 4.
+        .{ 13, &.{ 0xB0, 0x28, 0x89, 0x2D, 0x28 } },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var bench: Bench = .{};
+        const got = bench.run(.font, c[1]);
+        try testing.expect(!got.failed);
+        try testing.expectEqual(c[0], got.steps);
+    }
+}

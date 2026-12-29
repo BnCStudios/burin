@@ -151,8 +151,8 @@ pub const Bounds = struct {
 pub const max_width = trapezoid.max_width;
 
 /// Writes the coverage of the path into `pixels`, one byte for each pixel of
-/// `area`, row by row. The area may leave out parts of the path. One wider than
-/// `max_width` stays blank.
+/// `area`, row by row. The area may leave out parts of the path, which changes
+/// nothing in the rest. One wider than `max_width` stays blank.
 pub fn fill(allocator: std.mem.Allocator, path: Path, area: Bounds, pixels: []u8) error{OutOfMemory}!void {
     return fillMarking(allocator, path, area, pixels, &.{});
 }
@@ -173,6 +173,7 @@ pub fn fillMarking(allocator: std.mem.Allocator, path: Path, area: Bounds, pixel
     const convex = path.isConvex();
     const nodes = try buildNodes(arena.allocator(), path, !convex);
     if (nodes.len == 0) return;
+    const reach: Reach = .of(path, area);
 
     if (convex and nodes.len >= 2) {
         const edges = try arena.allocator().alloc(Edge, nodes.len + 1);
@@ -180,10 +181,11 @@ pub fn fillMarking(allocator: std.mem.Allocator, path: Path, area: Bounds, pixel
         std.mem.sortUnstable(Edge, edges[0..nodes.len], {}, Edge.before);
         edges[nodes.len] = .tail;
         var writer: RowWriter = .{ .area = area, .pixels = pixels };
-        return aa_convex.walk(&writer, edges, .{ .left = area.x0, .right = area.x1, .bottom = area.y1 }, masked);
+        return aa_convex.walk(&writer, edges, .{ .left = area.x0, .right = area.x1, .bottom = area.y1, .reach = .{ reach.x0, reach.x1 } }, masked);
     }
     var walker: Walker = .{
         .area = area,
+        .reach = reach,
         .pixels = pixels,
         .pairs = pairs,
         .masked = masked,
@@ -200,6 +202,26 @@ pub fn fillMarking(allocator: std.mem.Allocator, path: Path, area: Bounds, pixel
     walker.flush();
 }
 
+/// The columns that hold the area and the whole path. Edges are kept within
+/// these and not within the area: one that is moved to the side of the area
+/// would cover other parts of the pixels there.
+const Reach = struct {
+    x0: i32,
+    x1: i32,
+
+    fn of(path: Path, area: Bounds) Reach {
+        const most = aa_edge.max_coordinate;
+        var self: Reach = .{ .x0 = area.x0, .x1 = area.x1 };
+        for (path.points.items) |p| {
+            // As `aa_edge.scaled` limits them.
+            const x = std.math.clamp(p.x, -most, most);
+            self.x0 = @min(self.x0, @as(i32, @intFromFloat(@floor(x))));
+            self.x1 = @max(self.x1, @as(i32, @intFromFloat(@ceil(x))));
+        }
+        return self;
+    }
+};
+
 const RowWriter = struct {
     area: Bounds,
     pixels: []u8,
@@ -215,18 +237,16 @@ const RowWriter = struct {
 
 fn fillRect(r: [2]Point, area: Bounds, pixels: []u8) void {
     const w = area.width();
-    const h = area.height();
-    const left = @as(f32, @floatFromInt(area.x0 + 1)) - r[0].x;
-    const right = r[1].x - @as(f32, @floatFromInt(area.x1 - 1));
-    const top = if (h == 1) r[1].y - r[0].y else @as(f32, @floatFromInt(area.y0 + 1)) - r[0].y;
-    const bottom = r[1].y - @as(f32, @floatFromInt(area.y1 - 1));
-    for (0..h) |y| {
-        const line = pixels[y * w ..][0..w];
-        const part = if (y == 0) top else if (y == h - 1) bottom else 1.0;
-        @memset(line, partAlpha(part));
-        line[0] = partAlpha(left * part);
-        line[w - 1] = partAlpha(right * part);
+    for (0..area.height()) |y| {
+        const high = overlap(r[0].y, r[1].y, area.y0, y);
+        for (pixels[y * w ..][0..w], 0..) |*out, x| out.* = partAlpha(overlap(r[0].x, r[1].x, area.x0, x) * high);
     }
+}
+
+/// How much of the pixel `i` after `start` lies between `lo` and `hi`.
+fn overlap(lo: f32, hi: f32, start: i32, i: usize) f32 {
+    const at: f32 = @floatFromInt(start + @as(i32, @intCast(i)));
+    return @max(0.0, @min(hi, at + 1.0) - @max(lo, at));
 }
 
 fn partAlpha(part: f32) u8 {
@@ -373,6 +393,7 @@ fn unitDivide(numerator: f32, denominator: f32) ?f32 {
 
 const Walker = struct {
     area: Bounds,
+    reach: Reach,
     pixels: []u8,
     pairs: []bool,
     masked: bool,
@@ -389,9 +410,9 @@ const Walker = struct {
     fn link(self: *Walker, sorted: []const Node) void {
         const tail = self.nodes.len - 1;
         self.nodes[0] = .{ .edge = .{
-            .x = fromInt(self.area.x0 - 1),
+            .x = fromInt(self.reach.x0 - 1),
             .dx = 0,
-            .upper_x = fromInt(self.area.x0),
+            .upper_x = fromInt(self.reach.x0),
             .y = -aa_edge.max_fixed,
             .upper_y = -aa_edge.max_fixed,
             .lower_y = -aa_edge.max_fixed,
@@ -399,7 +420,7 @@ const Walker = struct {
         } };
         @memcpy(self.nodes[1..tail], sorted);
         self.nodes[tail] = .{ .edge = .tail };
-        self.nodes[tail].edge.x = fromInt(self.area.x1);
+        self.nodes[tail].edge.x = fromInt(self.reach.x1);
         for (self.nodes, 0..) |*node, i| {
             node.prev = @intCast(i -| 1);
             node.next = @intCast(@min(i + 1, tail));
@@ -410,8 +431,8 @@ const Walker = struct {
         const nodes = self.nodes;
         // Rounding moves an edge a little past the box of the shape, which Skia only prevents in a mask.
         const drift = @intFromBool(!self.masked);
-        const min_x = fromInt(self.area.x0 - drift);
-        const max_x = fromInt(self.area.x1 + drift);
+        const min_x = fromInt(self.reach.x0 - drift);
+        const max_x = fromInt(self.reach.x1 + drift);
         const stop = fromInt(self.area.y1);
         var y = @max(nodes[nodes[0].next].edge.upper_y, fromInt(self.area.y0));
         var soonest: Soonest = .{ .after = y };

@@ -119,3 +119,20 @@ test "a repeated gradient starts again just where a period ends" {
     try expectShares("<svg width='24' height='24'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='.3' spreadMethod='repeat'>" ++ stops ++
         "</linearGradient><rect width='24' height='24' fill='url(#g)'/></svg>", null, &.{ .{ 1, 0, 0 }, .{ 4, 0, 0 }, .{ 7, 0, 0 }, .{ 22, 0, 0 } });
 }
+
+test "a repeated gradient starts again just where a period ends, whatever moves it" {
+    // Half of the scale is a period, and the center of the pixel `at` a whole one.
+    inline for (.{ .{ "3", 1 }, .{ "7", 3 }, .{ "11", 5 }, .{ "25", 12 }, .{ "47", 23 } }) |case| {
+        const gradient = "<svg width='24' height='24'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='.5' spreadMethod='repeat' ";
+        const rest = ">" ++ stops ++ "</linearGradient><rect width='24' height='24' fill='url(#g)' ";
+        const expected: []const Expected = &.{ .{ 0, 0, 1.0 / @as(f64, @floatFromInt(2 * case[1] + 1)) }, .{ case[1], 0, 0 }, .{ case[1], 23, 0 } };
+        try expectShares(gradient ++ "gradientTransform='scale(" ++ case[0] ++ ")'" ++ rest ++ "/></svg>", null, expected);
+        try expectShares(gradient ++ rest ++ "transform='scale(" ++ case[0] ++ ")'/></svg>", null, expected);
+        // Downwards, by a matrix that also turns.
+        const down: []const Expected = &.{ .{ 0, 0, 1.0 / @as(f64, @floatFromInt(2 * case[1] + 1)) }, .{ 0, case[1], 0 }, .{ 23, case[1], 0 } };
+        try expectShares(gradient ++ "gradientTransform='matrix(0 " ++ case[0] ++ " -" ++ case[0] ++ " 0 0 0)'" ++ rest ++ "/></svg>", null, down);
+    }
+    // Two that turn, of the gradient and of the shape.
+    try expectShares("<svg width='24' height='24'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='.5' spreadMethod='repeat' gradientTransform='matrix(2 -1 -1 -2 0 0)'>" ++ stops ++
+        "</linearGradient><rect width='24' height='24' fill='url(#g)' transform='matrix(2 1 -1 2 0 0)'/></svg>", null, &.{.{ 2, 6, 0 }});
+}

@@ -16,6 +16,8 @@ const fromInt = aa_edge.fromInt;
 
 /// The widest row, in pixels.
 pub const max_width = aa_edge.max_coordinate / 2 + 4;
+/// The widest part of a row under one edge, which may leave the row on both sides.
+const max_span = 2 * aa_edge.max_coordinate + 4;
 
 pub const Trapezoid = struct {
     /// Where the edges meet the top (`u`) and the bottom (`l`) of the part.
@@ -85,9 +87,9 @@ fn wide(out: anytype, t: Trapezoid) void {
     const len: usize = @intCast(@max(0, ceilInt(t.lr) - start));
     if (len == 0) return;
     if (len == 1) return out.single(start, trapezoidAlpha(t.ur - t.ul, t.lr - t.ll), t.full);
-    if (len > max_width) return;
+    if (len > max_span) return;
 
-    var buffer: [max_width]u8 = undefined;
+    var buffer: [max_span]u8 = undefined;
     const alphas = buffer[0..len];
     @memset(alphas, t.full);
 

@@ -234,7 +234,11 @@ fn pairIn(sub: []const u8, pair: [2]u16) Error!?i32 {
     const right = try class(try subtable(sub, 10), pair[1]);
     const right_count = try readU16(sub, 14);
     if (left >= try readU16(sub, 12) or right >= right_count) return null;
-    const at = 16 + (@as(usize, left) * right_count + right) * (first_size + second_size);
+    // The classes a font declares may need more than 32 bits, however few of them it has.
+    const place = std.math.mul(usize, @as(usize, left) * right_count + right, first_size + second_size) catch return error.Truncated;
+    const at = std.math.add(usize, 16, place) catch return error.Truncated;
+    const end = std.math.add(usize, at, first_size + second_size) catch return error.Truncated;
+    if (end > sub.len) return error.Truncated;
     return if (has_advance) try readI16(sub, at + advance_at) else 0;
 }
 

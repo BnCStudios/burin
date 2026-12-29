@@ -116,6 +116,43 @@ test "kerning by classes of glyphs" {
     try testing.expectEqual(-34, tables.kern(6, 20));
 }
 
+test "kerning by classes that would need more than 32 bits is left out" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const tables = &fixture.tables;
+    tables.has_kerning = true;
+    // The classes of glyph 1 and of glyph 2. On 32-bit targets the place of the first pair does not
+    // fit into a word, and that of the second would be the start of the table's records.
+    inline for (.{ .{ 0x8001, 0 }, .{ 0x8000, 0x8000 } }) |classes| {
+        tables.kerning[0] = comptime table(&.{
+            2, 0, 1, 8, // the lookup
+            2, 16, 0x0004, 0, 22, 30, 0x8002, 0xFFFF, // no records follow
+            1, 1, 1, // coverage: 1
+            1, 1, 1, classes[0], // the class of 1
+            1, 2, 1, classes[1], // the class of 2
+        });
+        try testing.expectEqual(0, tables.kern(1, 2));
+    }
+}
+
+test "a record of kerning by classes that is cut off is left out" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const tables = &fixture.tables;
+    tables.has_kerning = true;
+    // Each glyph has an advance. The pair is the last in the table, 80 bytes after the first record.
+    const head = [_]u16{ 2, 0, 1, 8, 2, 16, 0x0004, 0x0004, 22, 30, 2, 20, 1, 1, 1, 1, 1, 1, 1, 1, 9, 0 };
+    var bytes: [8 + 16 + 80 + 4]u8 = @splat(0);
+    for (head, 0..) |w, i| std.mem.writeInt(u16, bytes[i * 2 ..][0..2], w, .big);
+    bytes[bytes.len - 3] = 50;
+    tables.kerning[0] = &bytes;
+    try testing.expectEqual(50, tables.kern(1, 2));
+    for (1..5) |missing| {
+        tables.kerning[0] = bytes[0 .. bytes.len - missing];
+        try testing.expectEqual(0, tables.kern(1, 2));
+    }
+}
+
 test "kerning by single glyphs is found among many" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
@@ -154,6 +191,8 @@ test "the older kern table adds, overrides and leaves out what is not for lines"
     const cases = comptime .{
         .{ -7, .{ part(1, 3), part(1, -10) } },
         .{ -10, .{ part(1, 3), part(9, -10) } },
+        .{ 0, .{ part(1, 3), part(9, 0) } }, // replaced by nothing
+        .{ 3, .{ part(1, 3), [_]u16{ 0, 20, 9, 1, 6, 0, 0, 1, 3, 0 } } }, // not the pair 1 2
         .{ 3, .{ part(1, 3), part(3, -10) } }, // a least distance
         .{ 3, .{ part(1, 3), part(5, -10) } }, // across the line
         .{ 3, .{ part(1, 3), part(0, -10) } }, // for columns

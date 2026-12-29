@@ -491,6 +491,10 @@ pub const Library = struct {
             const wanted: Use = .{ .face = 0, .bold = c.weight >= 600, .oblique = c.italic, .whole = self.families.whole_pixels };
             for (self.families.fallback) |family| {
                 const use = self.match(family, 400, false) orelse continue;
+                if (self.faces.items[use.face].state == .idle and loads >= max_fallback_loads) {
+                    left_out = true;
+                    continue;
+                }
                 if (try self.glyphIn(use.face, wanted, character, &loads)) |found| break :blk found;
             }
             for ([_]bool{ true, false }) |plain| for (self.faces.items, 0..) |*face, i| {
@@ -602,8 +606,10 @@ pub const Library = struct {
         };
     }
 
-    /// Null when the face has no instructions that work.
+    /// Null when the face has no instructions that work, and for sizes that are
+    /// drawn, and so measured, without them.
     fn programOf(self: *Library, loaded: *Loaded, size: f32) error{OutOfMemory}!?*Program {
+        if (size > glyph_mod.max_hinted_size) return null;
         const key: u32 = @bitCast(size);
         if (loaded.programs.get(key)) |known| return known;
         if (loaded.programs.count() >= max_programs) loaded.forgetPrograms(self.allocator);

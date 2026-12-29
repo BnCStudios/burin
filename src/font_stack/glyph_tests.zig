@@ -347,3 +347,158 @@ test "coverage depends on the brightness of the text" {
     try testing.expectEqual(tables.forColor(0, 255, 0), tables.forColor(180, 180, 180));
     try testing.expectEqual(tables.forColor(0, 0, 255), black);
 }
+
+/// Fills parts of `whole` by themselves. They must look as they do in it.
+fn expectCrops(path: aa_path.Path, comptime whole: aa_path.Bounds, crops: []const [2]i32, tolerance: u8) !void {
+    const width: usize = @intCast(whole.x1 - whole.x0);
+    const height: usize = @intCast(whole.y1 - whole.y0);
+    var all: [@intCast((whole.x1 - whole.x0) * (whole.y1 - whole.y0))]u8 = undefined;
+    try aa_path.fill(testing.allocator, path, whole, &all);
+    var buffer: [all.len]u8 = undefined;
+    for (crops) |crop| {
+        const area: aa_path.Bounds = .{ .x0 = crop[0], .y0 = whole.y0, .x1 = crop[1], .y1 = whole.y1 };
+        const part = buffer[0 .. area.width() * height];
+        try aa_path.fill(testing.allocator, path, area, part);
+        for (0..height) |y| for (0..area.width()) |x| {
+            const want = all[y * width + x + @as(usize, @intCast(crop[0] - whole.x0))];
+            const got = part[y * area.width() + x];
+            errdefer std.debug.print("{any}: {d},{d} is {d} instead of {d}\n", .{ crop, crop[0] + @as(i32, @intCast(x)), y, got, want });
+            try testing.expect(@abs(@as(i32, want) - got) <= tolerance);
+        };
+    }
+}
+
+fn polygon(points: []const Point) !aa_path.Path {
+    var path: aa_path.Path = .{};
+    errdefer path.deinit(testing.allocator);
+    try path.moveTo(testing.allocator, points[0]);
+    for (points[1..]) |p| try path.lineTo(testing.allocator, p);
+    return path;
+}
+
+test "a rectangle that leaves the area has the same coverage in it" {
+    var path = try polygon(&.{ .{ .x = 0, .y = 0 }, .{ .x = 8, .y = 0 }, .{ .x = 8, .y = 0.5 }, .{ .x = 0, .y = 0.5 } });
+    defer path.deinit(testing.allocator);
+    var half: [4]u8 = undefined;
+    try aa_path.fill(testing.allocator, path, .{ .x0 = 1, .y0 = 0, .x1 = 5, .y1 = 1 }, &half);
+    try testing.expectEqualSlices(u8, &.{ 127, 127, 127, 127 }, &half);
+
+    var other = try polygon(&.{ .{ .x = 1.25, .y = 1.5 }, .{ .x = 8.75, .y = 1.5 }, .{ .x = 8.75, .y = 4.25 }, .{ .x = 1.25, .y = 4.25 } });
+    defer other.deinit(testing.allocator);
+    // The areas also go past the rectangle. One of two columns is drawn as any other shape.
+    try expectCrops(other, .{ .x0 = 0, .y0 = 0, .x1 = 12, .y1 = 6 }, &.{ .{ 0, 12 }, .{ 1, 9 }, .{ 2, 8 }, .{ 0, 4 }, .{ 5, 12 }, .{ 9, 12 }, .{ 1, 3 }, .{ 8, 10 } }, 1);
+    var all: [12 * 6]u8 = undefined;
+    try aa_path.fill(testing.allocator, other, .{ .x0 = 0, .y0 = 0, .x1 = 12, .y1 = 6 }, &all);
+    try testing.expectEqualSlices(u8, &.{ 0, 95, 127, 127, 127, 127, 127, 127, 95, 0, 0, 0 }, all[12..24]);
+    try testing.expectEqualSlices(u8, &.{ 0, 191, 255, 255, 255, 255, 255, 255, 191, 0, 0, 0 }, all[24..36]);
+}
+
+test "a shape that leaves the area at its sides has the same coverage in it" {
+    var triangle = try polygon(&.{ .{ .x = -4, .y = 0 }, .{ .x = 8, .y = 0 }, .{ .x = 4, .y = 8 } });
+    defer triangle.deinit(testing.allocator);
+    var pixels: [8 * 8]u8 = undefined;
+    try aa_path.fill(testing.allocator, triangle, .{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 }, &pixels);
+    // The left edge enters the area in the fourth row.
+    for (0..4) |y| try testing.expectEqual(255, pixels[y * 8]);
+    const narrow = [_][2]i32{ .{ 0, 8 }, .{ -4, 4 }, .{ -1, 1 }, .{ 2, 5 }, .{ 7, 8 } };
+    try expectCrops(triangle, .{ .x0 = -4, .y0 = 0, .x1 = 8, .y1 = 8 }, &narrow, 0);
+
+    // Edges that cross many pixels of a row, for a convex shape and for one that is not. The larger
+    // areas are drawn as large shapes, as the whole is.
+    const crops = [_][2]i32{ .{ 0, 40 }, .{ 7, 60 }, .{ -20, 30 }, .{ 20, 60 } };
+    var slab = try polygon(&.{ .{ .x = -20, .y = 0.25 }, .{ .x = 60, .y = 3 }, .{ .x = 60, .y = 9.5 }, .{ .x = -20, .y = 5 } });
+    defer slab.deinit(testing.allocator);
+    try expectCrops(slab, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &crops, 0);
+    var arrow = try polygon(&.{ .{ .x = -20, .y = 0.25 }, .{ .x = 60, .y = 5 }, .{ .x = -20, .y = 9.5 }, .{ .x = 30, .y = 5 } });
+    defer arrow.deinit(testing.allocator);
+    try expectCrops(arrow, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &crops, 0);
+    // Small areas round in another way.
+    const small = [_][2]i32{ .{ 0, 8 }, .{ 25, 40 }, .{ 59, 60 } };
+    try expectCrops(slab, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &small, 9);
+    try expectCrops(arrow, .{ .x0 = -20, .y0 = 0, .x1 = 60, .y1 = 10 }, &small, 9);
+}
+
+test "a part of a shape far wider than any area is drawn" {
+    // Four pixels high everywhere, and one higher after 3000 to the side.
+    var path = try polygon(&.{ .{ .x = -6000, .y = 0 }, .{ .x = 6000, .y = 4 }, .{ .x = 6000, .y = 8 }, .{ .x = -6000, .y = 4 } });
+    defer path.deinit(testing.allocator);
+    for ([_]bool{ false, true }) |second| {
+        // Another contour, out of the way, for the walk of shapes that are not convex.
+        if (second) {
+            try path.moveTo(testing.allocator, .{ .x = 6500, .y = 0 });
+            for ([_]Point{ .{ .x = 6600, .y = 0 }, .{ .x = 6600, .y = 8 } }) |p| try path.lineTo(testing.allocator, p);
+        }
+        var pixels: [20 * 8]u8 = undefined;
+        try aa_path.fill(testing.allocator, path, .{ .x0 = 0, .y0 = 0, .x1 = 20, .y1 = 8 }, &pixels);
+        for (pixels, 0..) |got, i| {
+            const want: i32 = if (i / 20 >= 2 and i / 20 < 6) 255 else 0;
+            errdefer std.debug.print("{d},{d}: {d} instead of {d}\n", .{ i % 20, i / 20, got, want });
+            // The steepness of an edge has 16 bits after the point, which add up along 3000 pixels.
+            try testing.expect(@abs(want - got) <= 12);
+        }
+    }
+}
+
+test "parts of a glyph are placed alike by offsets and by points, in every way to draw" {
+    const words = 0x1;
+    const offsets = 0x2;
+    const scale = 0x8;
+    const more = 0x20;
+    const scaled = 0x800;
+    const half = 0x2000;
+    const box = [_]u16{ words | offsets | more, 1, 0, 0 };
+    // A box, and one of half its size on its upper left corner: the first point of the small one,
+    // at 50,0, on the second of the large one, at 100,700.
+    const ways = [_][]const u16{
+        &(box ++ [_]u16{ words | offsets | scale, 1, 50, 700, half }),
+        &(box ++ [_]u16{ words | offsets | scale | scaled, 1, 100, 1400, half }),
+        &(box ++ [_]u16{ words | scale, 1, 1, 0, half }),
+        &(box ++ [_]u16{ scale, 1, 1 << 8 | 0, half }),
+    };
+    // The last glyph has that as a part, at half its size.
+    const outer = [_]u16{ words | offsets | scale, 3, 100, 60, half };
+    // At this size a unit is a whole number of 1/64 pixels, so that nothing is rounded.
+    const size = 62.5;
+    const gpa = testing.allocator;
+    const Drawn = struct { x: i32, y: i32, width: u32, height: u32, pixels: []u8 };
+    var wanted: [2][4]?Drawn = @splat(@splat(null));
+    defer for (wanted) |of_glyph| for (of_glyph) |mask| if (mask) |m| gpa.free(m.pixels);
+    for (ways, 0..) |way, i| {
+        const bytes = try synthetic.build(gpa, .{ .parts = .{ way, &outer }, .instructions = .{ .font = &.{0x18} } });
+        defer gpa.free(bytes);
+        const font: ttf.Font = try .parse(bytes);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const outline = try font.decodeGlyph(arena.allocator(), 3);
+        try testing.expectEqual([4]f32{ 100, 0, 600, 1050 }, [4]f32{ outline.x_min, outline.y_min, outline.x_max, outline.y_max });
+        const metrics = try hint_metrics.measure(arena.allocator(), font, .latin);
+        const program = (try Program.create(gpa, font, size)).?;
+        defer program.destroy(gpa);
+        for ([_]u16{ 3, 4 }, 0..) |glyph, g| for ([_]glyph_mod.Hinting{ .none, .{ .automatic = .{ .metrics = &metrics } }, .{ .program = program }, .{ .program = program } }, 0..) |hinting, k| {
+            errdefer std.debug.print("way {d}, glyph {d}, hinting {d}\n", .{ i, glyph, k });
+            const mask = try glyph_mod.rasterize(gpa, font, glyph, hinting, .{ .size = size, .oblique = k == 3 });
+            const drawn: Drawn = .{ .x = mask.x, .y = mask.y, .width = mask.width, .height = mask.height, .pixels = mask.pixels };
+            if (i == 0) {
+                wanted[g][k] = drawn;
+                try testing.expect(mask.pixels.len > 0);
+                // Without the hinter, the instructions of a font that has none change nothing.
+                if (k == 2) try testing.expectEqualSlices(u8, wanted[g][0].?.pixels, mask.pixels);
+                continue;
+            }
+            defer gpa.free(mask.pixels);
+            try testing.expectEqualDeep(wanted[g][k].?, drawn);
+        };
+    }
+    // Points that are not there, and one of the part itself: the box has four.
+    for ([_][2]u16{ .{ 4, 0 }, .{ 8, 0 }, .{ 1, 4 }, .{ 0xFFFF, 0xFFFF } }) |points| {
+        const bytes = try synthetic.build(gpa, .{ .parts = .{ &(box ++ [_]u16{ words, 1 } ++ points), null }, .instructions = .{ .font = &.{0x18} } });
+        defer gpa.free(bytes);
+        const font: ttf.Font = try .parse(bytes);
+        try testing.expectError(error.InvalidGlyph, font.decodeGlyph(gpa, 3));
+        const program = (try Program.create(gpa, font, size)).?;
+        defer program.destroy(gpa);
+        for ([_]glyph_mod.Hinting{ .none, .{ .program = program } }) |hinting| {
+            try testing.expectEqual(0, (try glyph_mod.rasterize(gpa, font, 3, hinting, .{ .size = size })).pixels.len);
+        }
+    }
+}

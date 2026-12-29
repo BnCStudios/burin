@@ -29,8 +29,9 @@ const Call = struct {
     definition: Definition,
 };
 
-/// Instructions, and points in loops, that one program may take.
-const max_steps = 1_000_000;
+/// Instructions, points in loops and entries of searches that the programs of
+/// one glyph may take, or one of the font's own.
+pub const max_steps = 1_000_000;
 
 pub const Memory = struct {
     stack: []i32,
@@ -52,6 +53,7 @@ pub const Machine = struct {
     calls: [32]Call = undefined,
     call_count: usize = 0,
     top: usize = 0,
+    /// Goes on from one run to the next.
     steps: usize = 0,
     /// Backward jumps and repeated calls, together.
     repeats: usize = 0,
@@ -63,7 +65,6 @@ pub const Machine = struct {
         self.pc = 0;
         self.call_count = 0;
         self.top = 0;
-        self.steps = 0;
         self.repeats = 0;
         const g = &self.graphics;
         const cvt = self.memory.cvt.len;
@@ -257,7 +258,7 @@ pub const Machine = struct {
             0x59, 0x6C...0x6F => {},
             0x5C => try self.push(@intFromBool(self.pop() == 0)),
             0x5D, 0x71, 0x72 => try points.deltaPoints(self, op),
-            0x73...0x75 => self.deltaControlValues(op),
+            0x73...0x75 => try self.deltaControlValues(op),
             0x5E => kept.delta_base = @truncate(@as(u32, @bitCast(self.pop()))),
             0x5F => kept.delta_shift = std.math.cast(u3, self.pop()) orelse return error.Stopped,
             0x64 => {
@@ -369,7 +370,7 @@ pub const Machine = struct {
     }
 
     fn call(self: *Machine, definitions: []const Definition, key: i32, count: u32) Error!void {
-        const definition = find(definitions, key) orelse return error.Stopped;
+        const definition = try self.find(definitions, key);
         if (self.call_count == self.calls.len) return error.Stopped;
         self.calls[self.call_count] = .{ .stage = self.current, .pc = self.pc, .left = count, .definition = definition };
         self.call_count += 1;
@@ -394,14 +395,15 @@ pub const Machine = struct {
         }
     }
 
-    fn find(definitions: []const Definition, key: i32) ?Definition {
+    fn find(self: *Machine, definitions: []const Definition, key: i32) Error!Definition {
         if (std.math.cast(usize, key)) |i| if (i < definitions.len and definitions[i].active and definitions[i].key == key) return definitions[i];
+        try self.spend(definitions.len);
         var i = definitions.len;
         while (i > 0) {
             i -= 1;
             if (definitions[i].active and definitions[i].key == key) return definitions[i];
         }
-        return null;
+        return error.Stopped;
     }
 
     fn define(self: *Machine, definitions: []Definition) Error!void {
@@ -435,9 +437,10 @@ pub const Machine = struct {
         return error.Stopped;
     }
 
-    fn deltaControlValues(self: *Machine, op: u8) void {
+    fn deltaControlValues(self: *Machine, op: u8) Error!void {
         var pairs = self.popPairs();
         const wanted = self.deltaSize(op - 0x73) orelse return;
+        try self.spend(pairs.values.len / 2);
         while (pairs.next()) |pair| if (pair.at < self.memory.cvt.len and pair.argument & 0xF0 == wanted) {
             self.memory.cvt[pair.at] +%= self.deltaDistance(pair.argument);
         };

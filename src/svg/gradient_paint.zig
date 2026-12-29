@@ -10,19 +10,24 @@ pub const Sampler = struct {
     stops: []const svg.GradientStop,
     spread: svg.SpreadMethod,
     geometry: Geometry,
-    /// From pixels to the user space of the shape.
-    to_user: ?transform.Matrix,
-    /// The box that spans the unit square, for gradients in its units.
-    box: ?Box,
-    to_gradient: ?transform.Matrix,
+    /// From the space of the gradient to pixels. One matrix, so that the way
+    /// back is rounded once and not at every step.
+    to_pixels: transform.Wide,
 
     /// Null if the gradient paints nothing: without stops, or in units of a box
-    /// without area, which has none.
-    pub fn init(g: *const svg.Gradient, viewport: svg.Size, to_user: ?transform.Matrix, shape_box: Box) ?Sampler {
+    /// without area, which has none. `mat` leads from user space to pixels. A
+    /// transform without a way back is left out.
+    pub fn init(g: *const svg.Gradient, viewport: svg.Size, mat: transform.Matrix, shape_box: Box) ?Sampler {
         if (g.stops.len == 0) return null;
         const by_box = g.units == .object_bounding_box;
         if (by_box and !shape_box.hasArea()) return null;
         const reference: svg.Size = if (by_box) .unit else viewport;
+        var to_pixels: transform.Wide = mat.wide() orelse .{};
+        // The box spans the unit square.
+        if (by_box) if (transform.Wide.of(shape_box.width(), 0.0, 0.0, shape_box.height(), shape_box.min_x, shape_box.min_y)) |box| {
+            to_pixels = to_pixels.after(box) orelse to_pixels;
+        };
+        if (g.transform.wide()) |own| to_pixels = to_pixels.after(own) orelse to_pixels;
         return .{
             .stops = g.stops,
             .spread = g.spread,
@@ -30,22 +35,13 @@ pub const Sampler = struct {
                 .linear => .linear(g, reference),
                 .radial => .radial(g, reference),
             },
-            .to_user = to_user,
-            .box = if (by_box) shape_box else null,
-            .to_gradient = g.transform.inverse(),
+            .to_pixels = to_pixels,
         };
     }
 
     pub fn at(self: *const Sampler, dev_x: f32, dev_y: f32) svg.Color {
-        var pt: Point = .{ .x = dev_x, .y = dev_y };
-        if (self.to_user) |m| pt = pt.moved(m);
-        if (self.box) |b| {
-            pt.x = (pt.x - b.min_x) / b.width();
-            pt.y = (pt.y - b.min_y) / b.height();
-        }
-        if (self.to_gradient) |m| pt = pt.moved(m);
-
-        const raw_t = self.geometry.offset(pt) orelse return stopColor(self.stops[self.stops.len - 1]);
+        const place = self.to_pixels.undo(dev_x, dev_y);
+        const raw_t = self.geometry.offset(.{ .x = place[0], .y = place[1] }) orelse return stopColor(self.stops[self.stops.len - 1]);
         const t = switch (self.spread) {
             .pad => raw_t,
             .repeat => raw_t - @floor(raw_t),
@@ -61,13 +57,6 @@ pub const Sampler = struct {
 const Point = struct {
     x: f64,
     y: f64,
-
-    fn moved(self: Point, m: transform.Matrix) Point {
-        return .{
-            .x = @as(f64, m.a) * self.x + @as(f64, m.c) * self.y + m.e,
-            .y = @as(f64, m.b) * self.x + @as(f64, m.d) * self.y + m.f,
-        };
-    }
 };
 
 const Geometry = union(enum) {
