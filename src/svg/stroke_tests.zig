@@ -241,6 +241,33 @@ test "a dash shorter than coordinates can tell is a dot" {
     try expectAlphas(at ++ "stroke-linecap='square'/></svg>", &.{ .{ 4, 2, 255 }, .{ 11, 7, 255 }, .{ 3, 5, 0 }, .{ 12, 5, 0 }, .{ 25, 2, 255 } });
 }
 
+test "a last dash without a segment of its own keeps its cap" {
+    // On from 0 to 10, and from 79.9999 to 80, which is no way at these coordinates.
+    const at = "<svg width='40' height='40' viewBox='2038 2038 40 40'><path d='M2048 2048h20v20h-20Z' fill='none' stroke='red' stroke-width='8' stroke-dasharray='10 69.9999' ";
+    try expectAlphas(at ++ "stroke-linecap='round'/></svg>", &.{ .{ 10, 10, 255 }, .{ 7, 10, 255 }, .{ 7, 8, 255 }, .{ 9, 7, 255 }, .{ 6, 6, 0 }, .{ 22, 10, 255 }, .{ 8, 20, 0 } });
+    try expectAlphas(at ++ "stroke-linecap='square'/></svg>", &.{ .{ 7, 7, 255 }, .{ 10, 10, 255 }, .{ 23, 10, 255 }, .{ 24, 10, 0 }, .{ 8, 20, 0 } });
+}
+
+test "lines longer than single precision holds" {
+    // From one width before the picture, with the dash reaching all of it.
+    const across = "<svg width='3e38' height='3e38'><path d='M-3e38 1.5e38H3e38' fill='none' stroke='red' stroke-width='5e37' ";
+    for ([_][]const u8{ across ++ "/></svg>", across ++ "stroke-dasharray='200% 200%'/></svg>", across ++ "stroke-linecap='square' stroke-dasharray='300%'/></svg>" }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var image = try root.renderSvg(gpa, source, 24, 24, .{});
+        defer image.deinit();
+        for ([_]u32{ 0, 12, 23 }) |x| {
+            try std.testing.expectEqual(@as(u8, 255), image.getPixel(x, 12).a);
+            try std.testing.expectEqual(@as(u8, 0), image.getPixel(x, 8).a);
+        }
+    }
+    // A corner between two of them, at (20, 20).
+    var corner = try root.renderSvg(gpa, "<svg width='3e38' height='3e38'><path d='M-3e38 2.5e38H2.5e38V-3e38' fill='none' stroke='red' stroke-width='5e37'/></svg>", 24, 24, .{});
+    defer corner.deinit();
+    for ([_][2]u32{ .{ 0, 20 }, .{ 20, 0 }, .{ 21, 21 } }) |at| try std.testing.expectEqual(@as(u8, 255), corner.getPixel(at[0], at[1]).a);
+    try std.testing.expectEqual(@as(u8, 0), corner.getPixel(22, 22).a);
+    try std.testing.expectEqual(@as(u8, 0), corner.getPixel(17, 17).a);
+}
+
 test "dashes keep their place along a long line" {
     // Dashes 10412 and 10413 begin at 99955.2 and 99964.8.
     try expectAlphas("<svg width='40' height='10' viewBox='99950 0 40 10'><path d='M0 5H100000' stroke='red' stroke-width='4' stroke-dasharray='3.3 6.3'/></svg>", &.{

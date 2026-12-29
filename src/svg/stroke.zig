@@ -317,14 +317,12 @@ const Stroker = struct {
         while (i < seg_count) : (i += 1) {
             const p0 = sp.points[i];
             const p1 = sp.points[(i + 1) % sp.points.len];
-            const dx = p1.x - p0.x;
-            const dy = p1.y - p0.y;
-            const len = transform.length(dx, dy);
-            if (len < self.least) continue;
+            const way: transform.Way = .between(p0, p1);
+            if (way.len < self.least) continue;
 
             const first = !sp.closed and i == 0;
             const last = !sp.closed and i + 1 == seg_count;
-            const u: path.Point = .{ .x = dx / len, .y = dy / len };
+            const u = way.direction;
             const starts = if (first and self.cap == .square) sp.start_direction orelse u else null;
             const ends = if (last and self.cap == .square) sp.end_direction orelse u else null;
             const turned_start = starts != null and !same(starts.?, u);
@@ -372,15 +370,11 @@ const Stroker = struct {
     }
 
     fn appendJoin(self: *Stroker, p0: path.Point, p1: path.Point, p2: path.Point) Error!void {
-        const dx1 = p1.x - p0.x;
-        const dy1 = p1.y - p0.y;
-        const l1 = transform.length(dx1, dy1);
-        const dx2 = p2.x - p1.x;
-        const dy2 = p2.y - p1.y;
-        const l2 = transform.length(dx2, dy2);
-        if (l1 < self.least or l2 < self.least) return if (self.join == .round) self.disc(p1);
+        const from: transform.Way = .between(p0, p1);
+        const to: transform.Way = .between(p1, p2);
+        if (from.len < self.least or to.len < self.least) return if (self.join == .round) self.disc(p1);
 
-        try self.corner(p1, .{ .x = dx1 / l1, .y = dy1 / l1 }, .{ .x = dx2 / l2, .y = dy2 / l2 });
+        try self.corner(p1, from.direction, to.direction);
     }
 
     /// The join at `p1` from the direction `from` to `to`.

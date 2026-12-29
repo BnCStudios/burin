@@ -125,7 +125,13 @@ const Geometry = union(enum) {
     fn offset(self: Geometry, p: Point) ?f64 {
         switch (self) {
             .degenerate => return null,
-            .line => |l| return ((p.x - l.x) * l.dx + (p.y - l.y) * l.dy) / l.square,
+            .line => |l| {
+                // Rounded once, a whole number of periods is one, and does not end up
+                // on the other side of the edge between two of them.
+                if (l.dy == 0.0) return (p.x - l.x) / l.dx;
+                if (l.dx == 0.0) return (p.y - l.y) / l.dy;
+                return ((p.x - l.x) * l.dx + (p.y - l.y) * l.dy) / l.square;
+            },
             .circle => |c| {
                 const dx = p.x - c.x;
                 const dy = p.y - c.y;

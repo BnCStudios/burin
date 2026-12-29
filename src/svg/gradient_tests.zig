@@ -109,3 +109,13 @@ test "repeated gradients keep their place far from their start" {
         });
     }
 }
+
+test "a repeated gradient starts again just where a period ends" {
+    // Every pixel is a whole number of periods from the start.
+    inline for (.{ "0' x2='.1", "0' x2='.02", "0' x2='0' y2='.1", "0' x2='-.1" }) |ends| {
+        try expectShares("<svg width='24' height='24'><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='" ++ ends ++ "' spreadMethod='repeat'>" ++ stops ++
+            "</linearGradient><rect width='24' height='24' fill='url(#g)'/></svg>", null, &.{ .{ 0, 0, 0 }, .{ 4, 4, 0 }, .{ 7, 7, 0 }, .{ 22, 22, 0 }, .{ 23, 23, 0 } });
+    }
+    try expectShares("<svg width='24' height='24'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='.3' spreadMethod='repeat'>" ++ stops ++
+        "</linearGradient><rect width='24' height='24' fill='url(#g)'/></svg>", null, &.{ .{ 1, 0, 0 }, .{ 4, 0, 0 }, .{ 7, 0, 0 }, .{ 22, 0, 0 } });
+}
