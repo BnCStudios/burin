@@ -343,7 +343,7 @@ const Runner = struct {
             .after_updates = stages[2],
             .after_10k = stages[3],
             .cleared = stages[4],
-            .retained = .of(stages[0], stages[4]),
+            .retained = try .ofPages(self.gpa, all[@backingInt(Stage.idle)].items, all[@backingInt(Stage.cleared)].items),
         };
     }
 
@@ -498,7 +498,7 @@ const deviations = [_][]const u8{
     "Memory is read after `HeapProfiler.collectGarbage` as `usedSize` and `embedderHeapUsedSize` of `Runtime.getHeapUsage`, and apart from that as the size of WebAssembly memories. Upstream's number, `measureUserAgentSpecificMemory`, is in the JSON as `total`.",
     "The memory gate, and the number of DOM nodes that are alive, are not upstream's.",
     "The mean over the operations is a plain geometric mean. Upstream weighs them.",
-    "\"Usable after\" is the first animation frame in which the buttons are there and WebAssembly, if any, has started. Upstream reports the first paint.",
+    "\"Usable after\" is the first animation frame after the page and its scripts have loaded, the buttons are there and WebAssembly, if any, has started. Upstream reports the first paint.",
     "The canvas target is timed from `pointerup`, to which it reacts, instead of `click`.",
 };
 

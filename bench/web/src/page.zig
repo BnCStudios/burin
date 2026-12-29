@@ -45,7 +45,7 @@ pub const preamble = std.fmt.comptimePrint("(() => {{ let state = {d};", .{label
     \\  return count;
     \\};
     \\bench.whenReady = async () => {
-    \\  while (!bench.isReady()) {
+    \\  while (document.readyState !== "complete" || !bench.isReady()) {
     \\    if (performance.now() > 15000) throw new Error("The page did not get ready");
     \\    await frame();
     \\  }

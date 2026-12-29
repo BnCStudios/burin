@@ -1,6 +1,7 @@
 //! What has to hold before a number counts.
 
 const std = @import("std");
+const stats = @import("stats.zig");
 const trace = @import("trace.zig");
 
 /// The only browser that results may come from. `build.zig.zon` pins its archive.
@@ -57,9 +58,22 @@ pub const Retained = struct {
     wasm_ok: bool,
     ok: bool,
 
+    /// The median of what each page kept over its own idle state. `idle` and `cleared` have the
+    /// same pages in the same order, at least one.
+    pub fn ofPages(gpa: std.mem.Allocator, idle: []const Memory, cleared: []const Memory) std.mem.Allocator.Error!Retained {
+        const kept = try gpa.alloc(f64, idle.len);
+        defer gpa.free(kept);
+        for (kept, idle, cleared) |*out, before, after| out.* = after.heap - before.heap;
+        const heap = stats.Summary.of(kept).?.median;
+        for (kept, idle, cleared) |*out, before, after| out.* = after.wasm - before.wasm;
+        return .judge(heap, stats.Summary.of(kept).?.median);
+    }
+
     pub fn of(idle: Memory, cleared: Memory) Retained {
-        const heap = cleared.heap - idle.heap;
-        const wasm = cleared.wasm - idle.wasm;
+        return .judge(cleared.heap - idle.heap, cleared.wasm - idle.wasm);
+    }
+
+    fn judge(heap: f64, wasm: f64) Retained {
         const heap_ok = heap <= max_retained_bytes;
         const wasm_ok = wasm <= max_retained_bytes;
         return .{ .heap = heap, .wasm = wasm, .heap_ok = heap_ok, .wasm_ok = wasm_ok, .ok = heap_ok and wasm_ok };
@@ -86,6 +100,18 @@ test "retained memory: either kind alone can fail the gate" {
     try testing.expect(!wasm.ok and wasm.heap_ok and !wasm.wasm_ok);
     // A smaller heap does not make up for linear memory.
     try testing.expect(!Retained.of(idle, .{ .heap = 0, .wasm = 2e6 + 2 * limit }).ok);
+}
+
+test "retained memory is compared page by page" {
+    const mib: f64 = max_retained_bytes;
+    var idle: [5]Memory = undefined;
+    var cleared: [5]Memory = undefined;
+    for (&idle, [_]f64{ 10, 11, 12, 13, 14 }) |*page, heap| page.* = .{ .heap = heap * mib, .wasm = 0 };
+    for (&cleared, [_]f64{ 12, 13, 12, 13, 16 }) |*page, heap| page.* = .{ .heap = heap * mib, .wasm = 0 };
+    // The medians are only 1 MiB apart.
+    const kept: Retained = try .ofPages(testing.allocator, &idle, &cleared);
+    try testing.expectEqual(2 * mib, kept.heap);
+    try testing.expect(!kept.ok);
 }
 
 test "a heap without a number is no heap of zero bytes" {
