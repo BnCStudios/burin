@@ -57,6 +57,8 @@ pub const Event = struct {
             .object => |o| o,
             else => return null,
         };
+        // `performance.mark` lets a page put any name into the trace.
+        if (std.mem.indexOf(u8, string(object.get("cat")) orelse "", "blink.user_timing") != null) return null;
         const name = string(object.get("name")) orelse return null;
         const start = number(object.get("ts")) orelse return null;
         const pid: i64 = @trunc(number(object.get("pid")) orelse return null);
@@ -417,6 +419,19 @@ test "an event of the page that is named commit does not end the measurement" {
     );
     try testing.expectApproxEqAbs(11, timing.total, 1e-9);
     try testing.expectApproxEqAbs(3, timing.script, 1e-9);
+}
+
+test "a mark of the page has no meaning, whatever its name" {
+    const timing = try measureText(
+        \\{"name":"EventDispatch","cat":"devtools.timeline","ph":"X","ts":0,"dur":2,"args":{"data":{"type":"click"}}},
+        \\{"name":"Commit","cat":"blink.user_timing","ph":"I","ts":3,"args":{}},
+        \\{"name":"RequestAnimationFrame","cat":"blink.user_timing","ph":"I","ts":4,"args":{"data":{"id":1}}},
+        \\{"name":"Commit","cat":"disabled-by-default-devtools.timeline","ph":"X","ts":10,"dur":1,"args":{}},
+        \\{"name":"TimerFire","cat":"blink.user_timing","ph":"I","ts":12,"args":{}}
+    );
+    try testing.expectApproxEqAbs(11, timing.total, 1e-9);
+    try testing.expectApproxEqAbs(2, timing.script, 1e-9);
+    try testing.expect(timing.is_settled);
 }
 
 test "a commit settles nothing while script still runs, or on another thread" {
