@@ -23,6 +23,9 @@ pub const Options = struct {
     /// What A looks like instead of a box. O looks the same, and hinting takes
     /// the usual thickness of strokes from it. Needs format 12.
     outline: ?[]const Point = null,
+    /// The parts of C and of the last glyph, as the words of the file. The
+    /// last glyph is a triangle without them.
+    parts: [2]?[]const u16 = @splat(null),
 };
 
 pub const Point = struct { x: i16, y: i16, on: bool = true };
@@ -147,6 +150,15 @@ fn encodeCompositeGlyph(
     return g.toOwnedSlice(allocator);
 }
 
+/// A glyph made of the parts that the words describe. `left` is where its header says it begins.
+fn encodeParts(allocator: std.mem.Allocator, left: i16, words: []const u16) ![]u8 {
+    var g: std.ArrayList(u8) = .empty;
+    errdefer g.deinit(allocator);
+    try writeWords(&g, allocator, &.{ 0xFFFF, @bitCast(left), 0, 1000, 1000 });
+    try writeWords(&g, allocator, words);
+    return g.toOwnedSlice(allocator);
+}
+
 /// Builds a small TrueType font with 1000 units per em and 5 glyphs:
 ///   0: .notdef (empty)
 ///   1: 'A' (0x41) - simple square contour (100..600, 0..700)
@@ -226,13 +238,15 @@ pub fn build(allocator: std.mem.Allocator, opts: Options) ![]u8 {
     }, &.{});
     defer allocator.free(g2);
 
-    const g3 = if (opts.composite_cycle)
+    const g3 = if (opts.parts[0]) |words|
+        try encodeParts(allocator, lsbs[3], words)
+    else if (opts.composite_cycle)
         try encodeCompositeGlyph(allocator, 3, 0, 0, 16384)
     else
         try encodeCompositeGlyph(allocator, 1, 50, 100, 8192);
     defer allocator.free(g3);
 
-    const g4 = try encodeSimpleGlyph(allocator, &.{
+    const g4 = if (opts.parts[1]) |words| try encodeParts(allocator, lsbs[4], words) else try encodeSimpleGlyph(allocator, &.{
         .{ .x = 100, .y = 0, .on = true },
         .{ .x = 400, .y = 700, .on = true },
         .{ .x = 700, .y = 0, .on = true },

@@ -112,9 +112,10 @@ const Pattern = struct {
             edges[0] = 0.0;
             for (0..self.count) |i| edges[i + 1] = edges[i] + self.length(i);
         }
-        // A dash that ends at the start leaves no dot there, but one without length does.
+        // A dash that ends at the start leaves no dot there, but one without length
+        // does. Both edges are as far off as rounding can put them.
         var i: usize = 0;
-        while (i < self.count and off > edges[i] and edges[i + 1] - off <= least) i += 1;
+        while (i < self.count and off - edges[i] > least and edges[i + 1] - off <= least) i += 1;
         if (i < self.count) {
             self.index = i;
             self.rest = std.math.clamp(edges[i + 1] - off, 0.0, self.length(i));

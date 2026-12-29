@@ -11,14 +11,14 @@ pub const Sampler = struct {
     spread: svg.SpreadMethod,
     geometry: Geometry,
     /// From pixels to the user space of the shape.
-    to_user: ?transform.Matrix,
+    to_user: ?transform.Inverse,
     /// The box that spans the unit square, for gradients in its units.
     box: ?Box,
-    to_gradient: ?transform.Matrix,
+    to_gradient: ?transform.Inverse,
 
     /// Null if the gradient paints nothing: without stops, or in units of a box
     /// without area, which has none.
-    pub fn init(g: *const svg.Gradient, viewport: svg.Size, to_user: ?transform.Matrix, shape_box: Box) ?Sampler {
+    pub fn init(g: *const svg.Gradient, viewport: svg.Size, to_user: ?transform.Inverse, shape_box: Box) ?Sampler {
         if (g.stops.len == 0) return null;
         const by_box = g.units == .object_bounding_box;
         if (by_box and !shape_box.hasArea()) return null;
@@ -32,7 +32,7 @@ pub const Sampler = struct {
             },
             .to_user = to_user,
             .box = if (by_box) shape_box else null,
-            .to_gradient = g.transform.inverse(),
+            .to_gradient = g.transform.exactInverse(),
         };
     }
 
@@ -62,11 +62,9 @@ const Point = struct {
     x: f64,
     y: f64,
 
-    fn moved(self: Point, m: transform.Matrix) Point {
-        return .{
-            .x = @as(f64, m.a) * self.x + @as(f64, m.c) * self.y + m.e,
-            .y = @as(f64, m.b) * self.x + @as(f64, m.d) * self.y + m.f,
-        };
+    fn moved(self: Point, back: transform.Inverse) Point {
+        const to = back.apply(self.x, self.y);
+        return .{ .x = to[0], .y = to[1] };
     }
 };
 

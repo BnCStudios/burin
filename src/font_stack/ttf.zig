@@ -1,4 +1,5 @@
 const std = @import("std");
+const mul = @import("bytecode_state.zig").mul;
 
 pub const max_font_bytes: usize = 32 * 1024 * 1024;
 pub const max_tables: u16 = 64;
@@ -32,7 +33,6 @@ pub const Error = error{
     TooManyPoints,
     CompositeDepthExceeded,
     TooManyComponents,
-    UnsupportedComposite,
     OutOfMemory,
 };
 
@@ -133,6 +133,92 @@ pub const Transform2D = struct {
             .dx = t.x,
             .dy = t.y,
         };
+    }
+};
+
+/// One part of a glyph that is made of others, for everything that puts them together.
+pub const Component = struct {
+    glyph: u16,
+    flags: u16,
+    a: i32,
+    b: i32,
+    /// 16.16: how much of x and y goes to x, then to y, in the order of the file.
+    transform: ?[4]i32,
+
+    const words = 0x1;
+    const offsets = 0x2;
+    pub const round_offset = 0x4;
+    const one_scale = 0x8;
+    pub const more = 0x20;
+    const two_scales = 0x40;
+    const matrix = 0x80;
+    pub const instructions = 0x100;
+    pub const use_my_metrics = 0x200;
+    const scaled_offset = 0x800;
+    const unscaled_offset = 0x1000;
+
+    /// Null where the glyph ends too early. `at` moves on to the next part.
+    pub fn read(bytes: []const u8, at: *usize) ?Component {
+        if (at.* + 4 > bytes.len) return null;
+        const flags = word(bytes, at.*);
+        const glyph = word(bytes, at.* + 2);
+        const argument_size: usize = if (flags & words != 0) 4 else 2;
+        const numbers: usize = if (flags & one_scale != 0) 1 else if (flags & two_scales != 0) 2 else if (flags & matrix != 0) 4 else 0;
+        const arguments = at.* + 4;
+        const start = arguments + argument_size;
+        const end = start + numbers * 2;
+        if (end > bytes.len) return null;
+        const signed = flags & offsets != 0;
+        const a: i32, const b: i32 = if (flags & words != 0) blk: {
+            const x = word(bytes, arguments);
+            const y = word(bytes, arguments + 2);
+            break :blk if (signed) .{ @as(i16, @bitCast(x)), @as(i16, @bitCast(y)) } else .{ x, y };
+        } else blk: {
+            const x = bytes[arguments];
+            const y = bytes[arguments + 1];
+            break :blk if (signed) .{ @as(i8, @bitCast(x)), @as(i8, @bitCast(y)) } else .{ x, y };
+        };
+        var v: [4]i32 = undefined;
+        for (v[0..numbers], 0..) |*n, i| n.* = @as(i32, @as(i16, @bitCast(word(bytes, start + i * 2)))) * 4;
+        at.* = end;
+        return .{ .glyph = glyph, .flags = flags, .a = a, .b = b, .transform = switch (numbers) {
+            0 => null,
+            1 => .{ v[0], 0, 0, v[0] },
+            2 => .{ v[0], 0, 0, v[1] },
+            else => v,
+        } };
+    }
+
+    pub const Placement = union(enum) {
+        /// By this much, in font units.
+        offset: struct { x: i32, y: i32 },
+        /// So that the second point comes to lie on the first.
+        points: [2]usize,
+    };
+
+    /// Where the part goes, after its transform. The points of the whole glyph
+    /// start at `base` and those of this part at `start`; `end` comes after them.
+    /// Null for points that are not there.
+    pub fn placement(self: Component, base: usize, start: usize, end: usize) ?Placement {
+        if (self.flags & offsets == 0) {
+            const to = base + @as(usize, @intCast(self.a));
+            const from = start + @as(usize, @intCast(self.b));
+            return if (to >= end or from >= end) null else .{ .points = .{ to, from } };
+        }
+        if (self.transform) |t| if (self.flags & (scaled_offset | unscaled_offset) == scaled_offset) {
+            return .{ .offset = .{ .x = mul(self.a, length(t[0], t[2])), .y = mul(self.b, length(t[3], t[1])) } };
+        };
+        return .{ .offset = .{ .x = self.a, .y = self.b } };
+    }
+
+    fn length(a: i32, b: i32) i32 {
+        const x: i32 = @intCast(@abs(a));
+        const y: i32 = @intCast(@abs(b));
+        return if (x > y) x + ((3 * y) >> 3) else y + ((3 * x) >> 3);
+    }
+
+    fn word(bytes: []const u8, at: usize) u16 {
+        return std.mem.readInt(u16, bytes[at..][0..2], .big);
     }
 };
 
@@ -318,13 +404,9 @@ pub const Font = struct {
 
             if (sub_format == 0 and horizontal and !minimum and !cross_stream) {
                 const sub = kern_data[pos + 6 .. end];
-                const val = lookupKernFormat0(sub, left_glyph, right_glyph);
-                if (val != 0) {
-                    if (override) {
-                        total = val;
-                    } else {
-                        total += val;
-                    }
+                // A pair that is there may override with nothing.
+                if (lookupKernFormat0(sub, left_glyph, right_glyph)) |val| {
+                    total = if (override) val else total + val;
                 }
             }
             pos = end;
@@ -445,79 +527,46 @@ pub const Font = struct {
         points: *std.ArrayList(Point),
         contour_ends: *std.ArrayList(u16),
     ) Error!void {
-        const arg_1_and_2_are_words: u16 = 0x0001;
-        const args_are_xy_values: u16 = 0x0002;
-        const more_components: u16 = 0x0020;
-        const we_have_a_scale: u16 = 0x0008;
-        const we_have_an_x_and_y_scale: u16 = 0x0040;
-        const we_have_a_two_by_two: u16 = 0x0080;
-
+        const base = points.items.len;
         var pos: usize = 10;
         while (true) {
             component_count.* += 1;
             if (component_count.* > max_composite_components) return error.TooManyComponents;
-
-            const flags = try readU16(g, pos);
-            const sub_glyph_id = try readU16(g, pos + 2);
-            pos += 4;
-            if (sub_glyph_id >= self.num_glyphs) return error.InvalidGlyphId;
+            const component = Component.read(g, &pos) orelse return error.InvalidGlyph;
 
             var local: Transform2D = .{};
-            if ((flags & arg_1_and_2_are_words) != 0) {
-                const a1 = try readI16(g, pos);
-                const a2 = try readI16(g, pos + 2);
-                pos += 4;
-                if ((flags & args_are_xy_values) != 0) {
-                    local.dx = @floatFromInt(a1);
-                    local.dy = @floatFromInt(a2);
-                } else {
-                    return error.UnsupportedComposite;
-                }
-            } else {
-                if (pos + 2 > g.len) return error.InvalidGlyph;
-                const a1: i8 = @bitCast(g[pos]);
-                const a2: i8 = @bitCast(g[pos + 1]);
-                pos += 2;
-                if ((flags & args_are_xy_values) != 0) {
-                    local.dx = @floatFromInt(a1);
-                    local.dy = @floatFromInt(a2);
-                } else {
-                    return error.UnsupportedComposite;
-                }
-            }
-
-            if ((flags & we_have_a_scale) != 0) {
-                const s = f2dot14(try readI16(g, pos));
-                pos += 2;
-                local.a = s;
-                local.d = s;
-            } else if ((flags & we_have_an_x_and_y_scale) != 0) {
-                local.a = f2dot14(try readI16(g, pos));
-                local.d = f2dot14(try readI16(g, pos + 2));
-                pos += 4;
-            } else if ((flags & we_have_a_two_by_two) != 0) {
-                local.a = f2dot14(try readI16(g, pos));
-                local.b = f2dot14(try readI16(g, pos + 2));
-                local.c = f2dot14(try readI16(g, pos + 4));
-                local.d = f2dot14(try readI16(g, pos + 6));
-                pos += 8;
-            }
-
-            const combined = Transform2D.compose(parent_transform, local);
+            if (component.transform) |t| local = .{ .a = fixed(t[0]), .b = fixed(t[1]), .c = fixed(t[2]), .d = fixed(t[3]) };
+            const start = points.items.len;
             try self.decodeGlyphRecursive(
                 allocator,
-                sub_glyph_id,
-                combined,
+                component.glyph,
+                Transform2D.compose(parent_transform, local),
                 depth + 1,
                 component_count,
                 points,
                 contour_ends,
             );
-
-            if ((flags & more_components) == 0) break;
+            const by: [2]f32 = switch (component.placement(base, start, points.items.len) orelse return error.InvalidGlyph) {
+                .offset => |o| blk: {
+                    const x: f32 = @floatFromInt(o.x);
+                    const y: f32 = @floatFromInt(o.y);
+                    break :blk .{ parent_transform.a * x + parent_transform.c * y, parent_transform.b * x + parent_transform.d * y };
+                },
+                // Both points went through the parent's transform already.
+                .points => |p| .{ points.items[p[0]].x - points.items[p[1]].x, points.items[p[0]].y - points.items[p[1]].y },
+            };
+            for (points.items[start..]) |*p| {
+                p.x += by[0];
+                p.y += by[1];
+            }
+            if (component.flags & Component.more == 0) break;
         }
     }
 };
+
+fn fixed(v: i32) f32 {
+    return @as(f32, @floatFromInt(v)) / 65536.0;
+}
 
 pub fn decodeSimpleGlyph(
     allocator: std.mem.Allocator,
@@ -834,12 +883,13 @@ fn lookupCmapFormat12(sub: []const u8, codepoint: u21, num_glyphs: u16) u16 {
     return @intCast(gid_u32);
 }
 
-fn lookupKernFormat0(sub: []const u8, left_glyph: u16, right_glyph: u16) i16 {
-    if (sub.len < 8) return 0;
-    const n_pairs = readU16(sub, 0) catch return 0;
-    if (n_pairs > max_kern_pairs) return 0;
+/// Null for a pair that is not listed.
+fn lookupKernFormat0(sub: []const u8, left_glyph: u16, right_glyph: u16) ?i16 {
+    if (sub.len < 8) return null;
+    const n_pairs = readU16(sub, 0) catch return null;
+    if (n_pairs > max_kern_pairs) return null;
     const pairs_bytes = @as(usize, n_pairs) * 6;
-    if (8 + pairs_bytes > sub.len) return 0;
+    if (8 + pairs_bytes > sub.len) return null;
 
     const target: u32 = (@as(u32, left_glyph) << 16) | @as(u32, right_glyph);
     var lo: usize = 0;
@@ -847,16 +897,16 @@ fn lookupKernFormat0(sub: []const u8, left_glyph: u16, right_glyph: u16) i16 {
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const off = 8 + mid * 6;
-        const key = readU32(sub, off) catch return 0;
+        const key = readU32(sub, off) catch return null;
         if (target > key) {
             lo = mid + 1;
         } else if (target < key) {
             hi = mid;
         } else {
-            return readI16(sub, off + 4) catch 0;
+            return readI16(sub, off + 4) catch null;
         }
     }
-    return 0;
+    return null;
 }
 
 /// How many fonts the file holds.
@@ -871,10 +921,6 @@ fn memberOffset(data: []const u8, index: u32) Error!usize {
     const offset = try readU32(data, 12 + @as(usize, index) * 4);
     if (offset > data.len) return error.InvalidTableBounds;
     return offset;
-}
-
-fn f2dot14(raw: i16) f32 {
-    return @as(f32, @floatFromInt(raw)) / 16384.0;
 }
 
 fn sliceAt(data: []const u8, offset: u32, length: u32) Error![]const u8 {

@@ -44,7 +44,15 @@ pub const Row = struct {
     }
 };
 
-pub const Bounds = struct { left: i32, right: i32, bottom: i32 };
+pub const Bounds = struct {
+    left: i32,
+    right: i32,
+    bottom: i32,
+    /// The columns that the edges stay in, which hold those from `left` to
+    /// `right`. Edges that go further than these need them, or their parts at
+    /// the sides are wrong. Null for the same columns.
+    reach: ?[2]i32 = null,
+};
 
 /// Walks sorted edges that end with `Edge.tail` and calls `sink.row(Row)` for
 /// every row with coverage, from top to bottom. A row's slices are only valid
@@ -52,12 +60,15 @@ pub const Bounds = struct { left: i32, right: i32, bottom: i32 };
 pub fn walk(sink: anytype, edges: []Edge, bounds: Bounds, masked: bool) void {
     std.debug.assert(bounds.right - bounds.left <= trapezoid.max_width);
     if (edges.len < 3) return;
+    const reach = bounds.reach orelse .{ bounds.left, bounds.right };
     var walker: Walker(@TypeOf(sink)) = .{
         .sink = sink,
         .masked = masked,
         .left = bounds.left,
         .right = bounds.right,
         .bottom = bounds.bottom,
+        .min_x = fromInt(reach[0]),
+        .max_x = fromInt(reach[1]),
     };
     @memset(walker.storage(), 0);
     walker.run(edges);
@@ -71,6 +82,9 @@ fn Walker(comptime Sink: type) type {
         left: i32,
         right: i32,
         bottom: i32,
+        /// What the edges are kept between. Only the cells from `left` to `right` are kept.
+        min_x: Fixed,
+        max_x: Fixed,
 
         /// The pending row.
         y: ?i32 = null,
@@ -142,8 +156,8 @@ fn Walker(comptime Sink: type) type {
             var left = &edges[0];
             var right = &edges[1];
             var next: usize = 2;
-            const min_x = fromInt(self.left);
-            const max_x = fromInt(self.right);
+            const min_x = self.min_x;
+            const max_x = self.max_x;
             const stop = fromInt(self.bottom);
             var y = @max(left.upper_y, right.upper_y);
 
@@ -231,15 +245,13 @@ fn Walker(comptime Sink: type) type {
             }
             if (b < a) return self.add(a - 1, partOf(255, mul(height, x1 - x0)));
             self.add(a - 1, partOf(255, mul(height, fromInt(a) - x0)));
-            var x = a;
-            while (x < b) : (x += 1) self.add(x, partOf(255, height));
+            self.addAll(a, b, partOf(255, height));
             self.add(b, partOf(255, mul(height, x1 - fromInt(b))));
         }
 
         pub fn covered(self: *Self, x0: i32, x1: i32, full: u8) void {
             if (full == 255) return self.setFull(x0, x1);
-            var x = x0;
-            while (x < x1) : (x += 1) self.add(x, full);
+            self.addAll(x0, x1, full);
         }
 
         pub fn cells(self: *Self, start: i32, alphas: []const u8, full: u8) void {
@@ -275,6 +287,13 @@ fn Walker(comptime Sink: type) type {
         fn add(self: *Self, x: i32, alpha: u8) void {
             self.summed = true;
             if (self.cell(x)) |c| c.* +|= alpha;
+        }
+
+        fn addAll(self: *Self, x0: i32, x1: i32, alpha: u8) void {
+            if (x0 >= x1) return;
+            self.summed = true;
+            var x = @max(x0, self.left - 1);
+            while (x < @min(x1, self.right + 1)) : (x += 1) self.add(x, alpha);
         }
 
         fn setFull(self: *Self, x0: i32, x1: i32) void {

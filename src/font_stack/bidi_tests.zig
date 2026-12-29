@@ -214,3 +214,15 @@ test "only text with letters from right to left needs levels" {
     for ([_][]const u8{ "", "text", "\u{E9}\u{416}", "\u{4E2D}\u{2026}\u{1F600}", "\xFF\xD7" }) |text| try testing.expect(!bidi.isNeeded(text));
     for ([_][]const u8{ "a\u{5D0}", "\u{4E2D}\u{627}", "\u{202E}abc", "\u{661}" }) |text| try testing.expect(bidi.isNeeded(text));
 }
+
+test "text whose places do not fit into 32 bits is refused before it is read" {
+    if (@bitSizeOf(usize) <= 32) return error.SkipZigTest;
+    // Nothing is there. Only the length may be looked at.
+    var start: [*]const u8 = "";
+    _ = &start;
+    var none: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    for ([_]usize{ std.math.maxInt(u32), 1 << 32 }) |len| {
+        try testing.expectError(error.OutOfMemory, bidi.levels(none.allocator(), start[0..len], null));
+        try testing.expect(!none.has_induced_failure);
+    }
+}

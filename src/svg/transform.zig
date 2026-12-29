@@ -44,6 +44,21 @@ pub fn direction(dx: f32, dy: f32) ?Point {
     return .{ .x = @floatCast(x / len), .y = @floatCast(y / len) };
 }
 
+/// Undoes a matrix. It divides only at the end: the coefficients of an inverse
+/// are rounded even in double precision, and a point that lies exactly on an
+/// edge would end up beside it.
+pub const Inverse = struct {
+    matrix: Matrix,
+    det: f64,
+
+    pub fn apply(self: Inverse, x: f64, y: f64) [2]f64 {
+        const m = self.matrix;
+        const dx = x - m.e;
+        const dy = y - m.f;
+        return .{ (dx * m.d - dy * m.c) / self.det, (dy * m.a - dx * m.b) / self.det };
+    }
+};
+
 /// 2D affine matrix representing:
 /// | a c e |
 /// | b d f |
@@ -89,6 +104,13 @@ pub const Matrix = struct {
             .e = (self.c * self.f - self.d * self.e) * inv,
             .f = (self.b * self.e - self.a * self.f) * inv,
         };
+    }
+
+    /// The way back in double precision, or null if there is none.
+    pub fn exactInverse(self: Matrix) ?Inverse {
+        const det = @as(f64, self.a) * self.d - @as(f64, self.b) * self.c;
+        for ([_]f64{ det, self.a, self.b, self.c, self.d, self.e, self.f }) |v| if (!std.math.isFinite(v)) return null;
+        return if (det == 0.0) null else .{ .matrix = self, .det = det };
     }
 
     fn inverseWide(self: Matrix) ?Matrix {

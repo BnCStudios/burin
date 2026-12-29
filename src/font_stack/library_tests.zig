@@ -257,6 +257,31 @@ test "a glyph that lay past the budget of faces is found once its face is loaded
     }
 }
 
+test "families searched by name count towards the budget of faces" {
+    const letters = try synthetic.build(testing.allocator, .{ .include_format12 = false });
+    defer testing.allocator.free(letters);
+    var files: Files = .{ .good = letters };
+    const names = comptime blk: {
+        var all: [40][]const u8 = undefined;
+        for (&all, 0..) |*name, i| name.* = std.fmt.comptimePrint("Family {d}", .{i});
+        break :blk all;
+    };
+    var l: Library = .init(testing.allocator, .{ .families = .{ .fallback = &names }, .loader = .{ .ctx = &files, .load = Files.load } });
+    defer l.deinit();
+    for (names) |name| {
+        var description: describe.Description = .{};
+        @memcpy(description.names[0].bytes[0..name.len], name);
+        description.names[0].len = @intCast(name.len);
+        try l.addPath(name, 0, description);
+    }
+    const choice = try l.select("Family 0", 400, false);
+    // The first face and 32 more, however often the character is looked up.
+    for (0..3) |_| {
+        try testing.expectEqual(0, (try l.find(choice, 0x4E2D)).?.glyph);
+        try testing.expectEqual(33, files.loads);
+    }
+}
+
 test "text goes on when only a face after many broken ones can be read" {
     const good = try synthetic.build(testing.allocator, .{});
     defer testing.allocator.free(good);
@@ -312,25 +337,39 @@ test "without fonts there are no glyphs" {
     try testing.expectEqual(null, try l.lineMetrics(choice, 16));
 }
 
-fn drawText(allocator: std.mem.Allocator, bytes: []const u8) !void {
-    var l: Library = .init(allocator, .{ .families = .{ .fallback = &.{"Shapes"} } });
+fn drawText(allocator: std.mem.Allocator, bytes: []const u8, whole: bool) !void {
+    var l: Library = .init(allocator, .{ .families = .{ .fallback = &.{"Shapes"}, .whole_pixels = whole } });
     defer l.deinit();
     l.glyphs.max_entries = 2;
     try l.addBytes(bytes);
-    const choice = try l.select("Shapes, serif", 700, true);
+    const choice = try l.select(if (whole) "serif" else "Shapes, serif", 700, !whole);
     for (0..2) |_| {
         var glyphs = l.shaper(choice, 16, "ABC\u{1F600}?");
         while (try glyphs.next()) |g| {
             _ = try l.mask(g.use, g.glyph, 16, 1);
             _ = try l.mask(.{ .face = g.use.face }, g.glyph, 16, 1);
+            try testing.expectEqual(whole, g.use.whole);
         }
+    }
+    if (whole) {
+        const loaded = (try l.loadedFace(0)).?;
+        try testing.expect(loaded.programs.get(@bitCast(@as(f32, 16))).?.?.advances.count() > 0);
     }
 }
 
 test "text drawing survives running out of memory at any point" {
     const bytes = try synthetic.build(testing.allocator, .{ .ligature = true, .pair_table = true });
     defer testing.allocator.free(bytes);
-    try testing.checkAllAllocationFailures(testing.allocator, drawText, .{bytes});
+    try testing.checkAllAllocationFailures(testing.allocator, drawText, .{ bytes, false });
+    // A font whose instructions fit its glyphs, and decide how wide they are.
+    const instructed = try synthetic.build(testing.allocator, .{ .instructions = .{
+        .font = &.{ 0xB0, 2, 0x2C, 0x2F, 0x2D },
+        .control_values = &.{ 0xB1, 4, 3, 0x8E },
+        .values = &.{ 650, 100 },
+        .box = &.{ 0x00, 0xB1, 1, 2, 0x2B, 0xB1, 0, 2, 0x2B, 0x30, 0x01, 0xB1, 5, 64, 0x38 },
+    } });
+    defer testing.allocator.free(instructed);
+    try testing.checkAllAllocationFailures(testing.allocator, drawText, .{ instructed, true });
 }
 
 test "shaping goes on where it was after running out of memory" {
@@ -390,7 +429,7 @@ test "a damaged font draws something or nothing" {
             const at = random.random().intRangeLessThan(usize, 12 + 16 * 12, bytes.len);
             damaged[at] = random.random().int(u8);
         }
-        try drawText(testing.allocator, damaged);
+        try drawText(testing.allocator, damaged, false);
     }
 }
 
@@ -520,4 +559,22 @@ test "sizes without sense give metrics, widths and masks" {
             }
         }
     }
+}
+
+test "sizes that are drawn without instructions are measured without them" {
+    // The instructions make each letter a pixel wider.
+    var fonts: Fonts = try .init(.{ .families = .{ .whole_pixels = true } }, &.{.{ .instructions = .{
+        .font = &.{0x18},
+        .control_values = &.{ 0xB1, 4, 3, 0x8E },
+        .box = &.{ 0x01, 0xB1, 5, 64, 0x38 },
+    } }});
+    defer fonts.deinit();
+    const l = &fonts.library;
+    const use = try fonts.faceOf("Nowhere", 400, false);
+    try testing.expect(use.whole);
+    // A is 0.7 of the size wide.
+    try testing.expectEqual(700 + 1, try l.advance(use, 1, 1000));
+    try testing.expectEqual(770, try l.advance(use, 1, 1100));
+    try testing.expectEqual(1400, try l.advance(use, 1, 2000));
+    try testing.expectEqual(1, (try l.loadedFace(0)).?.programs.count());
 }

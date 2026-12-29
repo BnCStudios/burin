@@ -12,6 +12,7 @@ const bytecode = @import("bytecode.zig");
 
 const Point = state.Point;
 const Flags = state.Flags;
+const Component = ttf.Component;
 const phantom_count = 4;
 
 const Error = error{ OutOfMemory, Malformed };
@@ -72,6 +73,9 @@ pub const Program = struct {
         const prep = font.lookupTable("prep".*) orelse &.{};
         if (fpgm.len == 0 and prep.len == 0) return null;
         if (!(size > 0) or size > max_size) return null;
+        const values = font.lookupTable("cvt ".*) orelse &.{};
+        // Every size keeps its own, and every glyph takes a copy.
+        if (values.len / 2 > max_control_values) return null;
         var arena_state: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -80,7 +84,6 @@ pub const Program = struct {
         const flags = if (font.lookupTable("head".*)) |head| word(head, 16) else 0;
         const scale = hint_metrics.Scale.plain(if (flags & 8 != 0) @round(size) else size, units).x;
         const limits: Limits = .of(font);
-        const values = font.lookupTable("cvt ".*) orelse &.{};
         self.* = .{
             .arena = undefined,
             .font = font,
@@ -117,7 +120,10 @@ pub const Program = struct {
                 .storage = self.storage,
             },
         };
-        const failed = if (machine.run(.font)) machine.run(.control_values) else |e| e;
+        const failed = if (machine.run(.font)) blk: {
+            machine.steps = 0;
+            break :blk machine.run(.control_values);
+        } else |e| e;
         failed catch {
             arena_state.deinit();
             return null;
@@ -129,6 +135,7 @@ pub const Program = struct {
     }
 
     const max_size = 2048;
+    const max_control_values = 1 << 15;
     /// Past any mask, and small enough to add and multiply.
     const far = 1 << 20;
 
@@ -241,6 +248,8 @@ const Loader = struct {
     /// Where the glyph starts and ends on the line, and above and below it.
     phantom: [phantom_count]Point = @splat(.{}),
     components: usize = 0,
+    /// What the instructions of all parts took so far. The glyph has one limit.
+    steps: usize = 0,
 
     fn load(self: *Loader, glyph: u16, depth: usize) Error!void {
         const font = self.program.font;
@@ -312,6 +321,9 @@ const Loader = struct {
     /// Lets a glyph's instructions move `points`, the last of which are the phantom ones.
     fn run(self: *Loader, code: []const u8, unscaled: []const Point, points: []Point, flags: []Flags, ends: []const u16, composite: bool) error{OutOfMemory}!void {
         const program = self.program;
+        // Copying these for every part is work as well.
+        self.steps += (program.cvt.len + program.storage.len + program.twilight_flags.len * 4) / 16;
+        if (self.steps > bytecode.max_steps) return;
         const original = try self.arena.dupe(Point, points);
         for (points[points.len - phantom_count ..]) |*p| p.* = rounded(p.*);
         @memcpy(self.memory.cvt, program.cvt);
@@ -321,6 +333,7 @@ const Loader = struct {
         var machine: bytecode.Machine = .{
             .code = .{ program.code[0], program.code[1], code },
             .axes = program.axes,
+            .steps = self.steps,
             .memory = self.memory,
             .graphics = .{
                 .kept = program.kept,
@@ -333,6 +346,7 @@ const Loader = struct {
         };
         // What a program did before it failed stays, as in FreeType.
         machine.run(.glyph) catch {};
+        self.steps = machine.steps;
         if (!machine.graphics.compatible) self.phantom = points[points.len - phantom_count ..][0..phantom_count].*;
     }
 
@@ -357,21 +371,17 @@ const Loader = struct {
                     .y = state.mul(p.x, t[1]) +% state.mul(p.y, t[3]),
                 };
             };
-            const offset: Point = if (component.flags & Component.offsets != 0) blk: {
-                var p: Point = .{ .x = component.a, .y = component.b };
-                if (component.transform) |t| if (component.flags & (Component.scaled_offset | Component.unscaled_offset) == Component.scaled_offset) {
-                    p = .{ .x = state.mul(p.x, length(t[0], t[2])), .y = state.mul(p.y, length(t[3], t[1])) };
-                };
-                p = self.scaled(p);
-                if (component.flags & Component.round_offset != 0 and !self.program.off) p.y = state.round(p.y);
-                break :blk p;
-            } else blk: {
-                const i = base + @as(usize, @intCast(component.a));
-                const j = start + @as(usize, @intCast(component.b));
-                if (i >= self.points.items.len or j >= self.points.items.len) return error.Malformed;
-                const to = self.points.items[i];
-                const from = self.points.items[j];
-                break :blk .{ .x = to.x -% from.x, .y = to.y -% from.y };
+            const offset: Point = switch (component.placement(base, start, self.points.items.len) orelse return error.Malformed) {
+                .offset => |o| blk: {
+                    var p = self.scaled(.{ .x = o.x, .y = o.y });
+                    if (component.flags & Component.round_offset != 0 and !self.program.off) p.y = state.round(p.y);
+                    break :blk p;
+                },
+                .points => |p| blk: {
+                    const to = self.points.items[p[0]];
+                    const from = self.points.items[p[1]];
+                    break :blk .{ .x = to.x -% from.x, .y = to.y -% from.y };
+                },
             };
             for (added) |*p| p.* = .{ .x = p.x +% offset.x, .y = p.y +% offset.y };
             has_code = has_code or component.flags & Component.instructions != 0;
@@ -396,63 +406,5 @@ const Loader = struct {
         try self.run(code[0..code_len], unscaled, points, flags, ends, true);
         @memcpy(self.points.items[base..], points[0..count]);
         @memcpy(self.flags.items[base..], flags[0..count]);
-    }
-
-    fn length(a: i32, b: i32) i32 {
-        const x: i32 = @intCast(@abs(a));
-        const y: i32 = @intCast(@abs(b));
-        return if (x > y) x + ((3 * y) >> 3) else y + ((3 * x) >> 3);
-    }
-};
-
-const Component = struct {
-    glyph: u16,
-    flags: u16,
-    a: i32,
-    b: i32,
-    /// 16.16: how much of x and y goes to x, then to y, in the order of the file.
-    transform: ?[4]i32,
-
-    const words = 0x1;
-    const offsets = 0x2;
-    const round_offset = 0x4;
-    const one_scale = 0x8;
-    const more = 0x20;
-    const two_scales = 0x40;
-    const matrix = 0x80;
-    const instructions = 0x100;
-    const use_my_metrics = 0x200;
-    const scaled_offset = 0x800;
-    const unscaled_offset = 0x1000;
-
-    fn read(bytes: []const u8, at: *usize) ?Component {
-        if (at.* + 4 > bytes.len) return null;
-        const flags = word(bytes, at.*);
-        const glyph = word(bytes, at.* + 2);
-        const argument_size: usize = if (flags & words != 0) 4 else 2;
-        const numbers: usize = if (flags & one_scale != 0) 1 else if (flags & two_scales != 0) 2 else if (flags & matrix != 0) 4 else 0;
-        const arguments = at.* + 4;
-        const start = arguments + argument_size;
-        const end = start + numbers * 2;
-        if (end > bytes.len) return null;
-        const signed = flags & offsets != 0;
-        const a: i32, const b: i32 = if (flags & words != 0) blk: {
-            const x = word(bytes, arguments);
-            const y = word(bytes, arguments + 2);
-            break :blk if (signed) .{ @as(i16, @bitCast(x)), @as(i16, @bitCast(y)) } else .{ x, y };
-        } else blk: {
-            const x = bytes[arguments];
-            const y = bytes[arguments + 1];
-            break :blk if (signed) .{ @as(i8, @bitCast(x)), @as(i8, @bitCast(y)) } else .{ x, y };
-        };
-        var v: [4]i32 = undefined;
-        for (v[0..numbers], 0..) |*n, i| n.* = @as(i32, @as(i16, @bitCast(word(bytes, start + i * 2)))) * 4;
-        at.* = end;
-        return .{ .glyph = glyph, .flags = flags, .a = a, .b = b, .transform = switch (numbers) {
-            0 => null,
-            1 => .{ v[0], 0, 0, v[0] },
-            2 => .{ v[0], 0, 0, v[1] },
-            else => v,
-        } };
     }
 };
