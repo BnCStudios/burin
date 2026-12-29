@@ -188,6 +188,16 @@ test "stops that share an offset keep their edge many periods on" {
         "</linearGradient><rect width='130' height='1' fill='url(#g)'/></svg>", null, &.{ .{ 117, 0, 1 }, .{ 124, 0, 1 } });
 }
 
+test "a pixel that only just misses a stop has no color outside the two around it" {
+    // The first pixel is at .5, which passes for the second stop but not for the third.
+    var image = try root.renderSvg(gpa, "<svg width='1' height='1'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='1'>" ++
+        "<stop stop-color='#808080'/><stop offset='.5000000000000008' stop-color='#808080'/><stop offset='.500000000000001' stop-color='#fff'/>" ++
+        "</linearGradient><rect width='1' height='1' fill='url(#g)'/></svg>", null, null, .{});
+    defer image.deinit();
+    const c = image.getPixel(0, 0);
+    try std.testing.expectEqual([4]u8{ 128, 128, 128, 255 }, [4]u8{ c.r, c.g, c.b, c.a });
+}
+
 test "a pixel just where stops share an offset has the color after them" {
     // Few of these offsets are exact in either precision.
     inline for (.{ .{ ".4", "1.25", 0 }, .{ ".1", "5", 0 }, .{ ".3", "5", 1 }, .{ "35%", "10", 3 }, .{ "70%", "5", 3 }, .{ "95%", "10", 9 } }) |case| {

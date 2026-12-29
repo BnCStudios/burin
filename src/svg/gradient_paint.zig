@@ -75,7 +75,8 @@ pub const Sampler = struct {
         if (t < stops[0].offset and !self.meets(t, stops[0].offset, offset, dev_x, dev_y)) return stopColor(stops[0]);
         for (stops[0 .. stops.len - 1], stops[1..]) |s0, s1| {
             if (!(t < s1.offset) or self.meets(t, s1.offset, offset, dev_x, dev_y)) continue;
-            const u: f32 = @floatCast((t - s0.offset) / (s1.offset - s0.offset));
+            // Below zero just before a stop that `t` passed for.
+            const u: f32 = @floatCast(std.math.clamp((t - s0.offset) / (s1.offset - s0.offset), 0.0, 1.0));
             const c0 = stopColor(s0);
             const c1 = stopColor(s1);
             return .{
