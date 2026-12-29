@@ -206,8 +206,9 @@ const Stage = struct {
         const bin = try self.join(&.{ self.paths.wasi, "bin" });
         try environ.put("PATH", try std.mem.concat(self.arena, u8, &.{ bin, ":", environ.get("PATH") orelse "" }));
         try environ.put("BLOOD_CC", try self.join(&.{ bin, "clang" }));
-        // The compiler refuses one that others could write to.
-        const cache = try self.join(&.{ self.paths.work, "blood-cache" });
+        // The compiler refuses one that others could write to, and one inside a checkout.
+        const caches = environ.get("XDG_CACHE_HOME") orelse try self.join(&.{ environ.get("HOME") orelse return error.NoHome, ".cache" });
+        const cache = try self.join(&.{ caches, "burin-bench-web", "blood" });
         _ = try Dir.cwd().createDirPathStatus(self.io, cache, .fromMode(0o700));
         try environ.put("BLOOD_CACHE_DIR", cache);
         for (variants) |variant| {

@@ -23,6 +23,8 @@ zig build bench-web -- --smoke --targets vanillajs,burin-dom --ops create_1k,swa
 - `rustup`, for Dioxus; the toolchain goes to `zig-out/work` and leaves yours alone
 - The shared libraries of a desktop Chrome, such as `libcups2` and `libnss3`
 
+Everything stays in `bench/web`, apart from Zig's own cache and that of the Blood compiler, which refuses to have it in a checkout. That one is `~/.cache/burin-bench-web`.
+
 Zig fetches the rest, at the versions and hashes in `build.zig.zon`: Chrome for Testing, js-framework-benchmark, blood-web, Blood, wasm-bindgen, Binaryen and the WASI SDK. Any other browser version is refused.
 
 ## What it does
