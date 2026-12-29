@@ -129,7 +129,7 @@ pub fn main() !void {
 
 Use `ga.prewarm` to prepare a font/scale batch (failures leave the atlas unchanged). For retained CPU surfaces, keep `burin.cpu_raster.DamageRenderer` alive across frames and call `invalidate()` if another writer touches the surface.
 
-For retained **tiled** surfaces, keep the grid, tracker, and pixels alive per buffer, call `tracker.markFull(width, height)` on first frame or buffer/background changes, and upload only the returned rectangles:
+For retained **tiled** surfaces, keep the grid, tracker, and pixels alive per buffer, call `tracker.markFull(width, height)` **after** diffing using **logical** dimensions on the first frame or buffer/background changes, and upload only the returned rectangles:
 
 ```zig
 var slots: [16]burin.cpu_raster.PixelRect = undefined;
@@ -141,7 +141,7 @@ for (drawn.rects) |r| {
 }
 ```
 
-If you track damage yourself, use `burin.cpu_raster.damagePixelRects` (pass atlas generations via `tracker.diffInstancesWithAtlases` when atlases can change).
+If you track damage yourself, use `burin.cpu_raster.damagePixelRects` (pass atlas generations via `tracker.diffInstancesWithAtlases` when atlases can change; if an atlas is replaced reusing the same generation, call `markFull` or use the tiled helper above, which also checks atlas identity).
 
 To verify transparent cutouts, input hit targets, or animation smoothness, use `burin.ui_verifier.firstCutoutChange`, `burin.screen_test.verify`, and `burin.ui_verifier.verifyNodeMotion`:
 
