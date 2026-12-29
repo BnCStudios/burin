@@ -44,7 +44,7 @@ pub const Sampler = struct {
         const offset = self.geometry.offset(.{ .x = place[0], .y = place[1] }) orelse return stopColor(self.stops[self.stops.len - 1]);
         // A period begins at a whole number, and just before it lies the other end.
         const whole = @round(offset);
-        const raw_t = if (self.meets(offset, whole, dev_x, dev_y)) whole else offset;
+        const raw_t = if (self.meets(offset, whole, offset, dev_x, dev_y)) whole else offset;
         const t = switch (self.spread) {
             .pad => raw_t,
             .repeat => raw_t - @floor(raw_t),
@@ -53,27 +53,28 @@ pub const Sampler = struct {
                 break :blk if (m <= 1.0) m else 2.0 - m;
             },
         };
-        return self.colorAt(t, dev_x, dev_y);
+        return self.colorAt(t, offset, dev_x, dev_y);
     }
 
-    /// Whether `t` is `edge`, or only misses it by rounding.
-    fn meets(self: *const Sampler, t: f64, edge: f64, dev_x: f64, dev_y: f64) bool {
+    /// Whether `t` is `edge`, or only misses it by rounding. That is as large as it
+    /// was for `offset`, from which `t` comes: whole periods less do not lessen it.
+    fn meets(self: *const Sampler, t: f64, edge: f64, offset: f64, dev_x: f64, dev_y: f64) bool {
         const miss = @abs(t - edge);
         // Few pixels are this close, and none further away counts.
         if (miss == 0.0 or !(miss < 1e-9)) return miss == 0.0;
         const terms = self.to_pixels.terms(dev_x, dev_y);
-        return miss <= 4.0 * std.math.floatEps(f64) * self.geometry.terms(.{ .x = terms[0], .y = terms[1] }, @abs(t));
+        return miss <= 4.0 * std.math.floatEps(f64) * self.geometry.terms(.{ .x = terms[0], .y = terms[1] }, @abs(offset));
     }
 
     /// The color at `t`: the first stop before all of them, the last one after them,
     /// at the offset that several share, and where `t` has no order. In double
     /// precision up to the place between two stops: rounded to single, `t` could end
     /// up on the other side of one.
-    fn colorAt(self: *const Sampler, t: f64, dev_x: f64, dev_y: f64) svg.Color {
+    fn colorAt(self: *const Sampler, t: f64, offset: f64, dev_x: f64, dev_y: f64) svg.Color {
         const stops = self.stops;
-        if (t < stops[0].offset and !self.meets(t, stops[0].offset, dev_x, dev_y)) return stopColor(stops[0]);
+        if (t < stops[0].offset and !self.meets(t, stops[0].offset, offset, dev_x, dev_y)) return stopColor(stops[0]);
         for (stops[0 .. stops.len - 1], stops[1..]) |s0, s1| {
-            if (!(t < s1.offset) or self.meets(t, s1.offset, dev_x, dev_y)) continue;
+            if (!(t < s1.offset) or self.meets(t, s1.offset, offset, dev_x, dev_y)) continue;
             const u: f32 = @floatCast((t - s0.offset) / (s1.offset - s0.offset));
             const c0 = stopColor(s0);
             const c1 = stopColor(s1);

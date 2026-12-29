@@ -181,6 +181,13 @@ test "an offset just before stops that share one has the color before them" {
     try expectShares(start ++ ".99999998" ++ end, null, &.{.{ 0, 0, 1 }});
 }
 
+test "stops that share an offset keep their edge many periods on" {
+    // The pixels are 87.5 and 122.5 periods from the start.
+    const edges = "<stop stop-color='red'/><stop offset='.5' stop-color='red'/><stop offset='.5' stop-color='blue'/><stop offset='1' stop-color='blue'/>";
+    try expectShares("<svg width='130' height='1'><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='100' x2='100.2' spreadMethod='repeat'>" ++ edges ++
+        "</linearGradient><rect width='130' height='1' fill='url(#g)'/></svg>", null, &.{ .{ 117, 0, 1 }, .{ 124, 0, 1 } });
+}
+
 test "a pixel just where stops share an offset has the color after them" {
     // Few of these offsets are exact in either precision.
     inline for (.{ .{ ".4", "1.25", 0 }, .{ ".1", "5", 0 }, .{ ".3", "5", 1 }, .{ "35%", "10", 3 }, .{ "70%", "5", 3 }, .{ "95%", "10", 9 } }) |case| {
