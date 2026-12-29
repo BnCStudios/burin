@@ -58,6 +58,7 @@ pub const svg = @import("svg/root.zig");
 pub const svg_export = @import("svg_export.zig");
 pub const cpu_raster = @import("cpu_raster.zig");
 pub const box_paint = @import("box_paint/root.zig");
+pub const font_stack = @import("font_stack/root.zig");
 pub const effect_ir = @import("effect_ir.zig");
 pub const materials = @import("materials.zig");
 pub const fx = @import("fx.zig");
@@ -151,6 +152,7 @@ test {
     _ = svg_export;
     _ = cpu_raster;
     _ = box_paint;
+    _ = font_stack;
     _ = effect_ir;
     _ = materials;
     _ = fx;

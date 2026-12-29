@@ -20,7 +20,7 @@ Pointers only. The linked files are the source of truth.
 - [src/components.zig](src/components.zig) - typed component apps
 - [src/etch.zig](src/etch.zig) - Etch compositor
 - [src/mesh](src/mesh) - separate `burin_mesh` module
-- [src/box_paint/root.zig](src/box_paint/root.zig), [src/image_codec/root.zig](src/image_codec/root.zig), [src/svg/root.zig](src/svg/root.zig) - standalone painters and decoders
+- [src/box_paint/root.zig](src/box_paint/root.zig), [src/font_stack/root.zig](src/font_stack/root.zig), [src/image_codec/root.zig](src/image_codec/root.zig), [src/svg/root.zig](src/svg/root.zig) - standalone painters, fonts and decoders
 - [include/burin.h](include/burin.h) - C ABI
 - [hosts](hosts) - platform hosts; [hosts/web/README.md](hosts/web/README.md) has the web app export contract
 - [shaders](shaders) - generated from [src/shader_gen.zig](src/shader_gen.zig) and [src/mesh/shader.zig](src/mesh/shader.zig)
