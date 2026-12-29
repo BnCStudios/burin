@@ -1,5 +1,6 @@
 //! Everything of the benchmark that needs no browser. `zig build test` runs its tests.
 
+pub const canvas = @import("canvas.zig");
 pub const gates = @import("gates.zig");
 pub const labels = @import("labels.zig");
 pub const model = @import("model.zig");
@@ -13,6 +14,7 @@ pub const trace = @import("trace.zig");
 pub const words = @import("words.zig");
 
 test {
+    _ = canvas;
     _ = gates;
     _ = labels;
     _ = model;

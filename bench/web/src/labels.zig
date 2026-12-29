@@ -99,6 +99,27 @@ pub const Label = struct {
     }
 };
 
+/// A label as a string of its own, which is what the other targets keep for each row.
+pub const Text = struct {
+    bytes: []u8,
+
+    pub fn draw(gpa: std.mem.Allocator, random: *Random, variant: Variant) std.mem.Allocator.Error!Text {
+        var buf: [max_len]u8 = undefined;
+        return .{ .bytes = try gpa.dupe(u8, Label.draw(random).write(variant, &buf)) };
+    }
+
+    pub fn deinit(self: *Text, gpa: std.mem.Allocator) void {
+        gpa.free(self.bytes);
+        self.* = undefined;
+    }
+
+    pub fn update(self: *Text, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+        const len = self.bytes.len;
+        self.bytes = try gpa.realloc(self.bytes, len + suffix.len);
+        @memcpy(self.bytes[len..], suffix);
+    }
+};
+
 const testing = std.testing;
 
 test "every page can draw the same words" {
@@ -119,6 +140,24 @@ test "a label has its three words and one suffix for each update" {
     const label: Label = .{ .adjective = 0, .colour = 1, .noun = 12, .updates = 2 };
     try testing.expectEqualStrings("pretty yellow keyboard !!! !!!", label.write(.ascii, &buf));
     try testing.expectEqualStrings("hübsch κίτρινο ħàĸļăвіатура !!! !!!", label.write(.utf8, &buf));
+}
+
+test "a label of its own reads like the one that the driver expects" {
+    for (std.enums.values(Variant)) |variant| {
+        var random: Random = .{};
+        var other: Random = .{};
+        for (0..50) |_| {
+            var text: Text = try .draw(testing.allocator, &random, variant);
+            defer text.deinit(testing.allocator);
+            var label: Label = .draw(&other);
+            var buf: [max_len]u8 = undefined;
+            for (0..3) |_| {
+                try testing.expectEqualStrings(label.write(variant, &buf), text.bytes);
+                try text.update(testing.allocator);
+                label.updates += 1;
+            }
+        }
+    }
 }
 
 test "the other words are valid, not ASCII, and safe inside a string literal" {

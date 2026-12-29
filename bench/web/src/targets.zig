@@ -17,11 +17,38 @@ pub const Layout = struct {
     needsWasm: bool = false,
 };
 
+/// What a target does for an operation. Only targets that do the same are compared by numbers.
+pub const Workload = enum {
+    /// Upstream's: a table with an element for every row, kept by its key.
+    keyed_table,
+    /// Every row has elements, but others than upstream's table, and not by a keyed update.
+    other_dom,
+    /// No elements, and only the rows in view.
+    canvas,
+
+    pub fn title(self: Workload) []const u8 {
+        return switch (self) {
+            .keyed_table => "Keyed HTML table",
+            .other_dom => "Other elements",
+            .canvas => "Canvas, only the rows in view",
+        };
+    }
+
+    pub fn description(self: Workload) []const u8 {
+        return switch (self) {
+            .keyed_table => "The work of upstream's keyed benchmark, so these are compared with each other.",
+            .other_dom => "Every row is in the page, but in other elements than upstream's table, and the app says itself what changes instead of comparing lists. The targets above do other work, so there is no ratio and no mean.",
+            .canvas => "Not the work of the targets above: there are no elements, and only the rows in view are drawn. There is no ratio and no mean.",
+        };
+    }
+};
+
 pub const Target = struct {
     id: []const u8,
     name: []const u8,
     source: []const u8,
     license: []const u8,
+    workload: Workload = .keyed_table,
     /// Null for a canvas, which has no rows in the DOM.
     layout: ?Layout,
     notes: []const []const u8 = &.{},
@@ -91,6 +118,7 @@ pub const all = [_]Target{
         .name = "Burin DOM patches",
         .source = "bench/web/apps/burin_dom.zig",
         .license = "Part of this repository",
+        .workload = .other_dom,
         .layout = .{
             .rows = "#rows>div>div>div",
             .id = "p",
@@ -100,10 +128,12 @@ pub const all = [_]Target{
             .needsWasm = true,
         },
         .notes = &.{
+            "**Its patches are written by hand.** The app says for each operation which nodes change, and nothing compares an old list with a new one. The other targets with elements find that out with the update machinery of their framework, except Vanilla JS, which is written by hand too.",
             "The rows are `div`, `p`, `button` and `span` elements in a flexbox instead of a table, because Burin's patches have no table elements.",
             "The selected row is marked by `aria-pressed` on its button instead of a class, because patches cannot set a class.",
             "Each row sits in a slot element, because patches cannot move a node among its siblings. A swap makes two rows change slots.",
             "Burin ships its DOM host as readable source, which is not minified here.",
+            "The elements for a row come to 9.001, because clearing removes the element around the rows as well and creating 1,000 rows makes it again.",
         },
     },
     .{
@@ -111,12 +141,13 @@ pub const all = [_]Target{
         .name = "Burin canvas",
         .source = "bench/web/apps/burin_canvas.zig",
         .license = "Part of this repository",
+        .workload = .canvas,
         .layout = null,
         .notes = &.{
             "**Not the same work.** It draws only the rows in view, on a WebGL2 canvas. Rows have no elements, no accessibility tree, no text selection and no search in the page.",
             "It draws in every animation frame, so its time ends with the commit of the first frame after the input. The GPU process draws after that, which is not in the time.",
             "This browser draws WebGL in software. The script of a frame takes a few milliseconds, but the page waits for the frames that are still being drawn, and that wait is most of the time in this column. With a GPU it would be another number.",
-            "Its checks read the rows from the app's own memory, and compare screenshots before and after each operation to see that the picture changed.",
+            "Its checks read the rows from the app's own memory. Screenshots before and after each operation then have to show, in the list and apart from the header and the scrollbar, text for each row in view, a difference between rows wherever their labels differ, the selection, and a change in exactly the rows that changed. They do not read the text.",
         },
         .no_utf8 = "the font that Burin's glyph atlas has built in covers ASCII only, and the app ships no other",
     },
@@ -132,4 +163,12 @@ test "ids are different, and the baseline is there" {
     for (all, 0..) |target, i| for (all[0..i]) |other| try std.testing.expect(!std.mem.eql(u8, target.id, other.id));
     try std.testing.expect(find(@import("scorecard.zig").baseline) != null);
     try std.testing.expect(find("react") == null);
+}
+
+test "only the targets with upstream's table count as the same work" {
+    for (&all) |*target| {
+        const has_table = if (target.layout) |layout| std.mem.eql(u8, layout.rows, upstream_layout.rows) else false;
+        try std.testing.expectEqual(has_table, target.workload == .keyed_table);
+        try std.testing.expectEqual(target.layout == null, target.workload == .canvas);
+    }
 }

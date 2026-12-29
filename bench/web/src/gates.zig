@@ -47,15 +47,16 @@ pub const Memory = struct {
 /// behind than the plain data of those rows, about 100 bytes each. Whoever keeps more keeps
 /// something that was made to show them. A megabyte is that, in whole WebAssembly pages.
 ///
-/// The heap and the linear memory are judged one by one, so that one cannot hide the other.
+/// This is about the heap alone. Linear memory cannot shrink, so what it has after clearing is the
+/// most that the page ever needed, whether or not the rows were freed. That is reported and not judged.
 pub const max_retained_bytes = 1024 * 1024;
 pub const retained_rows = 10_000;
 
 pub const Retained = struct {
+    /// What the page heap has more than in the idle page.
     heap: f64,
-    wasm: f64,
-    heap_ok: bool,
-    wasm_ok: bool,
+    /// How much the linear memory of WebAssembly grew at its peak. Not judged.
+    wasm_peak_growth: f64,
     ok: bool,
 
     /// The median of what each page kept over its own idle state. `idle` and `cleared` have the
@@ -73,10 +74,8 @@ pub const Retained = struct {
         return .judge(cleared.heap - idle.heap, cleared.wasm - idle.wasm);
     }
 
-    fn judge(heap: f64, wasm: f64) Retained {
-        const heap_ok = heap <= max_retained_bytes;
-        const wasm_ok = wasm <= max_retained_bytes;
-        return .{ .heap = heap, .wasm = wasm, .heap_ok = heap_ok, .wasm_ok = wasm_ok, .ok = heap_ok and wasm_ok };
+    fn judge(heap: f64, wasm_peak_growth: f64) Retained {
+        return .{ .heap = heap, .wasm_peak_growth = wasm_peak_growth, .ok = heap <= max_retained_bytes };
     }
 };
 
@@ -89,17 +88,16 @@ test "only the pinned browser is accepted" {
     }
 }
 
-test "retained memory: either kind alone can fail the gate" {
+test "only the heap can fail the gate, and linear memory does not make up for it" {
     const limit: f64 = max_retained_bytes;
     const idle: Memory = .{ .heap = 5e6, .wasm = 2e6 };
     try testing.expect(Retained.of(idle, idle).ok);
-    try testing.expect(Retained.of(idle, .{ .heap = 5e6 + limit, .wasm = 2e6 + limit }).ok);
-    const heap = Retained.of(idle, .{ .heap = 5e6 + limit + 1, .wasm = 2e6 });
-    try testing.expect(!heap.ok and !heap.heap_ok and heap.wasm_ok);
-    const wasm = Retained.of(idle, .{ .heap = 5e6, .wasm = 2e6 + limit + 65536 });
-    try testing.expect(!wasm.ok and wasm.heap_ok and !wasm.wasm_ok);
-    // A smaller heap does not make up for linear memory.
-    try testing.expect(!Retained.of(idle, .{ .heap = 0, .wasm = 2e6 + 2 * limit }).ok);
+    try testing.expect(Retained.of(idle, .{ .heap = 5e6 + limit, .wasm = 2e6 }).ok);
+    try testing.expect(!Retained.of(idle, .{ .heap = 5e6 + limit + 1, .wasm = 0 }).ok);
+    // Linear memory never shrinks, so this page may have freed every row.
+    const grown = Retained.of(idle, .{ .heap = 5e6, .wasm = 2e6 + 9 * limit });
+    try testing.expect(grown.ok);
+    try testing.expectEqual(9 * limit, grown.wasm_peak_growth);
 }
 
 test "retained memory is compared page by page" {

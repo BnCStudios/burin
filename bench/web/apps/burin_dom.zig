@@ -36,7 +36,7 @@ fn node(key: u32, part: Part) u32 {
     return key * 16 + @backingInt(part);
 }
 
-const Row = struct { key: u32, slot: u32, label: labels.Label };
+const Row = struct { key: u32, slot: u32, label: labels.Text };
 
 pub const capacity = 4096;
 
@@ -59,46 +59,46 @@ pub const App = struct {
             .run => self.replace(gpa, 1000),
             .runlots => self.replace(gpa, 10_000),
             .add => self.append(gpa, 1000),
-            .update => self.update(),
-            .clear => self.clear(),
+            .update => self.update(gpa),
+            .clear => self.clear(gpa),
             .swaprows => self.swap(),
             .table, .body => {},
         };
         const key = id / 16;
         switch (std.enums.fromInt(Part, id % 16) orelse return) {
             .label => self.select(key),
-            .remove, .remove_icon => self.remove(key),
+            .remove, .remove_icon => self.remove(gpa, key),
             else => {},
         }
     }
 
     fn replace(self: *App, gpa: Allocator, count: u32) Allocator.Error!void {
-        self.clear();
+        self.clear(gpa);
         try self.append(gpa, count);
     }
 
     fn append(self: *App, gpa: Allocator, count: u32) Allocator.Error!void {
         try self.rows.ensureUnusedCapacity(gpa, count);
         for (0..count) |_| {
-            self.rows.appendAssumeCapacity(.{ .key = self.next_key, .slot = self.next_key, .label = .draw(&self.random) });
+            self.rows.appendAssumeCapacity(.{ .key = self.next_key, .slot = self.next_key, .label = try .draw(gpa, &self.random, variant) });
             self.next_key += 1;
         }
     }
 
-    fn clear(self: *App) void {
+    fn clear(self: *App, gpa: Allocator) void {
+        for (self.rows.items) |*row| row.label.deinit(gpa);
         self.rows.clearRetainingCapacity();
         self.unsent = 0;
         if (self.has_body) self.queue(self.dom.removeNode(@backingInt(Static.body), 0));
         self.has_body = false;
     }
 
-    fn update(self: *App) void {
+    fn update(self: *App, gpa: Allocator) Allocator.Error!void {
         var i: usize = 0;
-        var buf: [labels.max_len]u8 = undefined;
         while (i < self.rows.items.len) : (i += 10) {
             const row = &self.rows.items[i];
-            row.label.updates += 1;
-            self.queue(self.dom.setText(node(row.key, .label), 0, .button, row.label.write(variant, &buf)));
+            try row.label.update(gpa);
+            self.queue(self.dom.setText(node(row.key, .label), 0, .button, row.label.bytes));
         }
     }
 
@@ -119,9 +119,10 @@ pub const App = struct {
         self.selected = key;
     }
 
-    fn remove(self: *App, key: u32) void {
+    fn remove(self: *App, gpa: Allocator, key: u32) void {
         const place = self.find(key) orelse return;
-        const row = self.rows.orderedRemove(place);
+        var row = self.rows.orderedRemove(place);
+        defer row.label.deinit(gpa);
         self.unsent -= 1;
         self.queue(self.dom.removeNode(node(row.slot, .slot), 0));
     }
@@ -153,13 +154,13 @@ pub const App = struct {
     }
 
     fn insertRow(self: *App, row: Row) void {
-        var buf: [labels.max_len]u8 = undefined;
+        var buf: [10]u8 = undefined;
         const key = row.key;
         self.insert(node(row.slot, .slot), @backingInt(Static.body), .container, "");
         self.insert(node(key, .row), node(row.slot, .slot), .container, "");
         self.insert(node(key, .id), node(key, .row), .text, std.fmt.bufPrint(&buf, "{d}", .{key}) catch unreachable);
         self.insert(node(key, .label_cell), node(key, .row), .container, "");
-        self.insert(node(key, .label), node(key, .label_cell), .button, row.label.write(variant, &buf));
+        self.insert(node(key, .label), node(key, .label_cell), .button, row.label.bytes);
         self.insert(node(key, .remove_cell), node(key, .row), .container, "");
         self.insert(node(key, .remove), node(key, .remove_cell), .button, "");
         self.insert(node(key, .remove_icon), node(key, .remove), .badge, "\u{d7}");

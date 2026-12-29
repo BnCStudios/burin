@@ -5,8 +5,8 @@ const labels = @import("labels.zig");
 const targets = @import("targets.zig");
 const Allocator = std.mem.Allocator;
 
-/// Runs before any script of a page. It replaces `Math.random` by the generator of `labels.zig`
-/// and keeps the exports of WebAssembly instances, for the size of their memory.
+/// Runs before any script of a page. It replaces `Math.random` by the generator of `labels.zig`,
+/// for the targets that call it, and keeps the exports of WebAssembly instances, for the size of their memory.
 pub const preamble = std.fmt.comptimePrint("(() => {{ let state = {d};", .{labels.seed}) ++
     \\
     \\Math.random = () => {
@@ -100,13 +100,23 @@ const canvas_part =
     \\    return { id, label: decoder.decode(new Uint8Array(app().memory.buffer, app().bench_label_ptr(), size)), selected: id === selected };
     \\  });
     \\};
+    \\const box = (kind, number) => {
+    \\  const at = app().bench_target(kind, number);
+    \\  if (at === 0) return null;
+    \\  const [x, y, w, h] = new Float32Array(app().memory.buffer, at, 4);
+    \\  return { x, y, w, h };
+    \\};
+    \\bench.list = () => {
+    \\  const labels = [];
+    \\  for (let found = box(1, 0); found !== null; found = box(1, labels.length)) labels.push(found);
+    \\  return { view: box(3, 0), labels };
+    \\};
     \\bench.point = (part, index) => {
     \\  const kind = ["button", "label", "cross"].indexOf(part);
     \\  const number = kind === 0 ? ["run", "runlots", "add", "update", "clear", "swaprows"].indexOf(index) + 1 : index;
-    \\  const at = app().bench_target(kind, number);
-    \\  if (at === 0) throw new Error("It is not in view");
-    \\  const [x, y, w, h] = new Float32Array(app().memory.buffer, at, 4);
-    \\  return [x + w / 2, y + h / 2];
+    \\  const at = box(kind, number);
+    \\  if (at === null) throw new Error("It is not in view");
+    \\  return [at.x + at.w / 2, at.y + at.h / 2];
     \\};
     \\})();
 ;
