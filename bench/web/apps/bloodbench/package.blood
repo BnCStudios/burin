@@ -1,0 +1,10 @@
+/// The js-framework-benchmark table for blood-web, written for Burin's `bench/web`.
+Package {
+    name: "bloodbench"
+    src: "."
+    entry: "bloodbench.root"
+    deps: [Dep { name: "web", caps: [] }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_*"] }
+}

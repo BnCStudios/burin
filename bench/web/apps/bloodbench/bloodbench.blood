@@ -1,0 +1,262 @@
+/// Keyed rows in a `SlotList`, which blood-web recommends for long flat lists.
+/// The markup, the buttons and the words are those of js-framework-benchmark.
+namespace bloodbench
+
+priv const ADJECTIVES: [str; 25] = [
+    "pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint", "clean", "elegant",
+    "easy", "angry", "crazy", "helpful", "mushy", "odd", "unsightly", "adorable", "important", "inexpensive", "cheap",
+    "expensive", "fancy",
+]
+priv const COLOURS: [str; 11] = [
+    "red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white", "black", "orange",
+]
+priv const NOUNS: [str; 13] = [
+    "table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger", "pizza", "mouse",
+    "keyboard",
+]
+/// `labels.zig` has the same generator and seed.
+priv const SEED: u32 = 0x5EED_2026u32
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Run
+    RunLots
+    Add
+    Update
+    Clear
+    Swap
+    Select(u64)
+    Remove(u64)
+}
+
+pub struct Row {
+    pub id: u64
+    pub rev: u32
+    pub selected: bool
+    pub label: str
+}
+
+@derive(Copy)
+pub struct Shown {
+    pub rev: u32
+    pub selected: bool
+    pub pick: u32
+    pub cross: u32
+}
+
+@derive(Copy)
+pub struct RowSlots {
+    pub tr: web.ElSlot
+    pub id: web.TextSlot
+    pub pick: web.ElSlot
+    pub label: web.TextSlot
+    pub cross: web.ElSlot
+}
+
+pub struct State {
+    pub rows: Vec<Row>
+    pub next_id: u64
+    pub random: u32
+    pub list: web.SlotList<Shown>
+    pub tpl: web.SlotTpl
+    pub slots: RowSlots
+}
+
+priv fn draw_number(mut s: State, count: u64) -> u64 {
+    s.random = std.u32.wrapping_add(std.u32.wrapping_mul(s.random, 1664525u32), 1013904223u32)
+    ((s.random >> 8u32) % 1000u32).to_u64() % count
+}
+
+priv fn append_rows(mut s: State, count: u64) {
+    for _ in 0..count {
+        let a = draw_number(mut s, ADJECTIVES.len())
+        let c = draw_number(mut s, COLOURS.len())
+        let n = draw_number(mut s, NOUNS.len())
+        let label = "${ADJECTIVES[a]} ${COLOURS[c]} ${NOUNS[n]}"
+        s.rows.push(Row { id: s.next_id, rev: 0u32, selected: false, label })
+        s.next_id += 1u64
+    }
+}
+
+pub fn on(mut s: State, msg: Msg) {
+    match msg {
+        .Run => { s.rows.clear(); append_rows(mut s, 1000u64) }
+        .RunLots => { s.rows.clear(); append_rows(mut s, 10000u64) }
+        .Add => append_rows(mut s, 1000u64),
+        .Update => {
+            let i: u64 = 0u64
+            while i < s.rows.len() {
+                s.rows[i].label = "${s.rows[i].label} !!!"
+                s.rows[i].rev += 1u32
+                i += 10u64
+            }
+        }
+        .Clear => s.rows.clear(),
+        .Swap => { if s.rows.len() > 998u64 { s.rows.swap(1u64, 998u64) } }
+        .Select(id) => {
+            for i in 0..s.rows.len() { s.rows[i].selected = s.rows[i].id == id }
+        }
+        .Remove(id) => {
+            for i in 0..s.rows.len() {
+                if s.rows[i].id == id {
+                    let _ = s.rows.remove(i) catch { NotFound { .. } => return }
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Brings the list in the page up to date with `s.rows`.
+pub fn sync(mut s: State, mut arena: web.SlotArena<Msg>) {
+    let rs = s.slots
+    s.list.sync_spawn<Shown, Row, Msg>(
+        s.rows.view_of(),
+        s.tpl,
+        { r => r.id },
+        { r, attach, t, a =>
+            let pick = a.bind_init(rs.pick, web.EVENT_CLICK, .Select(r.id))
+            let cross = a.bind_init(rs.cross, web.EVENT_CLICK, .Remove(r.id))
+            let ts: [web.TextSlot; 2] = [rs.id, rs.label]
+            let tv: [str; 2] = ["${r.id}", r.label.clone()]
+            let bs: [web.BindInit; 2] = [pick, cross]
+            let inst = t.spawn(attach, ts, tv, bs, mut a)
+            (inst, Shown { rev: r.rev, selected: false, pick: pick.handler, cross: cross.handler })
+        },
+        { r, inst, item, a =>
+            if item.rev != r.rev {
+                item.rev = r.rev
+                inst.set_text(rs.label, r.label, mut a.ops)
+            }
+            web.sync_class_flag(mut item.selected, r.selected, inst, rs.tr, "danger", mut a.ops)
+        },
+        { move item, a =>
+            a.release_slot(item.pick)
+            a.release_slot(item.cross)
+        },
+        mut arena,
+    )
+}
+
+priv fn row_template(id: u32) -> (web.SlotTpl, RowSlots) {
+    let b = web.TplBuilder.new(id)
+    b.open("tr"); let tr = b.el_slot()
+    b.open("td"); b.class("col-md-1"); let row_id = b.text_slot(); b.close()
+    b.open("td"); b.class("col-md-4"); b.open("a"); let pick = b.el_slot(); let label = b.text_slot(); b.close(); b.close()
+    b.open("td"); b.class("col-md-1"); b.open("a"); let cross = b.el_slot()
+    b.open("span"); b.class("glyphicon glyphicon-remove"); b.attr("aria-hidden", "true"); b.close()
+    b.close(); b.close()
+    b.open("td"); b.class("col-md-6"); b.close()
+    b.close()
+    (b.finish(), RowSlots { tr, id: row_id, pick, label, cross })
+}
+
+priv fn button(mut b: web.TplBuilder, id: str, text: str) -> web.ElSlot {
+    b.open("div"); b.class("col-sm-6 smallpad")
+    b.open("button"); b.attr("type", "button"); b.class("btn btn-primary btn-block"); b.id(id)
+    let slot = b.el_slot()
+    b.text(text)
+    b.close(); b.close()
+    slot
+}
+
+priv fn mount(mut h: web.SlotHost<State, Msg>) {
+    let b = web.TplBuilder.new(h.alloc_tpl_id())
+    b.open("div"); b.class("container")
+    b.open("div"); b.class("jumbotron"); b.open("div"); b.class("row")
+    b.open("div"); b.class("col-md-6"); b.open("h1"); b.text("blood-web"); b.close(); b.close()
+    b.open("div"); b.class("col-md-6"); b.open("div"); b.class("row")
+    let run = button(mut b, "run", "Create 1,000 rows")
+    let lots = button(mut b, "runlots", "Create 10,000 rows")
+    let add = button(mut b, "add", "Append 1,000 rows")
+    let update = button(mut b, "update", "Update every 10th row")
+    let clear = button(mut b, "clear", "Clear")
+    let swap = button(mut b, "swaprows", "Swap Rows")
+    b.close(); b.close(); b.close(); b.close()
+    b.open("table"); b.class("table table-hover table-striped test-data")
+    b.open("tbody"); let body = b.child_slot(); b.close(); b.close()
+    b.open("span"); b.class("preloadicon glyphicon glyphicon-remove"); b.attr("aria-hidden", "true"); b.close()
+    b.close()
+    let shell = b.finish()
+
+    let none: [web.TextSlot; 0] = []
+    let empty: [str; 0] = []
+    let binds: [web.BindInit; 6] = [
+        h.arena.bind_init(run, web.EVENT_CLICK, .Run),
+        h.arena.bind_init(lots, web.EVENT_CLICK, .RunLots),
+        h.arena.bind_init(add, web.EVENT_CLICK, .Add),
+        h.arena.bind_init(update, web.EVENT_CLICK, .Update),
+        h.arena.bind_init(clear, web.EVENT_CLICK, .Clear),
+        h.arena.bind_init(swap, web.EVENT_CLICK, .Swap),
+    ]
+    let inst = shell.spawn(0u32, none, empty, binds, mut h.arena)
+    h.state.list = web.SlotList.new<Shown>(inst.child(body))
+}
+
+@export("bw_open")
+pub fn bw_open(_init: [u8]) -> u64 {
+    // Template 1 is the page around the table.
+    let (tpl, slots) = row_template(2u32)
+    std.hot.box_new(web.SlotHost.new<State, Msg>(State {
+        rows: [],
+        next_id: 1u64,
+        random: SEED,
+        list: web.SlotList.new<Shown>(0u32),
+        tpl: move tpl,
+        slots,
+    }))
+}
+
+@export("bw_close")
+pub fn bw_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<web.SlotHost<State, Msg>>(handle) { 1u32 } else { 0u32 }
+}
+
+@export("bw_mount")
+pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.SlotHost<State, Msg>>(handle) else { return 0u32 }
+    h.begin()
+    mount(mut h)
+    let n = h.finish(mut out)
+    let _ = std.hot.try_box_put<web.SlotHost<State, Msg>>(handle, move h)
+    n
+}
+
+@export("bw_event")
+pub fn bw_event(handle: u64, slot: u32, _payload: [u8], mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.SlotHost<State, Msg>>(handle) else { return 0u32 }
+    let n: u32 = 0u32
+    match h.binding_at(slot) {
+        .Some((msg, _kind)) => {
+            h.begin()
+            on(mut h.state, msg)
+            sync(mut h.state, mut h.arena)
+            n = h.finish(mut out)
+        }
+        .None => (),
+    }
+    let _ = std.hot.try_box_put<web.SlotHost<State, Msg>>(handle, move h)
+    n
+}
+
+@export("bw_flush")
+pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.SlotHost<State, Msg>>(handle) else { return 0u32 }
+    let n = h.flush(mut out)
+    let _ = std.hot.try_box_put<web.SlotHost<State, Msg>>(handle, move h)
+    n
+}
+
+@export("bw_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4257_4f50u32 {
+        let empty: [u8; 1] = [0u8]
+        let scratch: [u8; 64] = [0u8; 64]
+        let h = bw_open(empty)
+        let _ = bw_mount(h, mut scratch)
+        let _ = bw_event(h, 0u32, empty, mut scratch)
+        let _ = bw_flush(h, mut scratch)
+        let _ = bw_close(h)
+    }
+    0x4257_4f50u32
+}

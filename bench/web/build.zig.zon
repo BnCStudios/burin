@@ -1,0 +1,44 @@
+.{
+    .name = .burin_bench_web,
+    .version = "0.0.0",
+    .fingerprint = 0x199a5a9ae6c47030,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .burin = .{ .path = "../.." },
+        .loupe = .{
+            .url = "https://github.com/William-BnCRocks/loupe/archive/e4ad17b490c82e5d45117030cec0560d180d1905.tar.gz",
+            .hash = "loupe-0.1.0-jeXcra95DADud-TU1g_Ow7mbdFU_vo0vFEFaSRs321Gv",
+        },
+        .chrome = .{
+            .url = "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-linux64.zip",
+            .hash = "N-V-__8AAP9xvhk0DsYJe_2nbLezBID-CLw8PcrfGOBm2DKq",
+        },
+        .krausest = .{
+            .url = "https://github.com/krausest/js-framework-benchmark/archive/b1b9f732a174c03f5bc9ecc8b1aeec89ff04b144.tar.gz",
+            .hash = "N-V-__8AAOf9WgaFI5hBYPcc4cr3hfxDcKl9FNCINdVqlZw-",
+        },
+        // The version that dioxus.lock has.
+        .wasm_bindgen = .{
+            .url = "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/wasm-bindgen-0.2.131-x86_64-unknown-linux-musl.tar.gz",
+            .hash = "N-V-__8AAENg5AKziat0eIZB5fK3LRkPh-_LNHMW0vOwaJZl",
+        },
+        .binaryen = .{
+            .url = "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz",
+            .hash = "N-V-__8AAMzU1RTDvZF4feD14nWbqOVobOJrj8EiwOkq2Ksi",
+        },
+        .blood = .{
+            .url = "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz",
+            .hash = "N-V-__8AAA5QTw-KVrnLxO4i4sS6zZaj-PwVC4YIcb1ucyJF",
+        },
+        .blood_web = .{
+            .url = "https://github.com/anomalyco/blood-web/archive/49f7dca595840836a4edbdd2894113de9f5e3cd0.tar.gz",
+            .hash = "N-V-__8AAC8KKQAIyx3B6iBe0eVihnTvT_wyW0z0fhj0lFtz",
+        },
+        // Has the clang 18 and the wasm-ld that Blood calls.
+        .wasi_sdk = .{
+            .url = "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-22/wasi-sdk-22.0-linux.tar.gz",
+            .hash = "N-V-__8AAGp-PRPlRLqFKeYENccGB1lWd_9twuTIzpGSQRGj",
+        },
+    },
+    .paths = .{""},
+}

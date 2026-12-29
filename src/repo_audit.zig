@@ -20,6 +20,7 @@ const audited_roots = [_]Root{
     .{ .path = "include" },
     .{ .path = "scripts" },
     .{ .path = "tests" },
+    .{ .path = "bench" },
     .{ .path = "examples" },
     .{ .path = "demo" },
     .{ .path = ".githooks" },

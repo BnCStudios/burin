@@ -1038,12 +1038,26 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(font_stack_step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
+    const run_bench_web_tests = b.addRunArtifact(b.addTest(.{ .name = "bench-web-core", .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/web/src/core.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) }));
+    test_step.dependOn(&run_bench_web_tests.step);
     if (!is_freestanding) {
         test_step.dependOn(&run_image_abi.step);
         test_step.dependOn(&run_win32_c_self_test.step);
         test_step.dependOn(&run_ios_fb_test.step);
         test_step.dependOn(&run_android_host_test.step);
     }
+
+    // A package of its own, so that the browser and the other frameworks are only fetched for it.
+    const bench_web = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "bench", "--" });
+    bench_web.setCwd(b.path("bench/web"));
+    bench_web.addPassthruArgs();
+    bench_web.stdio = .inherit;
+    bench_web.has_side_effects = true;
+    b.step("bench-web", "Compare Burin with other web frameworks in Chrome (needs the network, see bench/web/README.md)").dependOn(&bench_web.step);
 
     // Pre-push audit step: runs full test suite (including EtchCompositor + EtchPumpServer chaos oracles)
     // and cross-checks the Win32 C11 host shim against include/burin.h with -Wall -Wextra -Werror.
@@ -1565,6 +1579,8 @@ pub fn build(b: *std.Build) void {
             b.path("zig-out"),
             b.path("zig-pkg"),
             b.path("out"),
+            b.path("bench/web/zig-out"),
+            b.path("bench/web/zig-pkg"),
             b.path("examples/consumer_smoke/zig-out"),
             b.path("examples/consumer_smoke/zig-pkg"),
             b.path("examples/burin_sluice_smoke/zig-out"),
@@ -1780,6 +1796,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
     audit_step.dependOn(&run_wasm_tests.step);
+    audit_step.dependOn(&run_bench_web_tests.step);
     audit_step.dependOn(&install_html_preview.step);
     audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
