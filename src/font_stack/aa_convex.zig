@@ -48,7 +48,8 @@ pub const Bounds = struct {
     left: i32,
     right: i32,
     /// The rows that go to the sink. The edges are the same whatever they are.
-    top: i32,
+    /// No edge starts above the default `top`.
+    top: i32 = -aa_edge.max_coordinate,
     bottom: i32,
     /// The columns that the edges stay in, which hold those from `left` to
     /// `right`. Edges that go further than these need them, or their parts at

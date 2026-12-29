@@ -164,6 +164,14 @@ test "an offset just beside the edge of a period stays there" {
     }
 }
 
+test "an offset just before the edge of a period stays there far from zero" {
+    // The pixel is a ten-thousand-millionth of a period before the edge, or after it.
+    inline for (.{ .{ "1001.5000000001", 1 }, .{ "1001.4999999999", 0 } }) |case| {
+        try expectShares("<svg width='1002' height='1'><linearGradient id='g' gradientUnits='userSpaceOnUse' x1='1000.5' x2='" ++ case[0] ++ "' spreadMethod='repeat'>" ++ stops ++
+            "</linearGradient><rect width='1002' height='1' fill='url(#g)'/></svg>", null, &.{.{ 1001, 0, case[1] }});
+    }
+}
+
 test "an offset just before stops that share one has the color before them" {
     const start = "<svg width='1' height='1'><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='";
     const end = "'><stop stop-color='red'/><stop offset='.5' stop-color='red'/><stop offset='.5' stop-color='blue'/><stop offset='1' stop-color='blue'/>" ++

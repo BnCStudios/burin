@@ -62,7 +62,7 @@ pub const Sampler = struct {
         // Few pixels are this close, and none further away counts.
         if (miss == 0.0 or !(miss < 1e-9)) return miss == 0.0;
         const terms = self.to_pixels.terms(dev_x, dev_y);
-        return miss <= 4.0 * std.math.floatEps(f64) * self.geometry.terms(.{ .x = terms[0], .y = terms[1] });
+        return miss <= 4.0 * std.math.floatEps(f64) * self.geometry.terms(.{ .x = terms[0], .y = terms[1] }, @abs(t));
     }
 
     /// The color at `t`: the first stop before all of them, the last one after them,
@@ -176,8 +176,8 @@ const Geometry = union(enum) {
     }
 
     /// How large the terms are that `offset` adds up, for a point whose own are
-    /// `p`. Its rounding is relative to them.
-    fn terms(self: Geometry, p: Point) f64 {
+    /// `p` and whose offset has the size `t`. Its rounding is relative to them.
+    fn terms(self: Geometry, p: Point, t: f64) f64 {
         switch (self) {
             .degenerate => return 0.0,
             .line => |l| {
@@ -187,8 +187,9 @@ const Geometry = union(enum) {
                 const y = @abs(l.y);
                 const sum = (p.x + x) * dx + (p.y + y) * dy;
                 // `dx` and `dy` are differences too, and rounded as their ends are.
+                // That changes the offset in proportion to itself.
                 const ends = (x + dx) * dx + (y + dy) * dy;
-                return (sum + ends * (sum / l.square)) / l.square;
+                return (sum + ends * t) / l.square;
             },
             .circle => |c| return (p.x + @abs(c.x) + p.y + @abs(c.y)) / c.r,
             .focal => |f| {
