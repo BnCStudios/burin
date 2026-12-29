@@ -105,10 +105,11 @@ pub const FillRule = enum {
 /// A number of user units, or a share of a length that is known later.
 pub const Length = struct {
     /// A share is a fraction: `50%` is 0.5.
-    value: f32,
+    value: f64,
     percent: bool = false,
 
-    pub fn of(self: Length, reference: f32) f32 {
+    /// In double precision, which holds every share of every f32.
+    pub fn of(self: Length, reference: f64) f64 {
         return if (self.percent) self.value * reference else self.value;
     }
 };
@@ -119,7 +120,7 @@ pub const DashArray = struct {
     offset: Length = .{ .value = 0.0 },
 
     /// Percentages are shares of `diagonal`, as `Size.diagonal` gives it.
-    pub fn resolve(self: *const DashArray, diagonal: f32) Dashes {
+    pub fn resolve(self: *const DashArray, diagonal: f64) Dashes {
         var out: Dashes = .{ .len = self.len, .offset = self.offset.of(diagonal) };
         for (self.values[0..self.len], out.values[0..self.len]) |from, *to| to.* = from.of(diagonal);
         return out;
@@ -147,9 +148,9 @@ pub const DashArray = struct {
 
 /// Dash lengths in user units.
 pub const Dashes = struct {
-    values: [max_dashes]f32 = @splat(0.0),
+    values: [max_dashes]f64 = @splat(0.0),
     len: usize = 0,
-    offset: f32 = 0.0,
+    offset: f64 = 0.0,
 };
 
 pub const Presentation = struct {
@@ -440,6 +441,9 @@ pub const Size = struct {
     width: f32,
     height: f32,
 
+    /// Of a box in units of itself.
+    pub const unit: Size = .{ .width = 1.0, .height = 1.0 };
+
     /// SVG's reference for a length with no direction: the diagonal over root two.
     pub fn diagonal(self: Size) f32 {
         // The square of a large size only fits into double precision.
@@ -702,11 +706,11 @@ pub fn parseLength(raw: []const u8) ?f32 {
     const val = path.readFloat(s, &i) orelse return null;
     const unit = trimWs(s[i..]);
     if (std.mem.eql(u8, unit, "%")) return val * 0.01;
-    return val * (unitSize(unit) orelse 1.0);
+    return val * @as(f32, @floatCast(unitSize(unit) orelse 1.0));
 }
 
 /// User units in one of `unit`, or null for a unit that is not absolute.
-fn unitSize(unit: []const u8) ?f32 {
+fn unitSize(unit: []const u8) ?f64 {
     if (unit.len == 0 or std.ascii.eqlIgnoreCase(unit, "px")) return 1.0;
     if (std.ascii.eqlIgnoreCase(unit, "pt")) return 96.0 / 72.0;
     if (std.ascii.eqlIgnoreCase(unit, "pc")) return 16.0;
@@ -716,20 +720,30 @@ fn unitSize(unit: []const u8) ?f32 {
     return null;
 }
 
-/// A length that keeps `%` for later.
+/// A length that keeps `%` for later. Like `parseLength`, but in double precision.
 pub fn parseLengthOrShare(raw: []const u8) ?Length {
-    return .{ .value = parseLength(raw) orelse return null, .percent = isPercent(raw) };
+    const s = trimWs(raw);
+    var i: usize = 0;
+    const val = path.readNumber(f64, s, &i) orelse return null;
+    const unit = trimWs(s[i..]);
+    const size = if (std.mem.eql(u8, unit, "%")) 0.01 else unitSize(unit) orelse 1.0;
+    return .{ .value = inRange(val * size), .percent = isPercent(s) };
+}
+
+/// Infinite where single precision is, which is as far as lengths go.
+fn inRange(value: f64) f64 {
+    return if (@abs(value) > std.math.floatMax(f32)) std.math.copysign(std.math.inf(f64), value) else value;
 }
 
 /// One entry of a dash list: a finite number with an absolute unit, `%` or none.
 fn parseDashLength(word: []const u8) ?Length {
     var i: usize = 0;
-    const val = path.readFloat(word, &i) orelse return null;
+    const val = path.readNumber(f64, word, &i) orelse return null;
     const unit = word[i..];
     const out: Length = if (std.mem.eql(u8, unit, "%"))
-        .{ .value = val * 0.01, .percent = true }
+        .{ .value = inRange(val * 0.01), .percent = true }
     else
-        .{ .value = val * (unitSize(unit) orelse return null) };
+        .{ .value = inRange(val * (unitSize(unit) orelse return null)) };
     return if (std.math.isFinite(out.value)) out else null;
 }
 

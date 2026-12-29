@@ -143,6 +143,190 @@ test "each dash length has a unit of its own" {
     try expectDashes("50%", &.{ 0, 20, 44, 59 }, &.{ 22, 42 });
 }
 
+fn expectSame(a: []const u8, b: []const u8) !void {
+    errdefer std.debug.print("{s}\n{s}\n", .{ a, b });
+    var first = try root.renderSvg(gpa, a, null, null, .{});
+    defer first.deinit();
+    var second = try root.renderSvg(gpa, b, null, null, .{});
+    defer second.deinit();
+    try std.testing.expectEqualSlices(u8, first.pixels, second.pixels);
+}
+
+/// A square with sides of 20 that starts at (10, 10), its stroke 8 wide.
+const square_path = "M10 10H30V30H10Z";
+const wide = "fill='none' stroke-width='8' ";
+
+test "a dash as long as a closed path joins at its start" {
+    try expectAlphas(comptime stroked(square_path, wide ++ "stroke-dasharray='100 10'"), &.{
+        .{ 6, 6, 255 }, .{ 7, 7, 255 }, .{ 8, 8, 255 }, .{ 5, 5, 0 }, .{ 33, 33, 255 }, .{ 20, 20, 0 },
+    });
+    inline for (.{ square_path, "M10 10H30V30H10V10Z", "M10 10V30H30V10Z", "M20 6L34 30H9Z", "M10 20A10 10 0 0 1 30 20A10 10 0 0 1 10 20Z" }) |d| {
+        inline for (.{ "miter", "round", "bevel" }) |join| {
+            const attrs = wide ++ "stroke-linecap='square' stroke-linejoin='" ++ join ++ "' ";
+            // The last two are 30 into the dash, and one whole pattern early.
+            inline for (.{ "100 10", "200 5' stroke-dashoffset='30", "100 10' stroke-dashoffset='-110" }) |dashes| {
+                try expectSame(comptime stroked(d, attrs ++ "stroke-dasharray='" ++ dashes ++ "'"), comptime stroked(d, attrs));
+            }
+        }
+    }
+    // The dash ends just where the path does.
+    try expectSame(comptime stroked(square_path, wide ++ "stroke-dasharray='80 10'"), comptime stroked(square_path, wide));
+    inline for (.{ "<rect x='10' y='10' width='20' height='20' ", "<polygon points='10,10 30,10 30,30 10,30' " }) |shape| {
+        try expectAlphas("<svg width='40' height='40'>" ++ shape ++ wide ++ "stroke='red' stroke-dasharray='100 10'/></svg>", &.{.{ 7, 7, 255 }});
+    }
+}
+
+test "dashes on both sides of the start of a closed path are one" {
+    // On from 0 to 15 and from 75 to 80, with a gap before and after.
+    const both = wide ++ "stroke-dasharray='15 10' ";
+    try expectAlphas(comptime stroked(square_path, both), &.{
+        .{ 6, 6, 255 }, .{ 7, 7, 255 }, .{ 9, 9, 255 }, .{ 24, 8, 255 }, .{ 25, 8, 0 }, .{ 8, 14, 255 }, .{ 8, 15, 0 },
+    });
+    try expectAlphas("<svg width='40' height='40'><rect x='10' y='10' width='20' height='20' stroke='red' " ++ both ++ "/></svg>", &.{.{ 7, 7, 255 }});
+    // It is a join, not two caps.
+    try expectAlphas(comptime stroked(square_path, both ++ "stroke-linejoin='bevel'"), &.{ .{ 6, 6, 0 }, .{ 7, 7, 0 }, .{ 9, 9, 255 } });
+    try expectAlphas(comptime stroked(square_path, both ++ "stroke-linejoin='bevel' stroke-linecap='square'"), &.{
+        .{ 6, 6, 0 }, .{ 9, 9, 255 }, .{ 28, 7, 255 }, .{ 29, 7, 0 }, .{ 7, 18, 255 }, .{ 7, 19, 0 },
+    });
+    // The last dash ends just at the start.
+    try expectAlphas(comptime stroked(square_path, wide ++ "stroke-dasharray='20 40'"), &.{ .{ 6, 6, 255 }, .{ 29, 8, 255 }, .{ 30, 8, 0 }, .{ 8, 29, 255 }, .{ 8, 30, 0 } });
+    // Offsets that leave the start within a dash.
+    try expectAlphas(comptime stroked(square_path, both ++ "stroke-dashoffset='5'"), &.{ .{ 6, 6, 255 }, .{ 19, 8, 255 }, .{ 20, 8, 0 }, .{ 8, 19, 255 }, .{ 8, 20, 0 } });
+    try expectAlphas(comptime stroked(square_path, wide ++ "stroke-dasharray='10 30' stroke-dashoffset='-75'"), &.{
+        .{ 6, 6, 255 }, .{ 14, 8, 255 }, .{ 15, 8, 0 }, .{ 8, 14, 255 }, .{ 8, 15, 0 },
+    });
+}
+
+test "a gap on either side of the start of a closed path leaves the corner open" {
+    // On from 0 to 25, and off from 65.
+    try expectAlphas(comptime stroked(square_path, wide ++ "stroke-dasharray='25 15'"), &.{ .{ 7, 7, 0 }, .{ 9, 8, 0 }, .{ 10, 8, 255 }, .{ 8, 12, 0 } });
+    // Off to 15, and on from 55.
+    try expectAlphas(comptime stroked(square_path, wide ++ "stroke-dasharray='25 15' stroke-dashoffset='25'"), &.{ .{ 7, 7, 0 }, .{ 8, 9, 0 }, .{ 8, 10, 255 }, .{ 15, 8, 0 } });
+    // An open path has two caps where it returns to its start.
+    try expectAlphas(comptime stroked("M10 10H30V30H10V10", wide ++ "stroke-dasharray='15 10'"), &.{ .{ 7, 7, 0 }, .{ 10, 8, 255 }, .{ 8, 10, 255 } });
+    // A dot at the start stays a dot.
+    try expectAlphas(comptime stroked(square_path, wide ++ "stroke-linecap='round' stroke-dasharray='0 20'"), &.{ .{ 6, 6, 0 }, .{ 10, 10, 255 }, .{ 30, 10, 255 }, .{ 20, 10, 0 } });
+}
+
+test "each closed subpath joins its own dashes" {
+    // Whole, then on at both ends, then open.
+    try expectAlphas(comptime stroked("M10 10H20V20H10ZM30 10H50V30H30ZM8 35H28", "fill='none' stroke-width='4' stroke-dasharray='45 5'"), &.{
+        .{ 8, 8, 255 }, .{ 21, 21, 255 }, .{ 28, 8, 255 }, .{ 31, 31, 255 }, .{ 45, 31, 255 }, .{ 44, 31, 0 }, .{ 40, 31, 0 }, .{ 39, 31, 255 }, .{ 7, 35, 0 }, .{ 8, 35, 255 },
+    });
+    // Drawing goes on from the start without another `M`.
+    try expectAlphas(comptime stroked("M10 10H20V20H10ZH4", "fill='none' stroke-width='4' stroke-dasharray='15 10'"), &.{ .{ 8, 8, 255 }, .{ 4, 10, 255 }, .{ 3, 10, 0 } });
+}
+
+test "limits of dashes on closed paths" {
+    // Nine points: two for three of the dashes, and three around a corner.
+    const source = comptime stroked(square_path, wide ++ "stroke-dasharray='15 10'");
+    try std.testing.expectError(error.PointLimitExceeded, root.renderSvg(gpa, source, null, null, .{ .max_total_points = 8 }));
+    var fits = try root.renderSvg(gpa, source, null, null, .{ .max_total_points = 9 });
+    fits.deinit();
+    const fine = comptime stroked(square_path, "fill='none' stroke-dasharray='.005'");
+    try std.testing.expectError(error.PointLimitExceeded, root.renderSvg(gpa, fine, null, null, .{ .max_total_points = 1000 }));
+    try std.testing.expectError(error.RenderWorkLimitExceeded, root.renderSvg(gpa, fine, null, null, .{ .max_raster_work = 20_000 }));
+
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var image = try root.renderSvg(allocator, source, null, null, .{});
+            image.deinit();
+        }
+    }.run, .{});
+}
+
+test "a dash shorter than coordinates can tell is a dot" {
+    const at = "<svg width='88' height='10' viewBox='2040 0 88 10'><path d='M2048 5H2128' stroke='red' stroke-width='8' stroke-dasharray='.0001 20' ";
+    try expectAlphas(at ++ "stroke-linecap='round'/></svg>", &.{ .{ 8, 5, 255 }, .{ 5, 5, 255 }, .{ 28, 5, 255 }, .{ 48, 5, 255 }, .{ 18, 5, 0 } });
+    try expectAlphas(at ++ "stroke-linecap='square'/></svg>", &.{ .{ 4, 2, 255 }, .{ 11, 7, 255 }, .{ 3, 5, 0 }, .{ 12, 5, 0 }, .{ 25, 2, 255 } });
+}
+
+test "a last dash without a segment of its own keeps its cap" {
+    // On from 0 to 10, and from 79.9999 to 80, which is no way at these coordinates.
+    const at = "<svg width='40' height='40' viewBox='2038 2038 40 40'><path d='M2048 2048h20v20h-20Z' fill='none' stroke='red' stroke-width='8' stroke-dasharray='10 69.9999' ";
+    try expectAlphas(at ++ "stroke-linecap='round'/></svg>", &.{ .{ 10, 10, 255 }, .{ 7, 10, 255 }, .{ 7, 8, 255 }, .{ 9, 7, 255 }, .{ 6, 6, 0 }, .{ 22, 10, 255 }, .{ 8, 20, 0 } });
+    try expectAlphas(at ++ "stroke-linecap='square'/></svg>", &.{ .{ 7, 7, 255 }, .{ 10, 10, 255 }, .{ 23, 10, 255 }, .{ 24, 10, 0 }, .{ 8, 20, 0 } });
+}
+
+test "lines longer than single precision holds" {
+    // From one width before the picture, with the dash reaching all of it.
+    const across = "<svg width='3e38' height='3e38'><path d='M-3e38 1.5e38H3e38' fill='none' stroke='red' stroke-width='5e37' ";
+    for ([_][]const u8{ across ++ "/></svg>", across ++ "stroke-dasharray='200% 200%'/></svg>", across ++ "stroke-linecap='square' stroke-dasharray='300%'/></svg>" }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var image = try root.renderSvg(gpa, source, 24, 24, .{});
+        defer image.deinit();
+        for ([_]u32{ 0, 12, 23 }) |x| {
+            try std.testing.expectEqual(@as(u8, 255), image.getPixel(x, 12).a);
+            try std.testing.expectEqual(@as(u8, 0), image.getPixel(x, 8).a);
+        }
+    }
+    // A corner between two of them, at (20, 20).
+    var corner = try root.renderSvg(gpa, "<svg width='3e38' height='3e38'><path d='M-3e38 2.5e38H2.5e38V-3e38' fill='none' stroke='red' stroke-width='5e37'/></svg>", 24, 24, .{});
+    defer corner.deinit();
+    for ([_][2]u32{ .{ 0, 20 }, .{ 20, 0 }, .{ 21, 21 } }) |at| try std.testing.expectEqual(@as(u8, 255), corner.getPixel(at[0], at[1]).a);
+    try std.testing.expectEqual(@as(u8, 0), corner.getPixel(22, 22).a);
+    try std.testing.expectEqual(@as(u8, 0), corner.getPixel(17, 17).a);
+}
+
+test "dashes keep their place along a long line" {
+    // Dashes 10412 and 10413 begin at 99955.2 and 99964.8.
+    try expectAlphas("<svg width='40' height='10' viewBox='99950 0 40 10'><path d='M0 5H100000' stroke='red' stroke-width='4' stroke-dasharray='3.3 6.3'/></svg>", &.{
+        .{ 4, 5, 0 },    .{ 6, 5, 255 },  .{ 7, 5, 255 }, .{ 9, 5, 0 },  .{ 13, 5, 0 },
+        .{ 15, 5, 255 }, .{ 17, 5, 255 }, .{ 19, 5, 0 },  .{ 23, 5, 0 },
+    });
+}
+
+test "offsets far from the length of the pattern" {
+    inline for (.{
+        // Off for ten units, and on from there.
+        .{ "1e9 1e9' stroke-dashoffset='-10", 0, 255 },
+        .{ "3e38 3e38' stroke-dashoffset='-10", 0, 255 },
+        .{ "3e38 3e38 3e38' stroke-dashoffset='-10", 0, 255 },
+        .{ "1e9 1e9 1e9' stroke-dashoffset='-10", 0, 255 },
+        .{ "1e9 1e9' stroke-dashoffset='1999999990", 0, 255 },
+        .{ "1e9 1e9' stroke-dashoffset='-2000000010", 0, 255 },
+        // On for ten units, and off from there.
+        .{ "1e9 1e9' stroke-dashoffset='999999990", 255, 0 },
+        .{ "1e9 1e9' stroke-dashoffset='-3000000010", 255, 0 },
+        .{ "10 3e38", 255, 0 },
+        // Neither changes in the picture.
+        .{ "3e38 3e38' stroke-dashoffset='10", 255, 255 },
+        .{ "3e38 3e38' stroke-dashoffset='3e38", 0, 0 },
+        .{ "3e38 3e38' stroke-dashoffset='-3e38", 0, 0 },
+    }) |case| {
+        const before: u8 = case[1];
+        const after: u8 = case[2];
+        try expectAlphas(comptime stroked("M0 5H40", "stroke-width='4' stroke-dasharray='" ++ case[0] ++ "'"), &.{
+            .{ 0, 5, before }, .{ 9, 5, before }, .{ 10, 5, after }, .{ 39, 5, after },
+        });
+    }
+    try expectDashes("10' stroke-dashoffset='100000005", &.{ 0, 4, 15, 24 }, &.{ 5, 14, 25 });
+}
+
+test "an offset and one whole pattern more or less are the same" {
+    var texts: [3][256]u8 = undefined;
+    for ([_][]const u8{ "0 8 5 5", "5 5 0 8", "0 0 9 9", "4 0 5 9", "4 2 3" }) |list| {
+        for (0..19) |offset| {
+            var sources: [3][]const u8 = undefined;
+            for (&sources, &texts, [_]i32{ 0, -1, 2 }) |*source, *text, turns| {
+                source.* = try std.fmt.bufPrint(text, "<svg width='60' height='10'><path d='M8 5H50' stroke='red' stroke-width='2' " ++
+                    "stroke-linecap='round' stroke-dasharray='{s}' stroke-dashoffset='{d}'/></svg>", .{ list, @as(i32, @intCast(offset)) + turns * 18 });
+            }
+            try expectSame(sources[0], sources[1]);
+            try expectSame(sources[0], sources[2]);
+        }
+    }
+}
+
+test "dash percentages that only fit into double precision" {
+    // The percentages refer to 3e38. Off for half of the picture.
+    var image = try root.renderSvg(gpa, "<svg width='3e38' height='3e38'><path d='M0 1.5e38H3e38' stroke='red' stroke-width='5e37' " ++
+        "stroke-dasharray='200% 200%' stroke-dashoffset='-50%'/></svg>", 24, 24, .{});
+    defer image.deinit();
+    for ([_]u32{ 0, 5, 11 }) |x| try std.testing.expectEqual(@as(u8, 0), image.getPixel(x, 12).a);
+    for ([_]u32{ 12, 18, 23 }) |x| try std.testing.expectEqual(@as(u8, 255), image.getPixel(x, 12).a);
+}
+
 test "one bad dash length spoils the list" {
     inline for (.{ "5px,-3px", "-1", "5,wide", "5 3q", "5,,3", "5,", "", "5 1e99", "5-3", "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1" }) |list| {
         try expectDashes(list, &.{ 0, 5, 6, 7, 13, 30, 59 }, &.{});

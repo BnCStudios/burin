@@ -16,6 +16,25 @@ pub fn length(dx: f32, dy: f32) f32 {
     return @floatCast(@sqrt(x * x + y * y));
 }
 
+/// The way from one point to another.
+pub const Way = struct {
+    /// Infinite if it does not fit.
+    len: f32,
+    /// Of length one, unless `len` is zero.
+    direction: Point,
+
+    pub fn between(p0: Point, p1: Point) Way {
+        const dx = p1.x - p0.x;
+        const dy = p1.y - p0.y;
+        const len = length(dx, dy);
+        if (std.math.isFinite(len)) return .{ .len = len, .direction = .{ .x = dx / len, .y = dy / len } };
+        const x = @as(f64, p1.x) - p0.x;
+        const y = @as(f64, p1.y) - p0.y;
+        const wide = @sqrt(x * x + y * y);
+        return .{ .len = @floatCast(wide), .direction = .{ .x = @floatCast(x / wide), .y = @floatCast(y / wide) } };
+    }
+};
+
 /// The direction of a vector as one of length one, or null if it has none.
 pub fn direction(dx: f32, dy: f32) ?Point {
     const x: f64 = dx;

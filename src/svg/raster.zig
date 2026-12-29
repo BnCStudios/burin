@@ -73,8 +73,9 @@ const RenderContext = struct {
         try self.pool.work.charge(bytes *| 8);
     }
 
-    fn shape(self: *RenderContext, node: xml.Node, mat: Matrix) ShapeError!?[]path.Subpath {
-        return buildShapeSubpaths(self.allocator, node, self.viewport, self.pathLimits(mat));
+    /// `viewport` is what percentages in `node` refer to.
+    fn shape(self: *RenderContext, node: xml.Node, viewport: svg.Size, mat: Matrix) ShapeError!?[]path.Subpath {
+        return buildShapeSubpaths(self.allocator, node, viewport, self.pathLimits(mat));
     }
 
     fn pathLimits(self: *const RenderContext, mat: Matrix) path.PathLimits {
@@ -278,7 +279,7 @@ fn renderContent(
     }
     if (!pres.visible) return;
 
-    const subpaths = (try ctx.shape(node, mat)) orelse return;
+    const subpaths = (try ctx.shape(node, ctx.viewport, mat)) orelse return;
     defer path.freeSubpaths(ctx.allocator, subpaths);
     if (subpaths.len == 0) return;
 
@@ -553,6 +554,8 @@ fn buildOneClipMask(ctx: *RenderContext, clip: *const Clip) svg.SvgError![]u8 {
     if (clip_node.getAttr("transform")) |t| clip_mat = clip_mat.multiply(Matrix.parseList(t));
     // An element without area has no units, and nothing of it is left.
     if (clip.box) |box| clip_mat = clip_mat.multiply(box.fromUnit() orelse return mask);
+    // The box is all there is of its units, so percentages are shares of it.
+    const viewport: svg.Size = if (clip.box != null) .unit else ctx.viewport;
 
     const pixels = try ctx.allocator.alloc(u8, count * 4);
     defer ctx.allocator.free(pixels);
@@ -568,7 +571,7 @@ fn buildOneClipMask(ctx: *RenderContext, clip: *const Clip) svg.SvgError![]u8 {
         const pres = svg.Presentation.inherit(inherited, child);
         if (!pres.displayed or !pres.visible) continue;
         const mat = userMatrix(ctx, child, clip_mat);
-        const subpaths = (try ctx.shape(child, mat)) orelse continue;
+        const subpaths = (try ctx.shape(child, viewport, mat)) orelse continue;
         defer path.freeSubpaths(ctx.allocator, subpaths);
         try ctx.filler.fill(&ctx.pool, &drawn, subpaths, mat, .nonzero, .{ .color = .white }, 1.0, null);
     }

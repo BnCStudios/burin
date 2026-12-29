@@ -9,12 +9,20 @@ pub const Box = struct {
     max_x: f32 = -std.math.inf(f32),
     max_y: f32 = -std.math.inf(f32),
 
-    pub fn width(self: Box) f32 {
-        return self.max_x - self.min_x;
+    /// In double precision, which holds the distance of every two f32.
+    pub fn width(self: Box) f64 {
+        return @as(f64, self.max_x) - self.min_x;
     }
 
-    pub fn height(self: Box) f32 {
-        return self.max_y - self.min_y;
+    pub fn height(self: Box) f64 {
+        return @as(f64, self.max_y) - self.min_y;
+    }
+
+    /// Whether it has an area, however small.
+    pub fn hasArea(self: Box) bool {
+        const w = self.width();
+        const h = self.height();
+        return w > 0.0 and h > 0.0 and std.math.isFinite(w) and std.math.isFinite(h);
     }
 
     /// Takes in the points of a shape, moved by `mat`.
@@ -30,9 +38,10 @@ pub const Box = struct {
 
     /// From the unit square to this box, or null if it has no area.
     pub fn fromUnit(self: Box) ?transform.Matrix {
-        const w = self.width();
-        const h = self.height();
-        if (!(w > 0.0 and h > 0.0 and std.math.isFinite(w) and std.math.isFinite(h))) return null;
+        if (!self.hasArea()) return null;
+        const w: f32 = @floatCast(self.width());
+        const h: f32 = @floatCast(self.height());
+        if (!(std.math.isFinite(w) and std.math.isFinite(h))) return null;
         return .{ .a = w, .d = h, .e = self.min_x, .f = self.min_y };
     }
 };
