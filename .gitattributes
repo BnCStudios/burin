@@ -13,6 +13,7 @@
 *.hlsl text eol=lf
 *.glsl text eol=lf
 *.LICENSE text eol=lf
+LICENSE.* text eol=lf
 
 # Binary
 *.png binary

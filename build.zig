@@ -1034,6 +1034,8 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
     test_step.dependOn(&run_mod_tests.step);
+    const font_stack_step = addFontStackTests(b, target);
+    test_step.dependOn(font_stack_step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
     const run_bench_web_tests = b.addRunArtifact(b.addTest(.{ .name = "bench-web-core", .root_module = b.createModule(.{
@@ -1621,6 +1623,10 @@ pub fn build(b: *std.Build) void {
     const audit_boundaries_step = b.step("audit-boundaries", "Enforce real safety/layer boundaries, freestanding purity, mapping completeness, the reviewed non-Zig list, and zig fmt --check");
     audit_boundaries_step.dependOn(&fmt_check.step);
     audit_boundaries_step.dependOn(&freestanding_purity_exe.step);
+    audit_boundaries_step.dependOn(&b.addObject(.{ .name = "font-stack-freestanding", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/font_stack/freestanding.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+    }) }).step);
     audit_boundaries_step.dependOn(&run_repo_audit_tests.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
 
@@ -1785,6 +1791,7 @@ pub fn build(b: *std.Build) void {
 
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
     audit_step.dependOn(mesh_steps.tests);
+    audit_step.dependOn(font_stack_step);
     audit_step.dependOn(mesh_steps.shaders);
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
@@ -1910,6 +1917,31 @@ pub fn build(b: *std.Build) void {
     if (enable_web_tests) {
         audit_step.dependOn(test_web_step);
     }
+}
+
+/// Font hinting and rasterization must give the same pixels in every mode, so
+/// these do not follow `-Doptimize`. The unit tests in Debug are part of the
+/// module's own.
+fn addFontStackTests(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step {
+    const step = b.step("test-font-stack", "Test font_stack in ReleaseSafe and ReleaseFast, and its masks in every mode");
+    for ([_]std.builtin.OptimizeMode{ .debug, .safe, .fast }) |mode| {
+        const font_stack = b.createModule(.{
+            .root_source_file = b.path("src/font_stack/root.zig"),
+            .target = target,
+            .optimize = mode,
+        });
+        const masks = b.addTest(.{ .name = b.fmt("font-stack-masks-{t}", .{mode}), .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/font_stack.zig"),
+            .target = target,
+            .optimize = mode,
+            .imports = &.{.{ .name = "font_stack", .module = font_stack }},
+        }) });
+        step.dependOn(&b.addRunArtifact(masks).step);
+        if (mode == .debug) continue;
+        const units = b.addTest(.{ .name = b.fmt("font-stack-{t}", .{mode}), .root_module = font_stack });
+        step.dependOn(&b.addRunArtifact(units).step);
+    }
+    return step;
 }
 
 /// Steps for the optional `burin_mesh` module. The browser and package checks
