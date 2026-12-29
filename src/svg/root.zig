@@ -40,8 +40,8 @@ pub const render = raster.render;
 /// - A nested `svg` is a group: its position, size and viewBox have no effect.
 /// - In a clip path: `use`, groups, text, `clip-rule`, and a `clip-path` of its own
 ///   or of its children. Its shapes are filled with the nonzero rule.
-/// - Colors after `url()` for a missing gradient, which paints nothing, and
-///   `currentColor` in a stop, which is black.
+/// - Colors after `url()` for a gradient that is missing or in units of a box
+///   without area. Both paint nothing. `currentColor` in a stop is black.
 /// - A gradient takes from the one in its `href`, but not from the next one after
 ///   that. `fr` is zero.
 /// - A clip path on a group without opacity clips each shape in it by itself, so
@@ -77,6 +77,7 @@ test {
     _ = @import("path_tests.zig");
     _ = @import("render_tests.zig");
     _ = @import("stroke_tests.zig");
+    _ = @import("gradient_tests.zig");
     _ = @import("group_tests.zig");
     _ = @import("parse_tests.zig");
     _ = @import("hostile_tests.zig");

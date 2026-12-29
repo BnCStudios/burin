@@ -31,7 +31,8 @@ pub fn expandStroke(
         .join = pres.stroke_linejoin,
         .miter_limit = pres.stroke_miterlimit,
     };
-    defer self.dash_points.deinit(allocator);
+    defer self.current.points.deinit(allocator);
+    defer self.first.points.deinit(allocator);
     errdefer {
         for (self.out.items) |sp| allocator.free(sp.points);
         self.out.deinit(allocator);
@@ -41,15 +42,16 @@ pub fn expandStroke(
 
     const pattern: ?Pattern = .init(dashes, self.least);
     var dash_points_left = plimits.max_total_points *| 4;
-    for (subpaths) |sp| {
-        if (!sp.drawn or sp.points.len == 0) continue;
+    for (subpaths) |subpath| {
+        if (!subpath.drawn or subpath.points.len == 0) continue;
+        const sp = withoutRepeatedStart(subpath, 10.0 * self.least);
         if (sp.points.len == 1) {
             // Without any direction, the caps follow the x axis.
             if (pattern == null or pattern.?.drawing()) try self.dot(sp.points[0], sp.start_direction orelse .{ .x = 1.0, .y = 0.0 });
         } else if (pattern) |start| {
             try self.dash(sp, start, @min(plimits.max_total_points, dash_points_left), &dash_points_left);
         } else {
-            try self.line(withoutRepeatedStart(sp, 10.0 * self.least));
+            try self.line(sp);
         }
     }
 
@@ -70,55 +72,76 @@ fn withoutRepeatedStart(sp: path.Subpath, least: f32) path.Subpath {
     return out;
 }
 
-/// A place in a dash pattern.
+/// A place in a dash pattern. In double precision: the sum of the lengths may not
+/// fit into single, and small steps along a long path would add up its rounding.
 const Pattern = struct {
     dashes: svg.Dashes,
     /// Lengths until the pattern repeats: an odd list repeats twice.
     count: usize,
     index: usize = 0,
     /// What is left of the dash or gap.
-    rest: f32,
+    rest: f64,
     /// The sum of the list.
-    total: f32,
+    total: f64,
 
     /// Where the offset puts the start of a subpath. Null for a list without
     /// length, which gives a solid line.
     fn init(dashes: svg.Dashes, least: f32) ?Pattern {
-        var total: f32 = 0.0;
+        var total: f64 = 0.0;
         for (dashes.values[0..dashes.len]) |v| total += v;
         if (!(total > 0.0)) return null;
 
-        const odd = dashes.len % 2 == 1;
-        const period = if (odd) total * 2.0 else total;
-        var off = @mod(dashes.offset, period);
-        if (off < 0.0) off += period;
-        // The period of huge dashes is infinite, and so would the offset be.
-        if (!std.math.isFinite(off)) off = 0.0;
-
         var self: Pattern = .{
             .dashes = dashes,
-            .count = if (odd) dashes.len * 2 else dashes.len,
+            .count = if (dashes.len % 2 == 1) dashes.len * 2 else dashes.len,
             .rest = dashes.values[0],
             .total = total,
         };
-        // A dash that ends at the start leaves no dot there, but one without length does.
-        var skips: usize = 0;
-        while (off > 0.0 and off >= self.rest - least and skips < self.count) : (skips += 1) {
-            off = @max(0.0, off - self.rest);
-            self.next();
+        const period = if (self.count == dashes.len) total else total * 2.0;
+        // From a start of the pattern, forwards or backwards. Adding the period to
+        // a negative one would lose it next to huge dashes.
+        const off = @rem(dashes.offset, period);
+
+        // Where the lengths begin and end, from that same start.
+        var edges: [2 * svg.max_dashes + 1]f64 = undefined;
+        if (off < 0.0) {
+            edges[self.count] = 0.0;
+            var i = self.count;
+            while (i > 0) : (i -= 1) edges[i - 1] = edges[i] - self.length(i - 1);
+        } else {
+            edges[0] = 0.0;
+            for (0..self.count) |i| edges[i + 1] = edges[i] + self.length(i);
         }
-        self.rest = @max(0.0, self.rest - off);
+        // A dash that ends at the start leaves no dot there, but one without length does.
+        var i: usize = 0;
+        while (i < self.count and off > edges[i] and edges[i + 1] - off <= least) i += 1;
+        if (i < self.count) {
+            self.index = i;
+            self.rest = std.math.clamp(edges[i + 1] - off, 0.0, self.length(i));
+        }
         return self;
+    }
+
+    fn length(self: *const Pattern, index: usize) f64 {
+        return self.dashes.values[index % self.dashes.len];
     }
 
     fn next(self: *Pattern) void {
         self.index = (self.index + 1) % self.count;
-        self.rest = self.dashes.values[self.index % self.dashes.len];
+        self.rest = self.length(self.index);
     }
 
     fn drawing(self: *const Pattern) bool {
         return self.index % 2 == 0;
     }
+};
+
+/// One dash as a line.
+const Dash = struct {
+    points: std.ArrayList(path.Point) = .empty,
+    /// Where it sets off and where it goes.
+    start: path.Point = undefined,
+    end: path.Point = undefined,
 };
 
 /// The most points of a circle.
@@ -129,10 +152,10 @@ const Stroker = struct {
     work: *Work,
     out: std.ArrayList(path.Subpath) = .empty,
     /// The dash being drawn.
-    dash_points: std.ArrayList(path.Point) = .empty,
-    /// Where it sets off and where it goes.
-    dash_start: path.Point = undefined,
-    dash_end: path.Point = undefined,
+    current: Dash = .{},
+    /// The first dash of a closed subpath, until it is known whether the last one
+    /// reaches it.
+    first: Dash = .{},
     points_left: usize,
     hw: f32,
     /// Lengths up to this are none.
@@ -160,67 +183,108 @@ const Stroker = struct {
         if (start.total <= self.least) return error.PointLimitExceeded;
         var pattern = start;
         var produced: usize = 0;
-        self.dash_points.clearRetainingCapacity();
+        self.current.points.clearRetainingCapacity();
+        self.first.points.clearRetainingCapacity();
+
+        // On a closed subpath, a dash that goes on at its start waits for the last one.
+        var first_waits = sp.closed and pattern.drawing();
+        // The current dash is complete, unless the subpath closes with it.
+        var ended = false;
+        // The last step drew up to the end of its segment.
+        var draws_to_end = false;
 
         const seg_count = if (sp.closed) sp.points.len else sp.points.len - 1;
         for (0..seg_count) |si| {
             const p0 = sp.points[si];
             const p1 = sp.points[(si + 1) % sp.points.len];
-            const dx = p1.x - p0.x;
-            const dy = p1.y - p0.y;
-            const seg_len = transform.length(dx, dy);
+            const dx = @as(f64, p1.x) - p0.x;
+            const dy = @as(f64, p1.y) - p0.y;
+            const seg_len = @sqrt(dx * dx + dy * dy);
             if (seg_len < self.least) continue;
             // Dashes cannot be counted along a segment without end.
             if (!std.math.isFinite(seg_len)) return error.PointLimitExceeded;
-            const along: path.Point = .{ .x = dx / seg_len, .y = dy / seg_len };
+            const along: path.Point = .{ .x = @floatCast(dx / seg_len), .y = @floatCast(dy / seg_len) };
 
-            var pos: f32 = 0.0;
+            var pos: f64 = 0.0;
             while (seg_len - pos > self.least) {
                 try self.work.charge(8);
-                const step = @min(pattern.rest, seg_len - pos);
-                const t0 = pos / seg_len;
-                const t1 = (pos + step) / seg_len;
+                if (ended) {
+                    ended = false;
+                    if (first_waits) {
+                        first_waits = false;
+                        std.mem.swap(Dash, &self.first, &self.current);
+                    } else try self.endDash(&self.current);
+                }
 
+                const step = @min(pattern.rest, seg_len - pos);
+                const to_end = seg_len - (pos + step) <= self.least;
+                draws_to_end = to_end and pattern.drawing();
                 if (pattern.drawing()) {
-                    const needed: usize = if (self.dash_points.items.len == 0) 2 else 1;
+                    const needed: usize = if (self.current.points.items.len == 0) 2 else 1;
                     if (needed > max_points - produced) return error.PointLimitExceeded;
                     produced += needed;
                     if (needed == 2) {
                         const at_start = si == 0 and pos == 0.0 and !sp.closed;
-                        self.dash_start = if (at_start) sp.start_direction orelse along else along;
+                        self.current.start = if (at_start) sp.start_direction orelse along else along;
+                        try self.dashTo(between(p0, dx, dy, pos / seg_len));
                     }
-                    self.dash_end = along;
-                    if (needed == 2) try self.dash_points.append(self.allocator, .{ .x = p0.x + dx * t0, .y = p0.y + dy * t0 });
-                    if (step > self.least) try self.dash_points.append(self.allocator, .{ .x = p0.x + dx * t1, .y = p0.y + dy * t1 });
+                    self.current.end = along;
+                    // The corner itself, so that the next segment sets off from it.
+                    try self.dashTo(if (to_end) p1 else between(p0, dx, dy, (pos + step) / seg_len));
                 }
 
                 pos += step;
                 pattern.rest -= step;
                 if (pattern.rest <= self.least) {
-                    if (pattern.drawing()) try self.endDash();
+                    ended = pattern.drawing();
                     pattern.next();
                 }
             }
         }
-        if (!sp.closed) if (sp.end_direction) |u| {
-            self.dash_end = u;
-        };
-        try self.endDash();
         total_left.* -= produced;
+
+        if (sp.closed and draws_to_end) {
+            // One dash is the whole subpath, which has no ends.
+            if (first_waits) return self.line(sp);
+            // The last dash goes on as the first one. A dot has nothing to join.
+            if (self.first.points.items.len > 1) {
+                for (self.first.points.items) |p| try self.dashTo(p);
+                self.current.end = self.first.end;
+                self.first.points.clearRetainingCapacity();
+            }
+        } else if (!sp.closed and !ended) {
+            if (sp.end_direction) |u| self.current.end = u;
+        }
+        try self.endDash(&self.current);
+        try self.endDash(&self.first);
     }
 
-    fn endDash(self: *Stroker) Error!void {
-        const points = self.dash_points.items;
+    fn between(p0: path.Point, dx: f64, dy: f64, t: f64) path.Point {
+        return .{ .x = @floatCast(p0.x + dx * t), .y = @floatCast(p0.y + dy * t) };
+    }
+
+    /// Goes on with the current dash. A point where it already is adds no segment,
+    /// so that a dash of no length has one point, and its caps are never lost.
+    fn dashTo(self: *Stroker, p: path.Point) Error!void {
+        const points = &self.current.points;
+        if (points.getLastOrNull()) |last| {
+            if (transform.length(p.x - last.x, p.y - last.y) < self.least) return;
+        }
+        try points.append(self.allocator, p);
+    }
+
+    fn endDash(self: *Stroker, d: *Dash) Error!void {
+        const points = d.points.items;
         switch (points.len) {
             0 => return,
-            1 => try self.dot(points[0], self.dash_start),
+            1 => try self.dot(points[0], d.start),
             else => try self.line(.{
                 .points = points,
-                .start_direction = self.dash_start,
-                .end_direction = self.dash_end,
+                .start_direction = d.start,
+                .end_direction = d.end,
             }),
         }
-        self.dash_points.clearRetainingCapacity();
+        d.points.clearRetainingCapacity();
     }
 
     /// The caps of a line without length, which would point along `u`.

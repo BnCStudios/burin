@@ -46,8 +46,25 @@ pub const unchanged = [_]Fixture{
         ,
     },
     .{
+        .name = "dashes",
+        .sha256 = "b13b57a3f159fa7e5481c82ad674ba3ea703dacdd09e5795e6b70c5c6df3fe32",
+        .source =
+        \\<svg width="64" height="40">
+        \\ <line x1="3" y1="5" x2="61" y2="9" stroke="red" stroke-width="3" stroke-dasharray="7 3 1.5"/>
+        \\ <line x1="3" y1="15" x2="61" y2="15" stroke="green" stroke-width="4" stroke-dasharray="9" stroke-dashoffset="-4" stroke-linecap="square"/>
+        \\ <polyline points="3,25 61,37" fill="none" stroke="blue" stroke-width="2" stroke-dasharray="2.5,2.5" stroke-dashoffset="11"/>
+        \\</svg>
+        ,
+    },
+};
+
+/// These differ from that package because they use something it got wrong.
+pub const fixed = [_]Fixture{
+    .{
+        // Single precision put the halfway colors between two stops, which are 127.5,
+        // just below that. Fifteen pixels of the first gradient differ by one.
         .name = "gradients",
-        .sha256 = "e730b5316cd2d6fe963e04179de35975b1b2bd567e258e160c71eef7bb54d3bf",
+        .sha256 = "7ea491c81e879a3a163aa40977f9c325cf64c4674bab080201afc6e83f90a26d",
         .source =
         \\<svg width="80" height="80" viewBox="0 0 40 40">
         \\ <defs>
@@ -65,21 +82,6 @@ pub const unchanged = [_]Fixture{
         \\</svg>
         ,
     },
-    .{
-        .name = "dashes",
-        .sha256 = "b13b57a3f159fa7e5481c82ad674ba3ea703dacdd09e5795e6b70c5c6df3fe32",
-        .source =
-        \\<svg width="64" height="40">
-        \\ <line x1="3" y1="5" x2="61" y2="9" stroke="red" stroke-width="3" stroke-dasharray="7 3 1.5"/>
-        \\ <line x1="3" y1="15" x2="61" y2="15" stroke="green" stroke-width="4" stroke-dasharray="9" stroke-dashoffset="-4" stroke-linecap="square"/>
-        \\ <polyline points="3,25 61,37" fill="none" stroke="blue" stroke-width="2" stroke-dasharray="2.5,2.5" stroke-dashoffset="11"/>
-        \\</svg>
-        ,
-    },
-};
-
-/// These differ from that package because they use something it got wrong.
-pub const fixed = [_]Fixture{
     .{
         // Discs wound against the segments and cut holes into them, and had twelve
         // sides at every size.

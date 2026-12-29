@@ -173,6 +173,39 @@ test "clip paths in units of the box of an element" {
     });
 }
 
+test "percentages in units of the box of an element" {
+    const box = "<rect x='10' y='10' width='20' height='20' clip-path='url(#c)'/>";
+    const start = "<clipPath id='c' clipPathUnits='objectBoundingBox'>";
+    // The left half, then a circle that touches the sides.
+    try expectPixels(comptime document(start ++ "<rect width='50%' height='100%'/></clipPath>" ++ box), &.{
+        .{ 10, 10, solid }, .{ 19, 29, solid }, .{ 20, 20, none }, .{ 25, 20, none }, .{ 29, 20, none }, .{ 9, 20, none },
+    });
+    inline for (.{ "<circle cx='50%' cy='50%' r='50%'/>", "<ellipse cx='50%' cy='50%' rx='50%' ry='50%'/>", "<rect width='100%' height='100%' rx='50%'/>" }) |shape| {
+        try expectPixels(comptime document(start ++ shape ++ "</clipPath>" ++ box), &.{
+            .{ 20, 11, solid }, .{ 11, 20, solid }, .{ 28, 20, solid }, .{ 20, 28, solid }, .{ 10, 10, none }, .{ 11, 11, none }, .{ 28, 28, none }, .{ 20, 9, none },
+        });
+    }
+    // The same as fractions, also where the picture and the box are no squares.
+    inline for (.{
+        .{ "<rect x='25%' y='10%' width='50%' height='75%' rx='20%' ry='10%'/>", "<rect x='.25' y='.1' width='.5' height='.75' rx='.2' ry='.1'/>" },
+        .{ "<circle cx='30%' cy='60%' r='25%'/>", "<circle cx='.3' cy='.6' r='.25'/>" },
+        .{ "<ellipse cx='30%' cy='60%' rx='25%' ry='40%'/>", "<ellipse cx='.3' cy='.6' rx='.25' ry='.4'/>" },
+    }) |pair| {
+        var images: [2]root.Image = undefined;
+        inline for (&images, pair) |*image, shape| {
+            image.* = try root.renderSvg(gpa, "<svg width='80' height='40' viewBox='0 0 40 20'>" ++ start ++ shape ++
+                "</clipPath><rect x='5' y='2' width='30' height='16' clip-path='url(#c)'/></svg>", null, null, .{});
+        }
+        defer for (&images) |*image| image.deinit();
+        // Near the middle of the clip path, at (14, 11.6), and in a corner.
+        try std.testing.expectEqual(@as(u8, 255), images[0].getPixel(29, 22).a);
+        try std.testing.expectEqual(@as(u8, 0), images[0].getPixel(11, 5).a);
+        for (images[0].pixels, images[1].pixels) |a, b| try std.testing.expect(@max(a, b) - @min(a, b) <= 1);
+    }
+    // In user space they still refer to the picture.
+    try expectPixels(comptime document("<clipPath id='c'><rect width='50%' height='100%'/></clipPath>" ++ box), &.{ .{ 19, 20, solid }, .{ 20, 20, none } });
+}
+
 test "a clip path cuts a translucent group once" {
     const clips = "<clipPath id='c'><rect width='10.5' height='40'/></clipPath><clipPath id='d'><rect width='40' height='20.5'/></clipPath>";
     const two = "<rect width='40' height='40'/><rect width='40' height='40'/>";

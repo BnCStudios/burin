@@ -602,6 +602,11 @@ fn readFlag(s: []const u8, i: *usize) ?bool {
 }
 
 pub fn readFloat(s: []const u8, i: *usize) ?f32 {
+    return readNumber(f32, s, i);
+}
+
+/// A number as the nearest `T`.
+pub fn readNumber(comptime T: type, s: []const u8, i: *usize) ?T {
     skipSep(s, i);
     if (i.* >= s.len) return null;
     const start = i.*;
@@ -625,5 +630,5 @@ pub fn readFloat(s: []const u8, i: *usize) ?f32 {
             while (i.* < s.len and std.ascii.isDigit(s[i.*])) : (i.* += 1) {}
         }
     }
-    return std.fmt.parseFloat(f32, s[start..i.*]) catch null;
+    return std.fmt.parseFloat(T, s[start..i.*]) catch null;
 }
