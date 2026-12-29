@@ -61,10 +61,10 @@ pub const unchanged = [_]Fixture{
 /// These differ from that package because they use something it got wrong.
 pub const fixed = [_]Fixture{
     .{
-        // Single precision put the halfway colors between two stops, which are 127.5,
-        // just below that. Fifteen pixels of the first gradient differ by one.
+        // Single precision, of the place and of the offsets of stops, put colors halfway
+        // between two levels just below that. Pixels on such lines differ by one.
         .name = "gradients",
-        .sha256 = "7ea491c81e879a3a163aa40977f9c325cf64c4674bab080201afc6e83f90a26d",
+        .sha256 = "f8ce0450c0475fd0c2aa733b074efb0c5b55a8e6cc3fb667bdcab3da44662e1e",
         .source =
         \\<svg width="80" height="80" viewBox="0 0 40 40">
         \\ <defs>

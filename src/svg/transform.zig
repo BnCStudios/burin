@@ -82,6 +82,15 @@ pub const Wide = struct {
         const dy = y - self.f;
         return .{ (dx * self.d - dy * self.c) / self.det, (dy * self.a - dx * self.b) / self.det };
     }
+
+    /// How large the terms are that `undo` adds up for each coordinate. Its
+    /// rounding is relative to them, and not to their sum.
+    pub fn terms(self: Wide, x: f64, y: f64) [2]f64 {
+        const dx = @abs(x) + @abs(self.e);
+        const dy = @abs(y) + @abs(self.f);
+        const det = @abs(self.det);
+        return .{ (dx * @abs(self.d) + dy * @abs(self.c)) / det, (dy * @abs(self.a) + dx * @abs(self.b)) / det };
+    }
 };
 
 /// 2D affine matrix representing:

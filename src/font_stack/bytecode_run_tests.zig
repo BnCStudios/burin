@@ -188,6 +188,10 @@ test "searches and pairs are counted as steps" {
         .{ 22, &.{ 0xB0, 100, 0x2C, 0x2D, 0xB0, 100, 0x2B } },
         // Defining and running an instruction searches 4.
         .{ 13, &.{ 0xB0, 0x28, 0x89, 0x2D, 0x28 } },
+        // One more for every 16 numbers that a push copies, bytes or words.
+        .{ 1, &(.{ 0x40, 15 } ++ @as([15]u8, @splat(1))) },
+        .{ 2, &(.{ 0x40, 16 } ++ @as([16]u8, @splat(1))) },
+        .{ 4, &(.{ 0x41, 48 } ++ @as([96]u8, @splat(1))) },
     };
     for (cases, 0..) |c, i| {
         errdefer std.debug.print("case {d}\n", .{i});

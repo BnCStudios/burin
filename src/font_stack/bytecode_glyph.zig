@@ -166,9 +166,10 @@ pub const Program = struct {
         if (self.advances.get(glyph)) |known| return known;
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
-        const drawn = try self.draw(arena.allocator(), glyph) orelse return null;
-        try self.advances.put(allocator, glyph, drawn.advance);
-        return drawn.advance;
+        const drawn = try self.draw(arena.allocator(), glyph);
+        // Zero for a glyph that cannot be read, so that it is not tried again.
+        try self.advances.put(allocator, glyph, if (drawn) |d| d.advance else 0);
+        return if (drawn) |d| d.advance else null;
     }
 
     /// Null for a glyph that cannot be read.

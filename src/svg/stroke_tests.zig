@@ -118,6 +118,21 @@ test "a dash without length at the start is a dot, however its offset is rounded
     }
 }
 
+test "a tiny dash at the start is a dot, however its offset is rounded" {
+    // Both offsets put the start of the tiny dash at 10, though 1.2 and 2.4 are not quite 3.6.
+    inline for (.{ "3.6", "-10.000005" }) |offset| {
+        try expectAlphas(comptime stroked("M10 5H50", "stroke-width='4' stroke-linecap='round' stroke-dasharray='1.2 2.4 .000005 10' stroke-dashoffset='" ++ offset ++ "'"), &.{
+            .{ 10, 5, 255 }, .{ 9, 5, 255 }, .{ 13, 5, 0 }, .{ 16, 5, 0 }, .{ 20, 5, 255 }, .{ 24, 5, 255 },
+        });
+    }
+    // And here its end.
+    inline for (.{ "3.600005", "-10" }) |offset| {
+        try expectAlphas(comptime stroked("M10 5H50", "stroke-width='4' stroke-linecap='round' stroke-dasharray='1.2 2.4 .000005 10' stroke-dashoffset='" ++ offset ++ "'"), &.{
+            .{ 10, 5, 0 }, .{ 9, 5, 0 }, .{ 20, 5, 255 }, .{ 24, 5, 255 },
+        });
+    }
+}
+
 test "subpaths without length have caps" {
     inline for (.{ "M10 10L10 10", "M10 10Z", "M10 10h0", "M10 10C10 10 10 10 10 10" }) |d| {
         try expectAlphas(comptime stroked(d, "stroke-width='8' stroke-linecap='square'"), &.{

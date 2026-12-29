@@ -267,7 +267,7 @@ pub const Presentation = struct {
 };
 
 pub const GradientStop = struct {
-    offset: f32,
+    offset: f64,
     color: Color,
     opacity: f32 = 1.0,
 };
@@ -591,7 +591,7 @@ fn readStops(
     var stops: std.ArrayList(GradientStop) = .empty;
     try collectStops(aa, xml_doc, node, &stops, max_stops);
 
-    var highest: f32 = 0.0;
+    var highest: f64 = 0.0;
     for (stops.items) |*stop| {
         highest = @max(highest, stop.offset);
         stop.offset = highest;
@@ -655,7 +655,7 @@ fn collectStops(
         const cnode = xml_doc.nodes[cidx];
         if (!std.ascii.eqlIgnoreCase(localTag(cnode.tag), "stop")) continue;
 
-        var offset: f32 = 0.0;
+        var offset: f64 = 0.0;
         var color: Color = Color.black;
         var opacity: f32 = 1.0;
 
@@ -801,11 +801,11 @@ pub fn toByte(value: f32) u8 {
     return @intFromFloat(std.math.round(value));
 }
 
-pub fn parseCoordOrPercent(raw: []const u8) ?f32 {
+pub fn parseCoordOrPercent(raw: []const u8) ?f64 {
     const s = trimWs(raw);
     if (s.len == 0) return null;
     var i: usize = 0;
-    const val = path.readFloat(s, &i) orelse return null;
+    const val = path.readNumber(f64, s, &i) orelse return null;
     const unit = trimWs(s[i..]);
     if (std.mem.eql(u8, unit, "%")) return val * 0.01;
     return val;

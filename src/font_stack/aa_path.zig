@@ -151,8 +151,9 @@ pub const Bounds = struct {
 pub const max_width = trapezoid.max_width;
 
 /// Writes the coverage of the path into `pixels`, one byte for each pixel of
-/// `area`, row by row. The area may leave out parts of the path, which changes
-/// nothing in the rest. One wider than `max_width` stays blank.
+/// `area`, row by row. A pixel does not depend on the area it is drawn in: how
+/// the path is drawn follows from the path alone, and every edge is walked from
+/// its start. An area wider than `max_width` stays blank.
 pub fn fill(allocator: std.mem.Allocator, path: Path, area: Bounds, pixels: []u8) error{OutOfMemory}!void {
     return fillMarking(allocator, path, area, pixels, &.{});
 }
@@ -165,15 +166,17 @@ pub fn fillMarking(allocator: std.mem.Allocator, path: Path, area: Bounds, pixel
     std.debug.assert(pixels.len == @as(usize, area.width()) * area.height());
     @memset(pixels, 0);
     if (area.width() > max_width) return;
-    const masked = area.width() <= 32 and std.mem.alignForward(u32, area.width(), 4) * area.height() <= 1024;
-    if (masked and area.width() >= 3) if (path.rect()) |r| return fillRect(r, area, pixels);
+    const reach: Bounds = reachOf(path) orelse return;
+    if (reach.y1 <= area.y0 or reach.y0 >= area.y1) return;
+    // As Skia chooses for the whole path.
+    const masked = reach.width() <= 32 and std.mem.alignForward(u32, reach.width(), 4) * reach.height() <= 1024;
+    if (masked and reach.width() >= 3) if (path.rect()) |r| return fillRect(r, area, pixels);
 
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const convex = path.isConvex();
     const nodes = try buildNodes(arena.allocator(), path, !convex);
     if (nodes.len == 0) return;
-    const reach: Reach = .of(path, area);
 
     if (convex and nodes.len >= 2) {
         const edges = try arena.allocator().alloc(Edge, nodes.len + 1);
@@ -181,7 +184,7 @@ pub fn fillMarking(allocator: std.mem.Allocator, path: Path, area: Bounds, pixel
         std.mem.sortUnstable(Edge, edges[0..nodes.len], {}, Edge.before);
         edges[nodes.len] = .tail;
         var writer: RowWriter = .{ .area = area, .pixels = pixels };
-        return aa_convex.walk(&writer, edges, .{ .left = area.x0, .right = area.x1, .bottom = area.y1, .reach = .{ reach.x0, reach.x1 } }, masked);
+        return aa_convex.walk(&writer, edges, .{ .left = area.x0, .right = area.x1, .top = area.y0, .bottom = area.y1, .reach = .{ reach.x0, reach.x1 } }, masked);
     }
     var walker: Walker = .{
         .area = area,
@@ -192,7 +195,7 @@ pub fn fillMarking(allocator: std.mem.Allocator, path: Path, area: Bounds, pixel
         .y = area.y0,
         .sums = if (masked) &.{} else try arena.allocator().alloc(u8, area.width()),
         // Many points already give enough rows between the pixel rows.
-        .find_crossings = path.points.items.len <= @as(usize, area.height()) * 2,
+        .find_crossings = path.points.items.len <= @as(usize, reach.height()) * 2,
         .nodes = try arena.allocator().alloc(Node, nodes.len + 2),
     };
     @memset(walker.sums, 0);
@@ -202,25 +205,22 @@ pub fn fillMarking(allocator: std.mem.Allocator, path: Path, area: Bounds, pixel
     walker.flush();
 }
 
-/// The columns that hold the area and the whole path. Edges are kept within
-/// these and not within the area: one that is moved to the side of the area
-/// would cover other parts of the pixels there.
-const Reach = struct {
-    x0: i32,
-    x1: i32,
-
-    fn of(path: Path, area: Bounds) Reach {
-        const most = aa_edge.max_coordinate;
-        var self: Reach = .{ .x0 = area.x0, .x1 = area.x1 };
-        for (path.points.items) |p| {
-            // As `aa_edge.scaled` limits them.
-            const x = std.math.clamp(p.x, -most, most);
-            self.x0 = @min(self.x0, @as(i32, @intFromFloat(@floor(x))));
-            self.x1 = @max(self.x1, @as(i32, @intFromFloat(@ceil(x))));
-        }
-        return self;
+/// The whole pixels that hold the path, as far out as edges go. Null without
+/// points. Edges are kept within these columns and not within an area: one that
+/// is moved to the side of the area would cover other parts of the pixels there.
+fn reachOf(path: Path) ?Bounds {
+    const most = aa_edge.max_coordinate;
+    var self: ?Bounds = null;
+    for (path.points.items) |p| {
+        // As `aa_edge.scaled` limits them.
+        const x = std.math.clamp(p.x, -most, most);
+        const y = std.math.clamp(p.y, -most, most);
+        const at: Bounds = .{ .x0 = @intFromFloat(@floor(x)), .y0 = @intFromFloat(@floor(y)), .x1 = @intFromFloat(@ceil(x)), .y1 = @intFromFloat(@ceil(y)) };
+        const all = self orelse at;
+        self = .{ .x0 = @min(all.x0, at.x0), .y0 = @min(all.y0, at.y0), .x1 = @max(all.x1, at.x1), .y1 = @max(all.y1, at.y1) };
     }
-};
+    return self;
+}
 
 const RowWriter = struct {
     area: Bounds,
@@ -393,7 +393,8 @@ fn unitDivide(numerator: f32, denominator: f32) ?f32 {
 
 const Walker = struct {
     area: Bounds,
-    reach: Reach,
+    /// Where the path is.
+    reach: Bounds,
     pixels: []u8,
     pairs: []bool,
     masked: bool,
@@ -434,22 +435,12 @@ const Walker = struct {
         const min_x = fromInt(self.reach.x0 - drift);
         const max_x = fromInt(self.reach.x1 + drift);
         const stop = fromInt(self.area.y1);
-        var y = @max(nodes[nodes[0].next].edge.upper_y, fromInt(self.area.y0));
-        var soonest: Soonest = .{ .after = y };
+        // From the start of the path, also when that is above the area: where the
+        // rows are cut depends on what the edges did before.
         var i = nodes[0].next;
-        while (nodes[i].edge.upper_y <= y) {
-            const next = nodes[i].next;
-            const edge = &nodes[i].edge;
-            // The path may start above the area. What ends there is left out,
-            // and what does not may have changed places.
-            while (edge.lower_y <= y and edge.advance()) {}
-            if (edge.lower_y > y) {
-                edge.goTo(y);
-                soonest.offer(edge.lower_y);
-                self.moveBack(i);
-            } else self.remove(i);
-            i = next;
-        }
+        var y = nodes[i].edge.upper_y;
+        var soonest: Soonest = .{ .after = y };
+        while (nodes[i].edge.upper_y <= y) : (i = nodes[i].next) soonest.offer(nodes[i].edge.lower_y);
         soonest.offer(nodes[i].edge.upper_y);
 
         while (y < stop) {
@@ -464,7 +455,8 @@ const Walker = struct {
             }
             const full = partOf(255, next_y - y);
             soonest = .{ .after = next_y };
-            self.begin(floorInt(y));
+            const visible = floorInt(y) >= self.area.y0;
+            if (visible) self.begin(floorInt(y));
 
             var winding: i32 = 0;
             var left: Fixed = min_x;
@@ -480,20 +472,22 @@ const Walker = struct {
                 if (inside and winding == 0) {
                     const right = @min(max_x, node.edge.x);
                     step(&node.edge, next_y, shift);
-                    const next_left = nodes[left_node].edge.x;
-                    self.direct = full == 255 and
-                        previous_right <= floorInt(left) and previous_right <= floorInt(next_left) and
-                        !self.touching(i, node.next, next_y);
-                    trapezoid.draw(self, .{
-                        .ul = left,
-                        .ur = right,
-                        .ll = @max(min_x, next_left),
-                        .lr = @min(max_x, node.edge.x),
-                        .left_dy = left_dy,
-                        .right_dy = node.edge.dy,
-                        .full = full,
-                    });
-                    previous_right = aa_edge.ceilInt(@max(right, node.edge.x));
+                    if (visible) {
+                        const next_left = nodes[left_node].edge.x;
+                        self.direct = full == 255 and
+                            previous_right <= floorInt(left) and previous_right <= floorInt(next_left) and
+                            !self.touching(i, node.next, next_y);
+                        trapezoid.draw(self, .{
+                            .ul = left,
+                            .ur = right,
+                            .ll = @max(min_x, next_left),
+                            .lr = @min(max_x, node.edge.x),
+                            .left_dy = left_dy,
+                            .right_dy = node.edge.dy,
+                            .full = full,
+                        });
+                        previous_right = aa_edge.ceilInt(@max(right, node.edge.x));
+                    }
                 } else {
                     if (!inside and winding != 0) {
                         left = @max(node.edge.x, min_x);
@@ -519,7 +513,7 @@ const Walker = struct {
                 }
                 i = next;
             }
-            if (winding != 0) {
+            if (visible and winding != 0) {
                 self.direct = full == 255 and !self.touching(nodes[left_node].prev, left_node, next_y);
                 trapezoid.draw(self, .{
                     .ul = left,

@@ -41,7 +41,10 @@ pub const Sampler = struct {
 
     pub fn at(self: *const Sampler, dev_x: f32, dev_y: f32) svg.Color {
         const place = self.to_pixels.undo(dev_x, dev_y);
-        const raw_t = self.geometry.offset(.{ .x = place[0], .y = place[1] }) orelse return stopColor(self.stops[self.stops.len - 1]);
+        const offset = self.geometry.offset(.{ .x = place[0], .y = place[1] }) orelse return stopColor(self.stops[self.stops.len - 1]);
+        // A period begins at a whole number, and just before it lies the other end.
+        const whole = @round(offset);
+        const raw_t = if (self.meets(offset, whole, dev_x, dev_y)) whole else offset;
         const t = switch (self.spread) {
             .pad => raw_t,
             .repeat => raw_t - @floor(raw_t),
@@ -50,7 +53,38 @@ pub const Sampler = struct {
                 break :blk if (m <= 1.0) m else 2.0 - m;
             },
         };
-        return colorAt(self.stops, narrow(t));
+        return self.colorAt(t, dev_x, dev_y);
+    }
+
+    /// Whether `t` is `edge`, or only misses it by rounding.
+    fn meets(self: *const Sampler, t: f64, edge: f64, dev_x: f64, dev_y: f64) bool {
+        const miss = @abs(t - edge);
+        // Few pixels are this close, and none further away counts.
+        if (miss == 0.0 or !(miss < 1e-9)) return miss == 0.0;
+        const terms = self.to_pixels.terms(dev_x, dev_y);
+        return miss <= 4.0 * std.math.floatEps(f64) * self.geometry.terms(.{ .x = terms[0], .y = terms[1] });
+    }
+
+    /// The color at `t`: the first stop before all of them, the last one after them,
+    /// at the offset that several share, and where `t` has no order. In double
+    /// precision up to the place between two stops: rounded to single, `t` could end
+    /// up on the other side of one.
+    fn colorAt(self: *const Sampler, t: f64, dev_x: f64, dev_y: f64) svg.Color {
+        const stops = self.stops;
+        if (t < stops[0].offset and !self.meets(t, stops[0].offset, dev_x, dev_y)) return stopColor(stops[0]);
+        for (stops[0 .. stops.len - 1], stops[1..]) |s0, s1| {
+            if (!(t < s1.offset) or self.meets(t, s1.offset, dev_x, dev_y)) continue;
+            const u: f32 = @floatCast((t - s0.offset) / (s1.offset - s0.offset));
+            const c0 = stopColor(s0);
+            const c1 = stopColor(s1);
+            return .{
+                .r = lerpU8(c0.r, c1.r, u),
+                .g = lerpU8(c0.g, c1.g, u),
+                .b = lerpU8(c0.b, c1.b, u),
+                .a = lerpU8(c0.a, c1.a, u),
+            };
+        }
+        return stopColor(stops[stops.len - 1]);
     }
 };
 
@@ -140,32 +174,32 @@ const Geometry = union(enum) {
             },
         }
     }
-};
 
-/// The nearest finite single.
-fn narrow(t: f64) f32 {
-    const most = std.math.floatMax(f32);
-    return @floatCast(std.math.clamp(t, -most, most));
-}
-
-/// The color at `t`: the first stop before all of them, the last one after them,
-/// at the offset that several share, and where `t` has no order.
-fn colorAt(stops: []const svg.GradientStop, t: f32) svg.Color {
-    if (t < stops[0].offset) return stopColor(stops[0]);
-    for (stops[0 .. stops.len - 1], stops[1..]) |s0, s1| {
-        if (!(t < s1.offset)) continue;
-        const u = (t - s0.offset) / (s1.offset - s0.offset);
-        const c0 = stopColor(s0);
-        const c1 = stopColor(s1);
-        return .{
-            .r = lerpU8(c0.r, c1.r, u),
-            .g = lerpU8(c0.g, c1.g, u),
-            .b = lerpU8(c0.b, c1.b, u),
-            .a = lerpU8(c0.a, c1.a, u),
-        };
+    /// How large the terms are that `offset` adds up, for a point whose own are
+    /// `p`. Its rounding is relative to them.
+    fn terms(self: Geometry, p: Point) f64 {
+        switch (self) {
+            .degenerate => return 0.0,
+            .line => |l| {
+                const dx = @abs(l.dx);
+                const dy = @abs(l.dy);
+                const x = @abs(l.x);
+                const y = @abs(l.y);
+                const sum = (p.x + x) * dx + (p.y + y) * dy;
+                // `dx` and `dy` are differences too, and rounded as their ends are.
+                const ends = (x + dx) * dx + (y + dy) * dy;
+                return (sum + ends * (sum / l.square)) / l.square;
+            },
+            .circle => |c| return (p.x + @abs(c.x) + p.y + @abs(c.y)) / c.r,
+            .focal => |f| {
+                // Offsets grow fastest where the circles lie closest together.
+                const distance = @sqrt(f.cx * f.cx + f.cy * f.cy);
+                const r = @sqrt(f.inner + distance * distance);
+                return (p.x + @abs(f.fx) + p.y + @abs(f.fy)) * (r + distance) / f.inner;
+            },
+        }
     }
-    return stopColor(stops[stops.len - 1]);
-}
+};
 
 fn stopColor(s: svg.GradientStop) svg.Color {
     return .{

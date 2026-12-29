@@ -112,11 +112,16 @@ const Pattern = struct {
             edges[0] = 0.0;
             for (0..self.count) |i| edges[i + 1] = edges[i] + self.length(i);
         }
-        // A dash that ends at the start leaves no dot there, but one without length
-        // does. Rounding may put that one a little before the start.
+        // A dash that ends at the start leaves no dot there, but one that begins
+        // there does. Rounding may put that one a little before the start: by about
+        // one unit in the last place for each length. Less than half of a dash, or
+        // its end would pass for its beginning.
+        const rounding = std.math.floatEps(f64) * @as(f64, @floatFromInt(self.count)) * (period + @abs(dashes.offset));
         var i: usize = 0;
-        while (i < self.count and edges[i + 1] - off <= least and
-            off - edges[i] > if (self.length(i) == 0.0) least else 0.0) i += 1;
+        while (i < self.count and edges[i + 1] - off <= least) : (i += 1) {
+            const len = self.length(i);
+            if (off - edges[i] <= if (len == 0.0) least else @min(rounding, len * 0.499)) break;
+        }
         if (i < self.count) {
             self.index = i;
             self.rest = std.math.clamp(edges[i + 1] - off, 0.0, self.length(i));
