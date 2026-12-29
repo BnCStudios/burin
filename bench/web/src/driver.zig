@@ -40,7 +40,22 @@ const browser_args = [_][]const u8{
     // Answers `measureUserAgentSpecificMemory` at once instead of after ten seconds.
     "--enable-blink-features=ForceEagerMeasureMemory",
 };
-const trace_categories = [_][]const u8{ "blink.user_timing", "devtools.timeline", "disabled-by-default-devtools.timeline", "disabled-by-default-v8.cpu_profiler" };
+/// Upstream's four, and `v8.execute` and `v8` for work that shows up in no other. An event is
+/// recorded if any one of its categories is on. In Chromium 158.0.8127.107 and its V8:
+///   - `devtools.timeline`: EventDispatch, FunctionCall, TimerFire, FireAnimationFrame, Layout,
+///     TimeStamp, and EvaluateScript of a page.
+///   - `devtools.timeline,v8`: MajorGC and MinorGC (`Heap::DevToolsTraceEventScope`, src/heap/heap.cc).
+///   - `v8,devtools.timeline`: v8.evaluateModule.
+///   - `disabled-by-default-devtools.timeline`: RunTask, around every task of a thread, Commit
+///     (cc/base/devtools_instrumentation.h), and EvaluateScript of `Runtime.evaluate`
+///     (src/inspector/v8-runtime-agent-impl.cc).
+///   - `v8.execute`: RunMicrotasks (src/execution/microtask-queue.cc).
+///   - `v8`: V8.Execute (src/api/api.cc).
+const trace_categories = [_][]const u8{
+    "blink.user_timing",                     "devtools.timeline",
+    "disabled-by-default-devtools.timeline", "disabled-by-default-v8.cpu_profiler",
+    "v8.execute",                            "v8",
+};
 
 const two_frames = "new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(null))))";
 
@@ -294,16 +309,16 @@ const Runner = struct {
         // Tracing belongs to the whole browser. Left on, it would fail every sample after this one.
         errdefer stopTracing(page, scratch, tracer) catch {};
         try self.rest(page, 50);
-        _ = try self.value(page, scratch, ?bool, "(window.gc({ type: 'major', execution: 'sync', flavor: 'last-resort' }), null)");
+        _ = try self.value(page, scratch, ?bool, core.trace.probe("(window.gc({ type: 'major', execution: 'sync', flavor: 'last-resort' }), null)"));
         try page.clickPoint(at[0], at[1]);
         // The page answers only between its tasks, so each answer means that a frame that had
-        // begun is committed. This runs no function in the page, which the timing would notice.
+        // begun is committed. The mark in the question keeps it out of the timing.
         for (0..patience) |_| {
             try self.rest(page, 50);
-            _ = try self.value(page, scratch, i64, "0");
+            _ = try self.value(page, scratch, i64, core.trace.probe("0"));
         }
         // A page that always draws can be further behind than that, waiting for the GPU process.
-        if (entry.target.layout == null) _ = try self.value(page, scratch, ?bool, two_frames);
+        if (entry.target.layout == null) _ = try self.value(page, scratch, ?bool, core.trace.probe(two_frames));
         try stopTracing(page, scratch, tracer);
     }
 
@@ -599,14 +614,14 @@ fn gitCommit(arena: Allocator, io: Io) ![]const u8 {
 }
 
 const deviations = [_][]const u8{
-    "The driver is written in Zig on top of loupe instead of Puppeteer. It clicks with real mouse events, traces the same categories and applies the rules of upstream's `computeResultsCPU`.",
+    "The driver is written in Zig on top of loupe instead of Puppeteer. It clicks with real mouse events, traces upstream's categories and two more, for microtasks and calls into V8, and applies the rules of upstream's `computeResultsCPU`.",
     "For the timed operations and the starts all targets take turns, in an order that changes with each round. Upstream finishes one target before it starts the next. Memory is measured like that too, one target after the other.",
     "Selecting a row has as many samples as everything else. Upstream takes ten more.",
     "Every target shows the same labels. For Vanilla JS, SolidJS, Svelte and Dioxus, which call `Math.random`, a seeded generator takes its place before the page loads. blood-web and the Burin apps never call it: they have the same generator with the same seed in their WebAssembly, and so do not pay for calls from there to JavaScript.",
     "The page is a server's answer with cross-origin isolation, which `measureUserAgentSpecificMemory` needs. Nothing is cached.",
     "Upstream accepts a sample whose last commit came before the last script or layout. Here it is taken again, up to twice and with a longer wait, and a cell that still has one gets no ratio. Script of any kind counts for that, not only that of timers, frames and functions.",
-    "Upstream takes off what a click waits for its one animation frame beyond 16 ms. Here only time in which the page did nothing counts as waiting.",
-    "After the timed click the driver waits for 150 ms and for the page to answer three times, instead of looking for the changed row, so that nothing of its own runs in the page during the trace but those three empty questions, which do not count.",
+    "Upstream takes off what a click waits for its one animation frame beyond 16 ms. Here only time in which its main thread did nothing counts as waiting. Garbage collection and tasks of the browser are not waiting.",
+    "After the timed click the driver waits for 150 ms and for the page to answer three times, instead of looking for the changed row, so that nothing of its own runs in the page during the trace but those three empty questions. Each puts a mark into the trace, by which it is left out.",
     "Sizes are those of the staged files, each once, and compressed with gzip at level 9. Upstream uses Brotli.",
     "Memory is read after `HeapProfiler.collectGarbage` as `usedSize` and `embedderHeapUsedSize` of `Runtime.getHeapUsage`, and apart from that as the size of WebAssembly memories. Upstream's number, `measureUserAgentSpecificMemory`, is in the JSON as `total`.",
     "The memory gate, which is about the page heap alone, and the number of DOM nodes that are alive, are not upstream's.",

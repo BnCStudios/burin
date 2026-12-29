@@ -33,11 +33,11 @@ Zig fetches the rest, at the versions and hashes in `build.zig.zon`: Chrome for 
 
 `src/driver.zig` runs them in the browser through [loupe](https://github.com/William-BnCRocks/loupe).
 
-1. Each operation runs once without a clock. The driver compares the id, label and selection of every row with a model, and checks that rows kept their elements. For the canvas it also looks at the rows in view in screenshots, apart from the header and the scrollbar. A target that fails gets no time for that operation.
-2. The operations are timed from the input to the end of the commit, with upstream's warmup, CPU slowdown and rules for reading the trace. The targets take turns, in an order that changes each round. A sample is taken again if the page still worked after its last commit.
+1. Each operation runs once without a clock. The driver compares the id, label and selection of every row with a model, and checks that rows kept their elements. For the canvas it also looks at the rows in view in screenshots: their ids, labels and backgrounds have to change where they should and nowhere else. A target that fails gets no time for that operation.
+2. The operations are timed from the input to the end of the commit, with upstream's warmup, CPU slowdown and rules for reading the trace. The targets take turns, in an order that changes each round. A sample is taken again if script or layout still ran after its last commit. Upstream takes off what a page waits for an animation frame beyond 16 ms; here only time in which the main thread did nothing at all counts as waiting.
 3. File sizes and memory follow, one target after the other. For the start the targets take turns again.
 
-Each median comes with a 95% interval. A cell whose interval is wider than 10% to either side is marked as too noisy instead of getting a ratio, and so is one that never settled. Either also withholds the mean of its target. The scorecard also records the load of the machine during the run.
+Each median comes with a 95% interval. A cell whose interval is wider than 10% to either side is marked as too noisy instead of getting a ratio, in the JSON too, and so is one that never settled. Either also withholds the mean of its target. The scorecard also records the load of the machine during the run.
 
 Only targets that do the same work are compared by ratios and a mean, and each kind of work has a table of its own:
 
@@ -45,7 +45,7 @@ Only targets that do the same work are compared by ratios and a mean, and each k
 - **Other elements**: Burin DOM patches. Its rows are not a table, and the app writes each patch by hand instead of comparing lists.
 - **Canvas**: Burin canvas. It has no elements and draws only the rows in view.
 
-The memory gate was fixed before the first measurement. Creating and clearing 10,000 rows may leave at most 1 MiB in the page heap over the idle page. WebAssembly memory cannot shrink, so the scorecard has its peak growth and does not judge it.
+The memory gate: creating and clearing 10,000 rows may leave at most 1 MiB in the page heap over the idle page. That limit was fixed before the first measurement. The first version of the gate, in 97cf827a, had the same limit for WebAssembly memory as well. That half was dropped later, in dd398318, because that memory cannot shrink and so shows the most that a page ever needed instead of what it keeps. The scorecard has its peak growth and does not judge it. The change is to the advantage of targets that keep their rows in WebAssembly memory.
 
 All targets show the same labels. Vanilla JS, SolidJS, Svelte and Dioxus call `Math.random`, which the driver replaces by a seeded generator. blood-web and the Burin apps never call it and have that generator in their WebAssembly.
 

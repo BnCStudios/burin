@@ -109,7 +109,7 @@ const canvas_part =
     \\bench.list = () => {
     \\  const labels = [];
     \\  for (let found = box(1, 0); found !== null; found = box(1, labels.length)) labels.push(found);
-    \\  return { view: box(3, 0), labels };
+    \\  return { view: box(3, 0), labels, margin: box(4, 0).h };
     \\};
     \\bench.point = (part, index) => {
     \\  const kind = ["button", "label", "cross"].indexOf(part);

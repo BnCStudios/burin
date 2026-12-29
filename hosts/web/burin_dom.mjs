@@ -744,8 +744,9 @@ export class BurinWebGL2Island {
 
 /**
  * The retained nodes as they would be after the patches validated so far. It reads the page only
- * for the nodes that a patch touches and keeps every change to itself, so a batch costs what it
- * changes and not what the page holds, and a rejected batch leaves nothing behind.
+ * for the nodes that a patch touches, their ancestors, and what is below a node that is removed or
+ * moves to another parent or surface. A root node on a surface, a removed surface and the end of a
+ * resync search the whole page. Every change stays in here, so a rejected batch leaves nothing behind.
  */
 class RetainedNodeOverlay {
   constructor(host) {
@@ -1518,6 +1519,7 @@ export class BurinDomHost {
           };
         }
 
+        const existing = shadowNodes.get(p.nodeId);
         let effectiveParentId = 0;
         if (p.parentId > 0 && p.parentId !== ETCH_STAGE_ROOT_ID) {
           const parentMeta = shadowNodes.get(p.parentId);
@@ -1573,7 +1575,9 @@ export class BurinDomHost {
               };
             }
           }
-          const subH = shadowNodes.has(p.nodeId) && !this._isLeafRole(p.role)
+          // A node that keeps its parent keeps its subtree at the same depth, which was checked when
+          // the node or an ancestor last moved. A new node has no children yet.
+          const subH = existing && existing.parentId !== p.parentId && !this._isLeafRole(p.role)
             ? this._shadowSubtreeHeight(p.nodeId, shadowNodes, lim.maxTreeDepth)
             : 0;
           if (depth + subH > lim.maxTreeDepth) {
@@ -1589,7 +1593,6 @@ export class BurinDomHost {
           effectiveParentId = p.parentId;
         }
 
-        const existing = shadowNodes.get(p.nodeId);
         const desiredTag = (ROLE_TAG[p.role] || "div").toUpperCase();
         const desiredDataRole = ROLE_NAME[p.role] || null;
         const roleChanged = Boolean(
@@ -1788,6 +1791,11 @@ export class BurinDomHost {
     return this._validatePatches(patches);
   }
 
+  /**
+   * Checks the whole batch and then applies it. A batch that fails the check changes nothing. That is
+   * all that is atomic: the callbacks run while the batch is applied, and what one of them throws
+   * leaves the page with the patches up to there.
+   */
   applyPatchBuffer(bytes, opts = {}) {
     this.lastError = null;
     if (!bytes || bytes.byteLength === 0) return 0;
