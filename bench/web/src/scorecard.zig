@@ -1,0 +1,408 @@
+//! The result of a run, as JSON and as a page of Markdown. Whatever is not there says why.
+
+const std = @import("std");
+const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
+const gates = @import("gates.zig");
+const labels = @import("labels.zig");
+const plan = @import("plan.zig");
+const stats = @import("stats.zig");
+
+pub const schema = 1;
+pub const baseline = "vanillajs";
+
+pub const Status = enum { measured, failed_check, not_measured };
+
+pub const Cell = struct {
+    op: plan.Op,
+    labels: labels.Variant = .ascii,
+    status: Status,
+    /// Why there is no number, unless there is one.
+    detail: []const u8 = "",
+    /// Milliseconds.
+    total: ?stats.Summary = null,
+    script_median: ?f64 = null,
+    /// The median divided by that of the baseline.
+    relative: ?f64 = null,
+    /// Samples whose last commit came before the last script or layout.
+    unsettled: usize = 0,
+    /// In the order in which they were taken.
+    samples: []const f64 = &.{},
+};
+
+pub const Size = struct {
+    script_bytes: u64 = 0,
+    wasm_bytes: u64 = 0,
+    /// The page itself and style sheets other than the shared one.
+    other_bytes: u64 = 0,
+    script_gzip: u64 = 0,
+    wasm_gzip: u64 = 0,
+    other_gzip: u64 = 0,
+    files: []const []const u8 = &.{},
+
+    pub fn raw(self: Size) u64 {
+        return self.script_bytes + self.wasm_bytes + self.other_bytes;
+    }
+
+    pub fn gzip(self: Size) u64 {
+        return self.script_gzip + self.wasm_gzip + self.other_gzip;
+    }
+};
+
+pub const Startup = struct {
+    /// Milliseconds from the start of the navigation until the page can be used.
+    ready: ?stats.Summary = null,
+    first_contentful_paint: ?stats.Summary = null,
+    detail: []const u8 = "",
+};
+
+pub const MemoryStages = struct {
+    samples: usize,
+    idle: gates.Memory,
+    after_1k: gates.Memory,
+    after_updates: gates.Memory,
+    after_10k: gates.Memory,
+    cleared: gates.Memory,
+    retained: gates.Retained,
+};
+
+pub const Target = struct {
+    id: []const u8,
+    name: []const u8,
+    version: []const u8,
+    source: []const u8,
+    license: []const u8,
+    /// Elements that the target makes for one row.
+    elements_per_row: ?f64 = null,
+    /// What a reader has to know before comparing it with the others.
+    notes: []const []const u8 = &.{},
+    cells: []Cell,
+    /// Over the nine operations with ASCII labels, or null if one of them is missing.
+    geometric_mean: ?f64 = null,
+    size: ?Size = null,
+    startup: ?Startup = null,
+    memory: ?MemoryStages = null,
+    memory_detail: []const u8 = "",
+};
+
+pub const Scorecard = struct {
+    schema: u32 = schema,
+    suite: []const u8 = "burin bench/web",
+    date: []const u8,
+    burin_commit: []const u8,
+    is_smoke: bool,
+    browser: struct {
+        product: []const u8,
+        revision: []const u8,
+        sandbox: bool,
+        arguments: []const []const u8,
+        rendering: []const u8,
+    },
+    host: Host,
+    method: struct {
+        samples: usize,
+        memory_samples: usize,
+        startup_samples: usize,
+        viewport: [2]u32,
+        device_pixel_ratio: f64,
+        label_seed: u32,
+        upstream: []const u8,
+        deviations: []const []const u8,
+    },
+    memory_gate: struct {
+        max_retained_bytes: u64 = gates.max_retained_bytes,
+        rows: u64 = gates.retained_rows,
+        rule: []const u8 = "Fixed before the first measurement: creating and clearing 10,000 rows may leave at most 1 MiB in the page heap and at most 1 MiB in WebAssembly linear memory over the idle page, each judged alone. That is about 100 bytes a row, the size of its plain data.",
+    } = .{},
+    targets: []Target,
+
+    /// Fills in what follows from the medians.
+    pub fn finish(self: *Scorecard) void {
+        const base = for (self.targets) |*target| {
+            if (std.mem.eql(u8, target.id, baseline)) break target;
+        } else null;
+        for (self.targets) |*target| {
+            var ratios: [std.enums.values(plan.Op).len]?f64 = @splat(null);
+            for (target.cells) |*cell| {
+                cell.relative = null;
+                if (cell.status != .measured) continue;
+                const other = median(base orelse continue, cell.op, cell.labels) orelse continue;
+                cell.relative = cell.total.?.median / other;
+                if (cell.labels == .ascii) ratios[@backingInt(cell.op)] = cell.relative;
+            }
+            target.geometric_mean = stats.geometricMean(&ratios);
+        }
+    }
+
+    pub fn writeJson(self: *const Scorecard, w: *Writer) Writer.Error!void {
+        try std.json.Stringify.value(self, .{ .whitespace = .indent_2 }, w);
+        try w.writeByte('\n');
+    }
+
+    pub fn writeMarkdown(self: *const Scorecard, w: *Writer) Writer.Error!void {
+        try w.print("# Burin web benchmark\n\nSchema {d}, {s}, Burin `{s}`{s}\n\n", .{ self.schema, self.date, self.burin_commit, if (self.is_smoke) ". **Smoke run: too few samples to compare anything.**" else "" });
+        const b = self.browser;
+        try w.print("- Browser: {s} ({s}), sandbox {s}, {s}\n", .{ b.product, b.revision, if (b.sandbox) "on" else "OFF", b.rendering });
+        try self.host.write(w);
+        const m = self.method;
+        try w.print("- {d} samples for each cell, each in a new page; {d} x {d} CSS pixels, {d} device pixels for each; label seed {d}\n", .{ m.samples, m.viewport[0], m.viewport[1], m.device_pixel_ratio, m.label_seed });
+        try w.print("- Method: {s}\n", .{m.upstream});
+
+        try w.writeAll("\n## Time from the input to the end of the commit\n\nMedian in milliseconds, with the middle half of the samples in brackets, and the ratio to Vanilla JS.\n\n| Operation |");
+        try self.heads(w);
+        for (std.enums.values(plan.Op)) |op| try self.row(w, op, .ascii);
+        try w.writeAll("| **Geometric mean of the ratios** |");
+        for (self.targets) |target| {
+            if (target.geometric_mean) |mean| try w.print(" **{d:.2}x** |", .{mean}) else try w.writeAll(" missing: not every operation has a number |");
+        }
+        try w.writeAll("\n");
+        for (plan.utf8_ops) |op| try self.row(w, op, .utf8);
+        try w.writeAll("\nThe last two rows have labels that are not ASCII and do not count for the mean.\n");
+        try self.reasons(w);
+
+        try w.writeAll("\n## Script time\n\nMedian in milliseconds of the part of the above in which script ran, WebAssembly included.\n\n| Operation |");
+        try self.heads(w);
+        for (std.enums.values(plan.Op)) |op| {
+            try w.print("| {s} |", .{op.title()});
+            for (self.targets) |target| {
+                const cell = find(target, op, .ascii);
+                if (cell != null and cell.?.script_median != null) try w.print(" {d:.1} |", .{cell.?.script_median.?}) else try w.writeAll(" missing |");
+            }
+            try w.writeAll("\n");
+        }
+
+        try w.writeAll("\n## Size and start\n\nBytes of every file that the page asks for, without the style sheet that all targets share.\n\n| Target | Script | WebAssembly | Page | Total | Total gzipped | Usable after | First contentful paint | Elements for a row |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        for (self.targets) |target| {
+            try w.print("| {s} |", .{target.name});
+            if (target.size) |s| {
+                try w.print(" {d} | {d} | {d} | {d} | {d} |", .{ s.script_bytes, s.wasm_bytes, s.other_bytes, s.raw(), s.gzip() });
+            } else try w.writeAll(" missing | missing | missing | missing | missing |");
+            const startup: Startup = target.startup orelse .{};
+            for ([_]?stats.Summary{ startup.ready, startup.first_contentful_paint }) |summary| {
+                if (summary) |s| try w.print(" {d:.1} ms |", .{s.median}) else try w.writeAll(" missing |");
+            }
+            if (target.elements_per_row) |n| try w.print(" {d} |\n", .{n}) else try w.writeAll(" missing |\n");
+        }
+        try w.writeByte('\n');
+        for (self.targets) |target| {
+            const startup = target.startup orelse {
+                try w.print("- {s}, start: missing, not part of this run\n", .{target.name});
+                continue;
+            };
+            if (startup.detail.len > 0) try w.print("- {s}, start: missing, {s}\n", .{ target.name, startup.detail });
+        }
+
+        try w.print("\n## Memory\n\nMegabytes after garbage collection, as page heap + WebAssembly linear memory; medians of {d} pages. Each page goes through the columns from left to right.\n\n**Gate.** {s}\n\n| Target | Idle | 1,000 rows | 10 updates | 10,000 rows | Cleared | Kept | Gate | Kept over Vanilla JS | DOM nodes kept |\n|---|---:|---:|---:|---:|---:|---:|---|---:|---:|\n", .{ m.memory_samples, self.memory_gate.rule });
+        const floor: ?gates.Retained = for (self.targets) |target| {
+            if (std.mem.eql(u8, target.id, baseline)) break if (target.memory) |memory| memory.retained else null;
+        } else null;
+        for (self.targets) |target| {
+            try w.print("| {s} |", .{target.name});
+            const memory = target.memory orelse {
+                try w.print(" missing: {s} | | | | | | not judged | | |\n", .{target.memory_detail});
+                continue;
+            };
+            for ([_]gates.Memory{ memory.idle, memory.after_1k, memory.after_updates, memory.after_10k, memory.cleared }) |at| {
+                try w.print(" {d:.2} + {d:.2} |", .{ megabytes(at.heap), megabytes(at.wasm) });
+            }
+            const kept = memory.retained;
+            try w.print(" {d:.2} + {d:.2} | {s}{s}{s} |", .{
+                megabytes(kept.heap),                         megabytes(kept.wasm),
+                if (kept.ok) "pass" else "**FAIL**",          if (kept.heap_ok) "" else " (heap)",
+                if (kept.wasm_ok) "" else " (linear memory)",
+            });
+            if (floor) |base| try w.print(" {d:.2} + {d:.2} |", .{ megabytes(kept.heap - base.heap), megabytes(kept.wasm - base.wasm) }) else try w.writeAll(" missing |");
+            try w.print(" {d} |\n", .{memory.cleared.nodes - memory.idle.nodes});
+        }
+        if (floor) |base| if (!base.ok) {
+            try w.writeAll("\nVanilla JS keeps no row and fails too, so what it keeps is Chromium's own and not a leak of the page. The limit was fixed first and is not changed for that. The last two columns say what a target keeps beyond it.\n");
+        };
+
+        try w.writeAll("\n## Targets\n\n");
+        for (self.targets) |target| {
+            try w.print("- **{s}** {s}. {s}. {s}.\n", .{ target.name, target.version, target.source, target.license });
+            for (target.notes) |note| try w.print("  - {s}\n", .{note});
+        }
+        try w.writeAll("\n## Where this differs from upstream\n\n");
+        for (m.deviations) |text| try w.print("- {s}\n", .{text});
+    }
+
+    fn heads(self: *const Scorecard, w: *Writer) Writer.Error!void {
+        for (self.targets) |target| try w.print(" {s} |", .{target.name});
+        try w.writeAll("\n|---|");
+        for (self.targets) |_| try w.writeAll("---:|");
+        try w.writeAll("\n");
+    }
+
+    fn row(self: *const Scorecard, w: *Writer, op: plan.Op, variant: labels.Variant) Writer.Error!void {
+        try w.print("| {s}{s} |", .{ op.title(), if (variant == .utf8) ", not ASCII" else "" });
+        for (self.targets) |target| {
+            const cell = find(target, op, variant) orelse {
+                try w.writeAll(" missing |");
+                continue;
+            };
+            switch (cell.status) {
+                .failed_check => try w.writeAll(" failed its check |"),
+                .not_measured => try w.writeAll(" missing |"),
+                .measured => {
+                    const s = cell.total.?;
+                    try w.print(" {d:.1} [{d:.1}, {d:.1}]", .{ s.median, s.p25, s.p75 });
+                    if (cell.relative) |ratio| try w.print(" {d:.2}x |", .{ratio}) else try w.writeAll(" |");
+                },
+            }
+        }
+        try w.writeAll("\n");
+    }
+
+    fn reasons(self: *const Scorecard, w: *Writer) Writer.Error!void {
+        for (self.targets) |target| for (target.cells) |cell| {
+            if (cell.status != .measured) {
+                try w.print("\n- {s}, {s}{s}: {s}, {s}", .{ target.name, cell.op.title(), if (cell.labels == .utf8) ", not ASCII" else "", if (cell.status == .failed_check) "failed its check" else "missing", cell.detail });
+            } else if (cell.unsettled > 0) {
+                try w.print("\n- {s}, {s}: {d} of {d} samples end with the last commit there was, before the last script or layout", .{ target.name, cell.op.title(), cell.unsettled, cell.samples.len });
+            }
+        };
+        try w.writeAll("\n");
+    }
+};
+
+pub const Host = struct {
+    name: []const u8,
+    system: []const u8,
+    processor: []const u8,
+    cpus: usize,
+    memory_bytes: u64,
+    load_before: []const u8,
+    load_after: []const u8 = "",
+    note: []const u8 = "",
+
+    fn write(self: Host, w: *Writer) Writer.Error!void {
+        try w.print("- Host: {s}, {s}, {s}, {d} processors, {d:.1} GB\n- Load average before: {s}; after: {s}\n", .{ self.name, self.system, self.processor, self.cpus, @as(f64, @floatFromInt(self.memory_bytes)) / 1e9, self.load_before, self.load_after });
+        if (self.note.len > 0) try w.print("- {s}\n", .{self.note});
+    }
+};
+
+fn megabytes(bytes: f64) f64 {
+    return bytes / (1024 * 1024);
+}
+
+fn find(target: Target, op: plan.Op, variant: labels.Variant) ?Cell {
+    return for (target.cells) |cell| {
+        if (cell.op == op and cell.labels == variant) break cell;
+    } else null;
+}
+
+fn median(target: *const Target, op: plan.Op, variant: labels.Variant) ?f64 {
+    const cell = find(target.*, op, variant) orelse return null;
+    return if (cell.status == .measured) cell.total.?.median else null;
+}
+
+const testing = std.testing;
+
+fn testCells(arena: Allocator, factor: f64) ![]Cell {
+    const cells = try arena.alloc(Cell, std.enums.values(plan.Op).len);
+    for (cells, std.enums.values(plan.Op), 1..) |*cell, op, i| {
+        const samples = try arena.dupe(f64, &.{factor * @as(f64, @floatFromInt(i))});
+        cell.* = .{ .op = op, .status = .measured, .total = stats.Summary.of(samples), .script_median = 0.5, .samples = samples };
+    }
+    return cells;
+}
+
+fn testCard(targets: []Target) Scorecard {
+    return .{
+        .date = "2027-01-01",
+        .burin_commit = "abc",
+        .is_smoke = false,
+        .browser = .{ .product = "Chrome/1", .revision = "@r", .sandbox = true, .arguments = &.{}, .rendering = "software" },
+        .host = .{ .name = "h", .system = "linux", .processor = "p", .cpus = 2, .memory_bytes = 1, .load_before = "1", .load_after = "2" },
+        .method = .{ .samples = 1, .memory_samples = 1, .startup_samples = 1, .viewport = .{ 1, 1 }, .device_pixel_ratio = 1, .label_seed = 1, .upstream = "u", .deviations = &.{"d"} },
+        .targets = targets,
+    };
+}
+
+fn testTarget(id: []const u8, cells: []Cell) Target {
+    return .{ .id = id, .name = id, .version = "1", .source = "s", .license = "l", .cells = cells };
+}
+
+test "ratios and means follow from the medians" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var targets = [_]Target{ testTarget("slow", try testCells(arena, 3)), testTarget(baseline, try testCells(arena, 1)) };
+    var card = testCard(&targets);
+    card.finish();
+    try testing.expectApproxEqAbs(3, targets[0].geometric_mean.?, 1e-9);
+    try testing.expectApproxEqAbs(1, targets[1].geometric_mean.?, 1e-9);
+    try testing.expectApproxEqAbs(3, targets[0].cells[4].relative.?, 1e-9);
+}
+
+test "a cell without a number shows its reason, has no ratio and leaves no mean" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var targets = [_]Target{ testTarget(baseline, try testCells(arena, 1)), testTarget("wrong", try testCells(arena, 0.1)) };
+    targets[1].cells[4] = .{ .op = .swap_rows, .status = .failed_check, .detail = "row 2 has id 2 instead of 999" };
+    targets[1].memory_detail = "it crashed";
+    var card = testCard(&targets);
+    card.finish();
+    try testing.expect(targets[1].geometric_mean == null);
+    try testing.expect(targets[1].cells[4].relative == null);
+    var out: Writer.Allocating = .init(arena);
+    try card.writeMarkdown(&out.writer);
+    for ([_][]const u8{
+        "| swap rows 2 and 999 | 5.0 [5.0, 5.0] 1.00x | failed its check |",
+        "- wrong, swap rows 2 and 999: failed its check, row 2 has id 2 instead of 999",
+        "| **1.00x** | missing: not every operation has a number |",
+        "| wrong | missing: it crashed |",
+        "sandbox on",
+    }) |part| {
+        if (std.mem.find(u8, out.written(), part) == null) {
+            std.debug.print("lacks {s}\n{s}\n", .{ part, out.written() });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Everything is missing from everybody when the baseline has no number.
+    targets[0].cells[0] = .{ .op = .create_1k, .status = .not_measured, .detail = "gone" };
+    card.finish();
+    try testing.expect(targets[1].cells[0].relative == null);
+    try testing.expect(targets[0].geometric_mean == null);
+}
+
+test "the memory gate shows in the table" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var targets = [_]Target{ testTarget(baseline, &.{}), testTarget("bad", &.{}) };
+    const idle: gates.Memory = .{ .heap = 1 << 20, .wasm = 1 << 20 };
+    const more: gates.Memory = .{ .heap = 1 << 20, .nodes = 5, .wasm = 9 << 20 };
+    for (&targets, [_]gates.Memory{ idle, more }) |*target, cleared| target.memory = .{
+        .samples = 1,
+        .idle = idle,
+        .after_1k = more,
+        .after_updates = more,
+        .after_10k = more,
+        .cleared = cleared,
+        .retained = .of(idle, cleared),
+    };
+    var card = testCard(&targets);
+    var out: Writer.Allocating = .init(arena);
+    try card.writeMarkdown(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "| 0.00 + 0.00 | pass | 0.00 + 0.00 | 0 |") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "| 0.00 + 8.00 | **FAIL** (linear memory) | 0.00 + 8.00 | 5 |") != null);
+}
+
+test "the JSON says which schema it follows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var targets = [_]Target{testTarget(baseline, try testCells(arena, 1))};
+    var card = testCard(&targets);
+    card.finish();
+    var out: Writer.Allocating = .init(arena);
+    try card.writeJson(&out.writer);
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, out.written(), .{});
+    try testing.expectEqual(schema, value.object.get("schema").?.integer);
+    try testing.expectEqual(true, value.object.get("browser").?.object.get("sandbox").?.bool);
+    const cell = value.object.get("targets").?.array.items[0].object.get("cells").?.array.items[0].object;
+    try testing.expectEqualStrings("create_1k", cell.get("op").?.string);
+}
