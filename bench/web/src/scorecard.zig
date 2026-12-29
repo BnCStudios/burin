@@ -12,7 +12,7 @@ const stats = @import("stats.zig");
 pub const schema = 1;
 pub const baseline = "vanillajs";
 
-const ranking = std.fmt.comptimePrint("A median has an interval in which the true one is with 95% confidence. Where that is wider than {d}% to either side, for the target or for Vanilla JS, the cell is too noisy to rank and has no ratio here; the JSON has the samples. Where the two intervals touch, the ratio has a \u{2248} and either may be the faster one. This rule was fixed before the run.", .{100 * noise.max_uncertainty});
+const ranking = std.fmt.comptimePrint("A median has an interval in which the true one is with 95% confidence. Where that is wider than {d}% to either side, for the target or for Vanilla JS, the cell is too noisy to rank and has no ratio here; the JSON has the samples. Where the two intervals touch, the ratio has a \u{2248} and either may be the faster one. With fewer than six samples there is no such interval, and the ratio has a question mark. This rule was fixed before the run.", .{100 * noise.max_uncertainty});
 
 pub const Status = enum { measured, failed_check, not_measured };
 
@@ -272,6 +272,7 @@ pub const Scorecard = struct {
                         .ranked => try w.print(" {d:.2}x", .{cell.relative.?}),
                         .undecided => try w.print(" \u{2248}{d:.2}x", .{cell.relative.?}),
                         .noisy => try w.writeAll(" too noisy to rank"),
+                        .unknown => try w.print(" {d:.2}x?", .{cell.relative.?}),
                     };
                     try w.writeAll(" |");
                 },
@@ -282,11 +283,11 @@ pub const Scorecard = struct {
 
     fn reasons(self: *const Scorecard, w: *Writer) Writer.Error!void {
         for (self.targets) |target| for (target.cells) |cell| {
+            if (cell.retaken > 0) try w.print("\n- {s}, {s}: {d} samples were taken again, because the browser had lost a part of the trace", .{ target.name, cell.op.title(), cell.retaken });
             if (cell.status != .measured) {
                 try w.print("\n- {s}, {s}{s}: {s}, {s}", .{ target.name, cell.op.title(), if (cell.labels == .utf8) ", not ASCII" else "", if (cell.status == .failed_check) "failed its check" else "missing", cell.detail });
                 continue;
             }
-            if (cell.retaken > 0) try w.print("\n- {s}, {s}: {d} samples were taken again, because the browser had lost a part of the trace", .{ target.name, cell.op.title(), cell.retaken });
             if (cell.unsettled > 0) {
                 try w.print("\n- {s}, {s}: {d} of {d} samples end with the last commit there was, before the last script or layout", .{ target.name, cell.op.title(), cell.unsettled, cell.samples.len });
             }
@@ -311,8 +312,8 @@ pub const Host = struct {
 
     fn write(self: Host, w: *Writer) Writer.Error!void {
         try w.print("- Host: {s}, {s}, {s}, {d} processors, {d:.1} GB\n- Load average before: {s}; after: {s}\n", .{ self.name, self.system, self.processor, self.cpus, @as(f64, @floatFromInt(self.memory_bytes)) / 1e9, self.load_before, self.load_after });
-        if (self.load) |s| try w.print("- Load average while timing: median {d:.1}, from {d:.1} to {d:.1}\n", .{ s.median, s.min, s.max });
-        if (self.compilers) |s| try w.print("- Zig compilers of others while timing: median {d}, from {d} to {d}\n", .{ s.median, s.min, s.max });
+        if (self.load) |s| try w.print("- Load average while timing: median {d:.1}, from {d:.1} to {d:.1}\n", .{ s.median, s.min, s.max }) else try w.writeAll("- Load average while timing: unknown\n");
+        if (self.compilers) |s| try w.print("- Zig compilers of others while timing: median {d}, from {d} to {d}\n", .{ s.median, s.min, s.max }) else try w.writeAll("- Zig compilers of others while timing: unknown\n");
         if (self.note.len > 0) try w.print("- {s}\n", .{self.note});
     }
 };
@@ -337,7 +338,8 @@ const testing = std.testing;
 fn testCells(arena: Allocator, factor: f64) ![]Cell {
     const cells = try arena.alloc(Cell, std.enums.values(plan.Op).len);
     for (cells, std.enums.values(plan.Op), 1..) |*cell, op, i| {
-        const samples = try arena.dupe(f64, &.{factor * @as(f64, @floatFromInt(i))});
+        const samples = try arena.alloc(f64, 6);
+        @memset(samples, factor * @as(f64, @floatFromInt(i)));
         cell.* = .{ .op = op, .status = .measured, .total = stats.Summary.of(samples), .script_median = 0.5, .samples = samples };
     }
     return cells;
@@ -378,7 +380,8 @@ test "a noisy cell is not ranked, and the mean says that it has one" {
     var targets = [_]Target{ testTarget(baseline, try testCells(arena, 1)), testTarget("other", try testCells(arena, 2)) };
     const wild = try arena.dupe(f64, &.{ 1, 6, 6, 6, 6, 9 });
     targets[1].cells[2].total = stats.Summary.of(wild);
-    targets[1].cells[2].retaken = 3;
+    targets[1].cells[5].retaken = 2;
+    targets[1].cells[5].status = .not_measured;
     const close = try arena.dupe(f64, &.{ 3.9, 4.1, 4.1, 4.1, 4.1, 4.2 });
     targets[1].cells[3].total = stats.Summary.of(close);
     var card = testCard(&targets);
@@ -388,8 +391,8 @@ test "a noisy cell is not ranked, and the mean says that it has one" {
     for ([_][]const u8{
         "| update every 10th of 1,000 | 3.0 [3.0, 3.0] 1.00x | 6.0 [6.0, 6.0] too noisy to rank |",
         "| select a row | 4.0 [4.0, 4.0] 1.00x | 4.1 [4.1, 4.1] \u{2248}1.03x |",
-        "| **1.00x** | **1.86x** with 1 noisy |",
-        "- other, update every 10th of 1,000: 3 samples were taken again",
+        "- other, remove a row: 2 samples were taken again",
+        "- other, remove a row: missing",
         "- other, size: missing, not part of this run",
     }) |part| {
         if (std.mem.find(u8, out.written(), part) == null) {
@@ -397,6 +400,22 @@ test "a noisy cell is not ranked, and the mean says that it has one" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "the mean counts its noisy ratios, and a single sample has a question mark" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var targets = [_]Target{ testTarget(baseline, try testCells(arena, 1)), testTarget("other", try testCells(arena, 2)) };
+    const wild = try arena.dupe(f64, &.{ 1, 6, 6, 6, 6, 9 });
+    targets[1].cells[2].total = stats.Summary.of(wild);
+    targets[1].cells[3].total = stats.Summary.of(wild[1..2]);
+    var card = testCard(&targets);
+    card.finish();
+    var out: Writer.Allocating = .init(arena);
+    try card.writeMarkdown(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "x** with 1 noisy |") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "6.0 [6.0, 6.0] 1.50x? |") != null);
 }
 
 test "a cell without a number shows its reason, has no ratio and leaves no mean" {

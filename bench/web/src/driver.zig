@@ -477,19 +477,20 @@ fn readText(arena: Allocator, io: Io, path: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \n");
 }
 
-fn loadAverage(text: []const u8) f64 {
-    return std.fmt.parseFloat(f64, std.mem.sliceTo(text, ' ')) catch 0;
+fn loadAverage(text: []const u8) ?f64 {
+    return std.fmt.parseFloat(f64, std.mem.sliceTo(text, ' ')) catch null;
 }
 
 /// How many Zig compilers run on the machine. Processes that end meanwhile do not count.
-fn countCompilers(arena: Allocator, io: Io) f64 {
-    var proc = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return 0;
+/// Null if nobody can say.
+fn countCompilers(arena: Allocator, io: Io) ?f64 {
+    var proc = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return null;
     defer proc.close(io);
     var count: f64 = 0;
     var entries = proc.iterate();
-    while (entries.next(io) catch null) |entry| {
+    while (entries.next(io) catch return null) |entry| {
         _ = std.fmt.parseInt(u32, entry.name, 10) catch continue;
-        const path = std.fmt.allocPrint(arena, "/proc/{s}/cmdline", .{entry.name}) catch return count;
+        const path = std.fmt.allocPrint(arena, "/proc/{s}/cmdline", .{entry.name}) catch return null;
         if (core.noise.isCompiler(readText(arena, io, path))) count += 1;
     }
     return count;
@@ -624,11 +625,12 @@ pub fn main(init: std.process.Init) !u8 {
     var compilers: std.ArrayList(f64) = .empty;
     const during = try arena.alloc(core.noise.Activity, groups.items.len);
     for (groups.items, during) |group, *activity| {
-        const first = loads.items.len;
+        const first_load = loads.items.len;
+        const first_count = compilers.items.len;
         for (0..options.samples) |round| {
             core.plan.turns(order, round);
-            try loads.append(arena, loadAverage(readText(arena, io, "/proc/loadavg")));
-            try compilers.append(arena, countCompilers(arena, io));
+            if (loadAverage(readText(arena, io, "/proc/loadavg"))) |load| try loads.append(arena, load);
+            if (countCompilers(arena, io)) |count| try compilers.append(arena, count);
             for (order) |index| {
                 const entry = &group[index];
                 if (entry.status != .measured) continue;
@@ -639,8 +641,8 @@ pub fn main(init: std.process.Init) !u8 {
         activity.* = .{
             .op = @tagName(group[0].op),
             .labels = @tagName(group[0].variant),
-            .load = core.stats.Summary.of(try arena.dupe(f64, loads.items[first..])).?,
-            .compilers = core.stats.Summary.of(try arena.dupe(f64, compilers.items[first..])).?,
+            .load = core.stats.Summary.of(try arena.dupe(f64, loads.items[first_load..])),
+            .compilers = core.stats.Summary.of(try arena.dupe(f64, compilers.items[first_count..])),
         };
         for (group) |*entry| if (entry.status == .measured) {
             const copy = try arena.dupe(f64, entry.totals.items);
@@ -660,14 +662,13 @@ pub fn main(init: std.process.Init) !u8 {
         const cells = try arena.alloc(scorecard.Cell, groups.items.len);
         for (cells, groups.items) |*cell, group| {
             const entry = &group[index];
-            cell.* = .{ .op = entry.op, .labels = entry.variant, .status = entry.status, .detail = entry.detail };
+            cell.* = .{ .op = entry.op, .labels = entry.variant, .status = entry.status, .detail = entry.detail, .retaken = entry.retaken };
             // Samples from before a failure are not to be mistaken for a result.
             if (entry.status != .measured) continue;
             cell.samples = entry.totals.items;
             cell.total = .of(try arena.dupe(f64, entry.totals.items));
             cell.script_median = core.stats.Summary.of(try arena.dupe(f64, entry.scripts.items)).?.median;
             cell.unsettled = entry.unsettled;
-            cell.retaken = entry.retaken;
         }
         result.* = .{
             .id = target.id,
