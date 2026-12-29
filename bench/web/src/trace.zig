@@ -86,6 +86,19 @@ pub fn number(value: ?Value) ?f64 {
     };
 }
 
+/// Whether the browser says, with `Tracing.tracingComplete`, that it dropped nothing. What is left
+/// of a trace could end too early and make a page look fast. No answer counts as a loss.
+pub fn isWhole(params: ?Value) bool {
+    const object = switch (params orelse return false) {
+        .object => |o| o,
+        else => return false,
+    };
+    return switch (object.get("dataLossOccurred") orelse return false) {
+        .bool => |lost| !lost,
+        else => false,
+    };
+}
+
 pub const Rule = enum {
     /// As upstream does it, for pages that go quiet after the action.
     until_quiet,
@@ -251,6 +264,22 @@ test "a page that always draws is done with its first frame after the event" {
     try testing.expectApproxEqAbs(12, timing.total, 1e-9);
     try testing.expectApproxEqAbs(7.1, timing.script, 1e-9);
     try testing.expectError(error.NoFrame, measure(events[0..5], .next_frame));
+}
+
+test "a trace with a loss is not whole, though it can be measured" {
+    const text =
+        \\[{"dataLossOccurred":false}, {"dataLossOccurred":true}, {}, {"dataLossOccurred":"false"}, 7]
+    ;
+    var parsed = try std.json.parseFromSlice([]Value, testing.allocator, text, .{});
+    defer parsed.deinit();
+    for (parsed.value, 0..) |params, i| try testing.expectEqual(i == 0, isWhole(params));
+    try testing.expect(!isWhole(null));
+    // The layout and its commit after this one are gone, and nothing in the events shows it.
+    var events = [_]Event{
+        .{ .kind = .click, .start = 0, .end = 1000, .pid = 1 },
+        .{ .kind = .commit, .start = 2000, .end = 3000, .pid = 1 },
+    };
+    try testing.expectApproxEqAbs(3, (try measure(&events, .until_quiet)).total, 1e-9);
 }
 
 test "events are read from the protocol" {

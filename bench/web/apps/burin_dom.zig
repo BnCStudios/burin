@@ -134,7 +134,7 @@ pub const App = struct {
 
     /// No click needs more patches than fit, apart from rows that are inserted, which wait.
     fn queue(_: *App, was_queued: bool) void {
-        std.debug.assert(was_queued);
+        if (!was_queued) @trap();
     }
 
     /// Fills the next batch and returns its length in bytes, which is 0 when the page is current.

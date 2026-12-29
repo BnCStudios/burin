@@ -3,6 +3,7 @@
 pub const gates = @import("gates.zig");
 pub const labels = @import("labels.zig");
 pub const model = @import("model.zig");
+pub const noise = @import("noise.zig");
 pub const page = @import("page.zig");
 pub const plan = @import("plan.zig");
 pub const scorecard = @import("scorecard.zig");
@@ -15,6 +16,7 @@ test {
     _ = gates;
     _ = labels;
     _ = model;
+    _ = noise;
     _ = page;
     _ = plan;
     _ = scorecard;

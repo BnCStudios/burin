@@ -5,11 +5,14 @@ const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 const gates = @import("gates.zig");
 const labels = @import("labels.zig");
+const noise = @import("noise.zig");
 const plan = @import("plan.zig");
 const stats = @import("stats.zig");
 
 pub const schema = 1;
 pub const baseline = "vanillajs";
+
+const ranking = std.fmt.comptimePrint("A median has an interval in which the true one is with 95% confidence. Where that is wider than {d}% to either side, for the target or for Vanilla JS, the cell is too noisy to rank and has no ratio here; the JSON has the samples. Where the two intervals touch, the ratio has a \u{2248} and either may be the faster one. This rule was fixed before the run.", .{100 * noise.max_uncertainty});
 
 pub const Status = enum { measured, failed_check, not_measured };
 
@@ -24,6 +27,10 @@ pub const Cell = struct {
     script_median: ?f64 = null,
     /// The median divided by that of the baseline.
     relative: ?f64 = null,
+    /// What `relative` is worth.
+    rank: ?noise.Rank = null,
+    /// Samples taken again because the browser had lost a part of the trace.
+    retaken: usize = 0,
     /// Samples whose last commit came before the last script or layout.
     unsettled: usize = 0,
     /// In the order in which they were taken.
@@ -79,10 +86,13 @@ pub const Target = struct {
     cells: []Cell,
     /// Over the nine operations with ASCII labels, or null if one of them is missing.
     geometric_mean: ?f64 = null,
+    /// How many of the ratios in the mean are too noisy to stand alone.
+    noisy_ratios: usize = 0,
     size: ?Size = null,
+    size_detail: []const u8 = "not part of this run",
     startup: ?Startup = null,
     memory: ?MemoryStages = null,
-    memory_detail: []const u8 = "",
+    memory_detail: []const u8 = "not part of this run",
 };
 
 pub const Scorecard = struct {
@@ -123,12 +133,18 @@ pub const Scorecard = struct {
         } else null;
         for (self.targets) |*target| {
             var ratios: [std.enums.values(plan.Op).len]?f64 = @splat(null);
+            target.noisy_ratios = 0;
             for (target.cells) |*cell| {
                 cell.relative = null;
+                cell.rank = null;
                 if (cell.status != .measured) continue;
-                const other = median(base orelse continue, cell.op, cell.labels) orelse continue;
-                cell.relative = cell.total.?.median / other;
-                if (cell.labels == .ascii) ratios[@backingInt(cell.op)] = cell.relative;
+                const other = measured(base orelse continue, cell.op, cell.labels) orelse continue;
+                cell.relative = cell.total.?.median / other.median;
+                cell.rank = .of(cell.total.?, other);
+                if (target == base.? and cell.rank == .undecided) cell.rank = .ranked;
+                if (cell.labels != .ascii) continue;
+                ratios[@backingInt(cell.op)] = cell.relative;
+                target.noisy_ratios += @intFromBool(cell.rank == .noisy);
             }
             target.geometric_mean = stats.geometricMean(&ratios);
         }
@@ -148,12 +164,16 @@ pub const Scorecard = struct {
         try w.print("- {d} samples for each cell, each in a new page; {d} x {d} CSS pixels, {d} device pixels for each; label seed {d}\n", .{ m.samples, m.viewport[0], m.viewport[1], m.device_pixel_ratio, m.label_seed });
         try w.print("- Method: {s}\n", .{m.upstream});
 
-        try w.writeAll("\n## Time from the input to the end of the commit\n\nMedian in milliseconds, with the middle half of the samples in brackets, and the ratio to Vanilla JS.\n\n| Operation |");
+        try w.writeAll("\n## Time from the input to the end of the commit\n\nMedian in milliseconds, with the middle half of the samples in brackets, and the ratio to Vanilla JS.\n\n" ++ ranking ++ "\n\n| Operation |");
         try self.heads(w);
         for (std.enums.values(plan.Op)) |op| try self.row(w, op, .ascii);
         try w.writeAll("| **Geometric mean of the ratios** |");
         for (self.targets) |target| {
-            if (target.geometric_mean) |mean| try w.print(" **{d:.2}x** |", .{mean}) else try w.writeAll(" missing: not every operation has a number |");
+            if (target.geometric_mean) |mean| {
+                try w.print(" **{d:.2}x**", .{mean});
+                if (target.noisy_ratios > 0) try w.print(" with {d} noisy", .{target.noisy_ratios});
+                try w.writeAll(" |");
+            } else try w.writeAll(" missing: not every operation has a number |");
         }
         try w.writeAll("\n");
         for (plan.utf8_ops) |op| try self.row(w, op, .utf8);
@@ -185,6 +205,7 @@ pub const Scorecard = struct {
         }
         try w.writeByte('\n');
         for (self.targets) |target| {
+            if (target.size == null) try w.print("- {s}, size: missing, {s}\n", .{ target.name, target.size_detail });
             const startup = target.startup orelse {
                 try w.print("- {s}, start: missing, not part of this run\n", .{target.name});
                 continue;
@@ -247,7 +268,12 @@ pub const Scorecard = struct {
                 .measured => {
                     const s = cell.total.?;
                     try w.print(" {d:.1} [{d:.1}, {d:.1}]", .{ s.median, s.p25, s.p75 });
-                    if (cell.relative) |ratio| try w.print(" {d:.2}x |", .{ratio}) else try w.writeAll(" |");
+                    if (cell.rank) |rank| switch (rank) {
+                        .ranked => try w.print(" {d:.2}x", .{cell.relative.?}),
+                        .undecided => try w.print(" \u{2248}{d:.2}x", .{cell.relative.?}),
+                        .noisy => try w.writeAll(" too noisy to rank"),
+                    };
+                    try w.writeAll(" |");
                 },
             }
         }
@@ -258,7 +284,10 @@ pub const Scorecard = struct {
         for (self.targets) |target| for (target.cells) |cell| {
             if (cell.status != .measured) {
                 try w.print("\n- {s}, {s}{s}: {s}, {s}", .{ target.name, cell.op.title(), if (cell.labels == .utf8) ", not ASCII" else "", if (cell.status == .failed_check) "failed its check" else "missing", cell.detail });
-            } else if (cell.unsettled > 0) {
+                continue;
+            }
+            if (cell.retaken > 0) try w.print("\n- {s}, {s}: {d} samples were taken again, because the browser had lost a part of the trace", .{ target.name, cell.op.title(), cell.retaken });
+            if (cell.unsettled > 0) {
                 try w.print("\n- {s}, {s}: {d} of {d} samples end with the last commit there was, before the last script or layout", .{ target.name, cell.op.title(), cell.unsettled, cell.samples.len });
             }
         };
@@ -275,9 +304,15 @@ pub const Host = struct {
     load_before: []const u8,
     load_after: []const u8 = "",
     note: []const u8 = "",
+    /// Over all rounds of timed samples, and for each operation.
+    load: ?stats.Summary = null,
+    compilers: ?stats.Summary = null,
+    during: []const noise.Activity = &.{},
 
     fn write(self: Host, w: *Writer) Writer.Error!void {
         try w.print("- Host: {s}, {s}, {s}, {d} processors, {d:.1} GB\n- Load average before: {s}; after: {s}\n", .{ self.name, self.system, self.processor, self.cpus, @as(f64, @floatFromInt(self.memory_bytes)) / 1e9, self.load_before, self.load_after });
+        if (self.load) |s| try w.print("- Load average while timing: median {d:.1}, from {d:.1} to {d:.1}\n", .{ s.median, s.min, s.max });
+        if (self.compilers) |s| try w.print("- Zig compilers of others while timing: median {d}, from {d} to {d}\n", .{ s.median, s.min, s.max });
         if (self.note.len > 0) try w.print("- {s}\n", .{self.note});
     }
 };
@@ -292,9 +327,9 @@ fn find(target: Target, op: plan.Op, variant: labels.Variant) ?Cell {
     } else null;
 }
 
-fn median(target: *const Target, op: plan.Op, variant: labels.Variant) ?f64 {
+fn measured(target: *const Target, op: plan.Op, variant: labels.Variant) ?stats.Summary {
     const cell = find(target.*, op, variant) orelse return null;
-    return if (cell.status == .measured) cell.total.?.median else null;
+    return if (cell.status == .measured) cell.total else null;
 }
 
 const testing = std.testing;
@@ -334,6 +369,34 @@ test "ratios and means follow from the medians" {
     try testing.expectApproxEqAbs(3, targets[0].geometric_mean.?, 1e-9);
     try testing.expectApproxEqAbs(1, targets[1].geometric_mean.?, 1e-9);
     try testing.expectApproxEqAbs(3, targets[0].cells[4].relative.?, 1e-9);
+}
+
+test "a noisy cell is not ranked, and the mean says that it has one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var targets = [_]Target{ testTarget(baseline, try testCells(arena, 1)), testTarget("other", try testCells(arena, 2)) };
+    const wild = try arena.dupe(f64, &.{ 1, 6, 6, 6, 6, 9 });
+    targets[1].cells[2].total = stats.Summary.of(wild);
+    targets[1].cells[2].retaken = 3;
+    const close = try arena.dupe(f64, &.{ 3.9, 4.1, 4.1, 4.1, 4.1, 4.2 });
+    targets[1].cells[3].total = stats.Summary.of(close);
+    var card = testCard(&targets);
+    card.finish();
+    var out: Writer.Allocating = .init(arena);
+    try card.writeMarkdown(&out.writer);
+    for ([_][]const u8{
+        "| update every 10th of 1,000 | 3.0 [3.0, 3.0] 1.00x | 6.0 [6.0, 6.0] too noisy to rank |",
+        "| select a row | 4.0 [4.0, 4.0] 1.00x | 4.1 [4.1, 4.1] \u{2248}1.03x |",
+        "| **1.00x** | **1.86x** with 1 noisy |",
+        "- other, update every 10th of 1,000: 3 samples were taken again",
+        "- other, size: missing, not part of this run",
+    }) |part| {
+        if (std.mem.find(u8, out.written(), part) == null) {
+            std.debug.print("lacks {s}\n{s}\n", .{ part, out.written() });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "a cell without a number shows its reason, has no ratio and leaves no mean" {

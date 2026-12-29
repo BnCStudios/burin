@@ -23,7 +23,7 @@ zig build bench-web -- --smoke --targets vanillajs,burin-dom --ops create_1k,swa
 - `rustup`, for Dioxus; the toolchain goes to `zig-out/work` and leaves yours alone
 - The shared libraries of a desktop Chrome, such as `libcups2` and `libnss3`
 
-Everything stays in `bench/web`, apart from Zig's own cache and that of the Blood compiler, which refuses to have it in a checkout. That one is `~/.cache/burin-bench-web`.
+Everything stays in `bench/web`, apart from Zig's own cache and that of the Blood compiler, which refuses to have it in a checkout. That one is `burin-bench-web` in `$XDG_CACHE_HOME` or `~/.cache`, which therefore has to be outside the repository.
 
 Zig fetches the rest, at the versions and hashes in `build.zig.zon`: Chrome for Testing, js-framework-benchmark, blood-web, Blood, wasm-bindgen, Binaryen and the WASI SDK. Any other browser version is refused.
 
@@ -36,6 +36,8 @@ Zig fetches the rest, at the versions and hashes in `build.zig.zon`: Chrome for 
 1. Each operation runs once without a clock. The driver compares the id, label and selection of every row with a model, and checks that rows kept their elements. A target that fails gets no time for that operation.
 2. The operations are timed from the input to the end of the commit, with upstream's warmup, CPU slowdown and rules for reading the trace. The targets take turns, in an order that changes each round.
 3. Transfer size, memory and start follow.
+
+Each median comes with a 95% interval. A cell whose interval is wider than 10% to either side is marked as too noisy instead of getting a ratio. The scorecard also records the load of the machine during the run.
 
 The memory gate was fixed before the first measurement. Creating and clearing 10,000 rows may leave at most 1 MiB in the page heap, and at most 1 MiB in WebAssembly memory, over the idle page.
 

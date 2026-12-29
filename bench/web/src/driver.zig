@@ -22,9 +22,9 @@ const usage =
     \\  --targets a,b       only these; the baseline "vanillajs" is needed for ratios
     \\  --ops a,b           only these operations, and no size, start or memory
     \\  --no-ops            only size, start and memory
-    \\  --out DIR           where scorecard.json and scorecard.md go (default zig-out/results)
+    \\  --out DIR           where scorecard.json and scorecard.md go, from bench/web (default
+    \\                      zig-out/results; the audit refuses them elsewhere in the repository)
     \\  --commit SHA        Burin's commit for the scorecard (default: asks git)
-    \\  --cpus LIST         processors for the browser, as for taskset
     \\  --note TEXT         something to know about the machine
     \\
 ;
@@ -50,7 +50,6 @@ const Options = struct {
     commit: ?[]const u8 = null,
     targets: ?[]const u8 = null,
     ops: ?[]const u8 = null,
-    cpus: ?[]const u8 = null,
     note: []const u8 = "",
     samples: usize = 15,
     smoke: bool = false,
@@ -76,6 +75,11 @@ const Options = struct {
         }
         if (self.smoke) self.samples = 2;
         if (self.samples == 0) return error.NoSamples;
+        if (self.ops != null and self.@"no-ops") return error.NothingToDo;
+        if (self.ops) |list| if (core.plan.unknownName(list, std.meta.fieldNames(Op)) != null) return error.UnknownOperation;
+        var ids: [core.targets.all.len][]const u8 = undefined;
+        for (&ids, &core.targets.all) |*id, *target| id.* = target.id;
+        if (self.targets) |list| if (core.plan.unknownName(list, &ids) != null) return error.UnknownTarget;
         return self;
     }
 };
@@ -90,6 +94,7 @@ const Entry = struct {
     totals: std.ArrayList(f64) = .empty,
     scripts: std.ArrayList(f64) = .empty,
     unsettled: usize = 0,
+    retaken: usize = 0,
 
     fn fail(self: *Entry, status: scorecard.Status, detail: []const u8) void {
         self.status = status;
@@ -102,11 +107,13 @@ const Tracer = struct {
     gpa: Allocator,
     events: std.ArrayList(core.trace.Event) = .empty,
     is_done: bool = false,
+    is_whole: bool = false,
 
     fn onEvent(context: *anyopaque, _: *Page, method: []const u8, params: ?std.json.Value) anyerror!void {
         const self: *Tracer = @ptrCast(@alignCast(context));
         if (std.mem.eql(u8, method, "Tracing.tracingComplete")) {
             self.is_done = true;
+            self.is_whole = core.trace.isWhole(params);
         } else if (std.mem.eql(u8, method, "Tracing.dataCollected")) {
             const list = (params orelse return).object.get("value") orelse return;
             for (list.array.items) |value| if (core.trace.Event.parse(value)) |event| try self.events.append(self.gpa, event);
@@ -250,6 +257,8 @@ const Runner = struct {
             .transferMode = "ReportEvents",
             .traceConfig = .{ .includedCategories = trace_categories, .excludedCategories = [_][]const u8{"*"} },
         });
+        // Tracing belongs to the whole browser. Left on, it would fail every sample after this one.
+        errdefer stopTracing(&page, scratch, &tracer) catch {};
         try self.rest(&page, 50);
         _ = try self.value(&page, scratch, ?bool, "(window.gc({ type: 'major', execution: 'sync', flavor: 'last-resort' }), null)");
         try page.clickPoint(at[0], at[1]);
@@ -261,8 +270,8 @@ const Runner = struct {
         }
         // A page that always draws can be further behind than that, waiting for the GPU process.
         if (entry.target.layout == null) _ = try self.value(&page, scratch, ?bool, two_frames);
-        _ = try page.call(scratch, "Tracing.end", struct {}{});
-        while (!tracer.is_done) if (!try page.pump(page.timeout_ms)) return error.TraceLost;
+        try stopTracing(&page, scratch, &tracer);
+        if (!tracer.is_whole) return error.TraceIncomplete;
         if (slowdown > 1) _ = try page.call(scratch, "Emulation.setCPUThrottlingRate", .{ .rate = 1 });
 
         try model.apply(self.gpa, action);
@@ -273,6 +282,27 @@ const Runner = struct {
         try entry.totals.append(self.arena, timing.total);
         try entry.scripts.append(self.arena, timing.script);
         entry.unsettled += @intFromBool(!timing.is_settled);
+    }
+
+    fn stopTracing(page: *Page, scratch: Allocator, tracer: *Tracer) !void {
+        if (tracer.is_done) return;
+        _ = try page.call(scratch, "Tracing.end", struct {}{});
+        while (!tracer.is_done) if (!try page.pump(page.timeout_ms)) return error.TraceLost;
+    }
+
+    /// One sample, again if the browser lost a part of the trace.
+    fn sampleWhole(self: *Runner, entry: *Entry) void {
+        const attempts = 3;
+        for (1..attempts + 1) |attempt| {
+            return self.sample(entry) catch |err| {
+                if (err == error.TraceIncomplete and attempt < attempts) {
+                    entry.retaken += 1;
+                    self.say("  {t} {s}: the trace of sample {d} is incomplete, again", .{ entry.op, entry.target.id, entry.totals.items.len + 1 });
+                    continue;
+                }
+                return entry.fail(.not_measured, std.fmt.allocPrint(self.arena, "sample {d} stopped with {t}", .{ entry.totals.items.len + 1, err }) catch "out of memory");
+            };
+        }
     }
 
     /// Lets time pass, and reads what the page sends meanwhile.
@@ -447,6 +477,24 @@ fn readText(arena: Allocator, io: Io, path: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \n");
 }
 
+fn loadAverage(text: []const u8) f64 {
+    return std.fmt.parseFloat(f64, std.mem.sliceTo(text, ' ')) catch 0;
+}
+
+/// How many Zig compilers run on the machine. Processes that end meanwhile do not count.
+fn countCompilers(arena: Allocator, io: Io) f64 {
+    var proc = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return 0;
+    defer proc.close(io);
+    var count: f64 = 0;
+    var entries = proc.iterate();
+    while (entries.next(io) catch null) |entry| {
+        _ = std.fmt.parseInt(u32, entry.name, 10) catch continue;
+        const path = std.fmt.allocPrint(arena, "/proc/{s}/cmdline", .{entry.name}) catch return count;
+        if (core.noise.isCompiler(readText(arena, io, path))) count += 1;
+    }
+    return count;
+}
+
 /// What follows `key` and a colon in one of the files of /proc.
 fn procValue(text: []const u8, key: []const u8) []const u8 {
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -542,13 +590,6 @@ pub fn main(init: std.process.Init) !u8 {
         try log.flush();
         return 1;
     }
-    if (options.cpus) |cpus| {
-        const pid = try std.fmt.allocPrint(arena, "{d}", .{browser.process.id.?});
-        const pinned = try std.process.run(arena, io, .{ .argv = &.{ "taskset", "--all-tasks", "--cpu-list", "--pid", cpus, pid } });
-        if (pinned.term != .exited or pinned.term.exited != 0) return error.CannotPin;
-        host.note = try std.fmt.allocPrint(arena, "{s}{s}The browser ran on processors {s}.", .{ host.note, if (host.note.len > 0) " " else "", cpus });
-    }
-
     var runner: Runner = .{ .gpa = gpa, .arena = arena, .io = io, .browser = &browser, .server = server, .sites = sites, .log = log };
     const versions = try std.json.parseFromSliceLeaky(std.json.Value, arena, try sites.readFileAlloc(io, "versions.json", arena, .limited(1 << 16)), .{});
 
@@ -579,22 +620,38 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     const order = try arena.alloc(usize, chosen.items.len);
-    for (groups.items) |group| {
+    var loads: std.ArrayList(f64) = .empty;
+    var compilers: std.ArrayList(f64) = .empty;
+    const during = try arena.alloc(core.noise.Activity, groups.items.len);
+    for (groups.items, during) |group, *activity| {
+        const first = loads.items.len;
         for (0..options.samples) |round| {
             core.plan.turns(order, round);
+            try loads.append(arena, loadAverage(readText(arena, io, "/proc/loadavg")));
+            try compilers.append(arena, countCompilers(arena, io));
             for (order) |index| {
                 const entry = &group[index];
                 if (entry.status != .measured) continue;
-                runner.sample(entry) catch |err| entry.fail(.not_measured, try std.fmt.allocPrint(arena, "sample {d} stopped with {t}", .{ entry.totals.items.len + 1, err }));
+                runner.sampleWhole(entry);
                 if (entry.status != .measured) runner.say("  {t} {s}: {s}", .{ entry.op, entry.target.id, entry.detail });
             }
         }
+        activity.* = .{
+            .op = @tagName(group[0].op),
+            .labels = @tagName(group[0].variant),
+            .load = core.stats.Summary.of(try arena.dupe(f64, loads.items[first..])).?,
+            .compilers = core.stats.Summary.of(try arena.dupe(f64, compilers.items[first..])).?,
+        };
         for (group) |*entry| if (entry.status == .measured) {
             const copy = try arena.dupe(f64, entry.totals.items);
             const summary = core.stats.Summary.of(copy).?;
             runner.say("  {t} {t} {s}: {d:.1} ms [{d:.1}, {d:.1}]", .{ entry.op, entry.variant, entry.target.id, summary.median, summary.p25, summary.p75 });
         };
     }
+
+    host.during = during;
+    host.load = .of(loads.items);
+    host.compilers = .of(compilers.items);
 
     const memory_samples: usize = if (options.smoke) 1 else 5;
     const startup_samples: usize = if (options.smoke) 2 else 15;
@@ -610,6 +667,7 @@ pub fn main(init: std.process.Init) !u8 {
             cell.total = .of(try arena.dupe(f64, entry.totals.items));
             cell.script_median = core.stats.Summary.of(try arena.dupe(f64, entry.scripts.items)).?.median;
             cell.unsettled = entry.unsettled;
+            cell.retaken = entry.retaken;
         }
         result.* = .{
             .id = target.id,
@@ -620,14 +678,12 @@ pub fn main(init: std.process.Init) !u8 {
             .elements_per_row = count,
             .notes = target.notes,
             .cells = cells,
-            .memory_detail = "not part of this run",
         };
         if (options.ops != null) continue;
-        result.size = runner.size(target) catch |err| {
-            result.memory_detail = try std.fmt.allocPrint(arena, "the page did not load, {t}", .{err});
-            continue;
-        };
-        runner.say("  size {s}: {d} bytes in {d} files, {d} gzipped", .{ target.id, result.size.?.raw(), result.size.?.files.len, result.size.?.gzip() });
+        if (runner.size(target)) |size| {
+            result.size = size;
+            runner.say("  size {s}: {d} bytes in {d} files, {d} gzipped", .{ target.id, size.raw(), size.files.len, size.gzip() });
+        } else |err| result.size_detail = try std.fmt.allocPrint(arena, "adding it up stopped with {t}", .{err});
         if (runner.memory(target, memory_samples)) |memory| {
             result.memory = memory;
             runner.say("  memory {s}: kept {d:.0} + {d:.0} bytes, {s}", .{ target.id, memory.retained.heap, memory.retained.wasm, if (memory.retained.ok) "pass" else "FAIL" });

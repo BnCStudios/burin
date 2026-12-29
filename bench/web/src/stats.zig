@@ -8,6 +8,10 @@ pub const Summary = struct {
     /// Quarter and three quarters of the way through the sorted samples.
     p25: f64,
     p75: f64,
+    /// Where the true median is with 95% confidence, whatever the distribution. All the samples
+    /// if there are fewer than six, which is not enough to say that.
+    low: f64,
+    high: f64,
     min: f64,
     max: f64,
     mean: f64,
@@ -22,6 +26,7 @@ pub const Summary = struct {
         var sum: f64 = 0;
         for (samples) |x| sum += x;
         const mean = sum / count;
+        const outside = samplesOutside(samples.len);
         var squares: f64 = 0;
         for (samples) |x| squares += (x - mean) * (x - mean);
         return .{
@@ -29,6 +34,8 @@ pub const Summary = struct {
             .median = quantile(samples, 0.5),
             .p25 = quantile(samples, 0.25),
             .p75 = quantile(samples, 0.75),
+            .low = samples[outside],
+            .high = samples[samples.len - 1 - outside],
             .min = samples[0],
             .max = samples[samples.len - 1],
             .mean = mean,
@@ -36,6 +43,21 @@ pub const Summary = struct {
         };
     }
 };
+
+/// How many of the sorted samples to leave out at either end. The number of samples below the
+/// median follows a binomial distribution, so this is as many as have a chance of 2.5% at most.
+fn samplesOutside(count: usize) usize {
+    const n: f64 = @floatFromInt(count);
+    var chance = std.math.pow(f64, 0.5, n);
+    var sum = chance;
+    var outside: usize = 0;
+    while (sum <= 0.025) : (outside += 1) {
+        const k: f64 = @floatFromInt(outside);
+        chance *= (n - k) / (k + 1);
+        sum += chance;
+    }
+    return outside -| 1;
+}
 
 /// Between the two samples next to it, when it falls between them.
 fn quantile(sorted: []const f64, q: f64) f64 {
@@ -81,6 +103,17 @@ test "spread" {
     try testing.expectEqual(5, s.max);
     try testing.expectEqual(3, s.mean);
     try testing.expectApproxEqAbs(@sqrt(2.5), s.deviation, 1e-12);
+}
+
+test "the interval of the median is that of the sign test" {
+    // From tables: ranks 1 and 6 of 6, 2 and 9 of 10, 4 and 12 of 15, 9 and 20 of 28.
+    for ([_][2]usize{ .{ 1, 0 }, .{ 5, 0 }, .{ 6, 0 }, .{ 10, 1 }, .{ 15, 3 }, .{ 28, 8 } }) |pair| {
+        var samples: [28]f64 = undefined;
+        for (samples[0..pair[0]], 1..) |*sample, rank| sample.* = @floatFromInt(rank);
+        const s = Summary.of(samples[0..pair[0]]).?;
+        try testing.expectEqual(@as(f64, @floatFromInt(pair[1] + 1)), s.low);
+        try testing.expectEqual(@as(f64, @floatFromInt(pair[0] - pair[1])), s.high);
+    }
 }
 
 test "a geometric mean needs every value" {

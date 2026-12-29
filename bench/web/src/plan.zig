@@ -87,7 +87,25 @@ pub fn turns(out: []usize, round: usize) void {
     }
 }
 
+/// The first of the names in `list`, with commas between them, that is not in `known`.
+pub fn unknownName(list: []const u8, known: []const []const u8) ?[]const u8 {
+    var names = std.mem.splitScalar(u8, list, ',');
+    next: while (names.next()) |name| {
+        for (known) |one| if (std.mem.eql(u8, one, name)) continue :next;
+        return name;
+    }
+    return null;
+}
+
 const testing = std.testing;
+
+test "a misspelt name is found, and so is an empty one" {
+    const known = std.meta.fieldNames(Op);
+    try testing.expect(unknownName("create_1k,clear_1k", known) == null);
+    try testing.expectEqualStrings("create_1kk", unknownName("clear_1k,create_1kk", known).?);
+    try testing.expectEqualStrings("", unknownName("create_1k,", known).?);
+    try testing.expectEqualStrings("", unknownName("", known).?);
+}
 
 test "every target gets every place equally often" {
     inline for (1..9) |count| {
