@@ -147,7 +147,7 @@ pub const all = [_]Target{
             "**Not the same work.** It draws only the rows in view, on a WebGL2 canvas. Rows have no elements, no accessibility tree, no text selection and no search in the page.",
             "It draws in every animation frame, so its time ends with the commit of the first frame after the input. The GPU process draws after that, which is not in the time.",
             "This browser draws WebGL in software. The script of a frame takes a few milliseconds, but the page waits for the frames that are still being drawn, and that wait is most of the time in this column. With a GPU it would be another number.",
-            "Its checks read the rows from the app's own memory. Screenshots before and after each operation then have to show, in the list and apart from the header and the scrollbar, text for each row in view, a difference between rows wherever their labels differ, the selection, and a change in exactly the rows that changed. They do not read the text.",
+            "Its checks read the rows from the app's own memory. Screenshots before and after each operation then have to show, in the list and apart from the header and the scrollbar, text for each row in view, a difference between rows wherever their labels differ, the selection over the whole width of its row, and new ids, labels and backgrounds in exactly the rows that have new ones. They do not read the text.",
         },
         .no_utf8 = "the font that Burin's glyph atlas has built in covers ASCII only, and the app ships no other",
     },

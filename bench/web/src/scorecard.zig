@@ -12,7 +12,9 @@ const Workload = @import("targets.zig").Workload;
 
 /// 2: targets have a `workload`, and only those of the baseline's have ratios and a mean. What a
 /// page keeps in WebAssembly memory is its `wasm_peak_growth` and is not judged.
-pub const schema = 2;
+/// 3: a cell that is too noisy to rank has no `relative`. Everything on the main thread counts as
+/// work and not as waiting, so times can be longer than in 2.
+pub const schema = 3;
 pub const baseline = "vanillajs";
 
 const ranking = std.fmt.comptimePrint("A median has an interval in which the true one is with 95% confidence. Where that is wider than {d}% to either side, for the target or for Vanilla JS, the cell is too noisy to rank and has no ratio here; the JSON has the samples. Where the two intervals touch, the ratio has a \u{2248} and either may be the faster one. With fewer than six samples there is no such interval, and the ratio has a question mark. This rule was fixed before the run. A mean over all operations is there only if none of its ratios is too noisy.", .{100 * noise.max_uncertainty});
@@ -28,7 +30,7 @@ pub const Cell = struct {
     /// Milliseconds.
     total: ?stats.Summary = null,
     script_median: ?f64 = null,
-    /// The median divided by that of the baseline.
+    /// The median divided by that of the baseline. Null if one of them is too noisy.
     relative: ?f64 = null,
     /// What `relative` is worth.
     rank: ?noise.Rank = null,
@@ -158,13 +160,13 @@ pub const Scorecard = struct {
                     target.unsettled_ratios += @intFromBool(counts);
                     continue;
                 }
-                cell.relative = cell.total.?.median / other.total.?.median;
                 cell.rank = .of(cell.total.?, other.total.?);
                 if (target == against and cell.rank == .undecided) cell.rank = .ranked;
+                if (cell.rank != .noisy) cell.relative = cell.total.?.median / other.total.?.median;
                 if (!counts) continue;
                 target.noisy_ratios += @intFromBool(cell.rank == .noisy);
                 target.unknown_ratios += @intFromBool(cell.rank == .unknown);
-                if (cell.rank != .noisy) ratios[@backingInt(cell.op)] = cell.relative;
+                ratios[@backingInt(cell.op)] = cell.relative;
             }
             target.geometric_mean = stats.geometricMean(&ratios);
         }
@@ -205,33 +207,18 @@ pub const Scorecard = struct {
                 try w.print("| {s} |", .{op.title()});
                 for (self.targets) |target| {
                     if (target.workload != workload) continue;
-                    const cell = find(target, op, .ascii);
-                    if (cell != null and cell.?.script_median != null) try w.print(" {d:.1} |", .{cell.?.script_median.?}) else try w.writeAll(" missing |");
+                    const cell: Cell = find(target, op, .ascii) orelse .{ .op = op, .status = .not_measured };
+                    if (cell.script_median) |median| {
+                        try w.print(" {d:.1}{s} |", .{ median, if (cell.unsettled > 0) " not settled" else "" });
+                    } else try w.writeAll(" missing |");
                 }
                 try w.writeAll("\n");
             }
         }
 
-        try w.writeAll("\n## Size and start\n\nThe size is the bytes of each different file that the page asks for, as staged on disk, without the style sheet that all targets share. It is not what went over the network: headers do not count, and a file that is asked for twice counts once. A start is a median with its 95% interval, over loads for which the targets take turns.\n\n| Target | Script | WebAssembly | Page | Total | Total gzipped | Usable after | First contentful paint | Elements for a row |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
-        for (self.targets) |target| {
-            try w.print("| {s} |", .{target.name});
-            if (target.size) |s| {
-                try w.print(" {d} | {d} | {d} | {d} | {d} |", .{ s.script_bytes, s.wasm_bytes, s.other_bytes, s.raw(), s.gzip() });
-            } else try w.writeAll(" missing | missing | missing | missing | missing |");
-            const startup: Startup = target.startup orelse .{};
-            for ([_]?stats.Summary{ startup.ready, startup.first_contentful_paint }) |summary| {
-                const s = summary orelse {
-                    try w.writeAll(" missing |");
-                    continue;
-                };
-                try w.print(" {d:.1} ms", .{s.median});
-                if (s.interval) |range| {
-                    try w.print(" ({d:.1} to {d:.1})", .{ range.low, range.high });
-                    if (noise.isNoisy(s.median, range)) try w.writeAll(", too noisy to compare");
-                } else try w.writeAll("?");
-                try w.writeAll(" |");
-            }
-            if (target.elements_per_row) |n| try w.print(" {d} |\n", .{n}) else try w.writeAll(" missing |\n");
+        try w.writeAll("\n## Size and start\n\nThe size is the bytes of each different file that the page asks for, as staged on disk, without the style sheet that all targets share. It is not what went over the network: headers do not count, and a file that is asked for twice counts once. A start is a median with its 95% interval, over loads for which the targets take turns.\n");
+        for (std.enums.values(Workload)) |workload| {
+            if (self.has(workload)) try self.sizes(w, workload);
         }
         try w.writeByte('\n');
         for (self.targets) |target| {
@@ -243,26 +230,15 @@ pub const Scorecard = struct {
             if (startup.detail.len > 0) try w.print("- {s}, start: missing, {s}\n", .{ target.name, startup.detail });
         }
 
-        try w.print("\n## Memory\n\nMegabytes after garbage collection, as page heap + WebAssembly linear memory; medians of {d} pages. Each page goes through the columns from left to right.\n\n**Gate.** {s}\n\n| Target | Idle | 1,000 rows | 10 updates | 10,000 rows | Cleared | Heap kept | Gate | Heap kept over Vanilla JS | Peak growth of linear memory | DOM nodes kept |\n|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|\n", .{ m.memory_samples, self.memory_gate.rule });
+        try w.print("\n## Memory\n\nMegabytes after garbage collection, as page heap + WebAssembly linear memory; medians of {d} pages. Each page goes through the columns from left to right.\n\n**Gate.** {s}\n", .{ m.memory_samples, self.memory_gate.rule });
         const floor: ?gates.Retained = for (self.targets) |target| {
             if (std.mem.eql(u8, target.id, baseline)) break if (target.memory) |memory| memory.retained else null;
         } else null;
-        for (self.targets) |target| {
-            try w.print("| {s} |", .{target.name});
-            const memory = target.memory orelse {
-                try w.print(" missing: {s} | | | | | | not judged | | | |\n", .{target.memory_detail});
-                continue;
-            };
-            for ([_]gates.Memory{ memory.idle, memory.after_1k, memory.after_updates, memory.after_10k, memory.cleared }) |at| {
-                try w.print(" {d:.2} + {d:.2} |", .{ megabytes(at.heap), megabytes(at.wasm) });
-            }
-            const kept = memory.retained;
-            try w.print(" {d:.2} | {s} |", .{ megabytes(kept.heap), if (kept.ok) "pass" else "**FAIL**" });
-            if (floor) |base| try w.print(" {d:.2} |", .{megabytes(kept.heap - base.heap)}) else try w.writeAll(" missing |");
-            try w.print(" {d:.2} | {d} |\n", .{ megabytes(kept.wasm_peak_growth), memory.cleared.nodes - memory.idle.nodes });
+        for (std.enums.values(Workload)) |workload| {
+            if (self.has(workload)) try self.memories(w, workload, floor);
         }
         if (floor) |base| if (!base.ok) {
-            try w.writeAll("\nVanilla JS holds no row after clearing and fails too. This benchmark does not find out what keeps that memory. The limit was fixed first and is not changed for it. The column after the gate says what a target keeps beyond Vanilla JS.\n");
+            try w.writeAll("\nVanilla JS holds no row after clearing and fails too. This benchmark does not find out what keeps that memory. The limit was fixed first and is not changed for it. Where the work is the same, the column after the gate says what a target keeps beyond Vanilla JS.\n");
         };
 
         try w.writeAll("\n## Targets\n\n");
@@ -285,6 +261,52 @@ pub const Scorecard = struct {
         return for (self.targets) |target| {
             if (std.mem.eql(u8, target.id, baseline)) break target.workload == workload;
         } else false;
+    }
+
+    fn sizes(self: *const Scorecard, w: *Writer, workload: Workload) Writer.Error!void {
+        try w.print("\n### {s}\n\n| Target | Script | WebAssembly | Page | Total | Total gzipped | Usable after | First contentful paint | Elements for a row |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n", .{workload.title()});
+        for (self.targets) |target| {
+            if (target.workload != workload) continue;
+            try w.print("| {s} |", .{target.name});
+            if (target.size) |s| {
+                try w.print(" {d} | {d} | {d} | {d} | {d} |", .{ s.script_bytes, s.wasm_bytes, s.other_bytes, s.raw(), s.gzip() });
+            } else try w.writeAll(" missing | missing | missing | missing | missing |");
+            const startup: Startup = target.startup orelse .{};
+            for ([_]?stats.Summary{ startup.ready, startup.first_contentful_paint }) |summary| {
+                const s = summary orelse {
+                    try w.writeAll(" missing |");
+                    continue;
+                };
+                try w.print(" {d:.1} ms", .{s.median});
+                if (s.interval) |range| {
+                    try w.print(" ({d:.1} to {d:.1})", .{ range.low, range.high });
+                    if (noise.isNoisy(s.median, range)) try w.writeAll(", too noisy to compare");
+                } else try w.writeAll("?");
+                try w.writeAll(" |");
+            }
+            if (target.elements_per_row) |n| try w.print(" {d} |\n", .{n}) else try w.writeAll(" missing |\n");
+        }
+    }
+
+    /// `floor` is what the baseline kept.
+    fn memories(self: *const Scorecard, w: *Writer, workload: Workload, floor: ?gates.Retained) Writer.Error!void {
+        const is_compared = self.isCompared(workload);
+        try w.print("\n### {s}\n\n| Target | Idle | 1,000 rows | 10 updates | 10,000 rows | Cleared | Heap kept | Gate |{s} Peak growth of linear memory | DOM nodes kept |\n|---|---:|---:|---:|---:|---:|---:|---|---:|---:|{s}\n", .{ workload.title(), if (is_compared) " Heap kept over Vanilla JS |" else "", if (is_compared) "---:|" else "" });
+        for (self.targets) |target| {
+            if (target.workload != workload) continue;
+            try w.print("| {s} |", .{target.name});
+            const memory = target.memory orelse {
+                try w.print(" missing: {s} | | | | | | not judged |{s} | |\n", .{ target.memory_detail, if (is_compared) " |" else "" });
+                continue;
+            };
+            for ([_]gates.Memory{ memory.idle, memory.after_1k, memory.after_updates, memory.after_10k, memory.cleared }) |at| {
+                try w.print(" {d:.2} + {d:.2} |", .{ megabytes(at.heap), megabytes(at.wasm) });
+            }
+            const kept = memory.retained;
+            try w.print(" {d:.2} | {s} |", .{ megabytes(kept.heap), if (kept.ok) "pass" else "**FAIL**" });
+            if (is_compared) if (floor) |base| try w.print(" {d:.2} |", .{megabytes(kept.heap - base.heap)}) else try w.writeAll(" missing |");
+            try w.print(" {d:.2} | {d} |\n", .{ megabytes(kept.wasm_peak_growth), memory.cleared.nodes - memory.idle.nodes });
+        }
     }
 
     fn heads(self: *const Scorecard, w: *Writer, workload: Workload) Writer.Error!void {
@@ -455,6 +477,20 @@ test "a noisy cell is not ranked, and what was taken again or is missing says wh
         "- other, remove a row: missing",
         "- other, size: missing, not part of this run",
     });
+    // The JSON has no ratio either, for a noisy target or against a noisy baseline.
+    try testing.expectEqual(.noisy, targets[1].cells[2].rank.?);
+    try testing.expectEqual(null, targets[1].cells[2].relative);
+    targets[0].cells[4].total = stats.Summary.of(try arena.dupe(f64, wild));
+    card.finish();
+    var json: Writer.Allocating = .init(arena);
+    try card.writeJson(&json.writer);
+    const read = try std.json.parseFromSliceLeaky(std.json.Value, arena, json.written(), .{});
+    for (read.object.get("targets").?.array.items) |target| for (target.object.get("cells").?.array.items) |cell| {
+        const rank = cell.object.get("rank").?;
+        const has_ratio = rank == .string and !std.mem.eql(u8, rank.string, "noisy");
+        try testing.expectEqual(has_ratio, cell.object.get("relative").? != .null);
+    };
+    for (targets) |target| try testing.expectEqual(null, target.cells[4].relative);
 }
 
 test "a noisy ratio withholds the mean, and a single sample puts a question mark on it" {
@@ -489,6 +525,7 @@ test "a cell that never settled has no ratio, for the target or for everybody" {
     try expectParts(out.written(), &.{
         "| create 1,000 rows | 1.0 [1.0, 1.0] 1.00x | 0.5 [0.5, 0.5] not settled |",
         "| **1.00x** | withheld: 0 too noisy, 1 not settled |",
+        "| create 1,000 rows | 0.5 | 0.5 not settled |\n| replace 1,000 rows | 0.5 | 0.5 |",
         "- late, create 1,000 rows: 1 of 6 samples end with the last commit",
         "- late, replace 1,000 rows: 2 samples were taken again, because the page still worked",
     });
@@ -520,6 +557,54 @@ test "other work gets a table of its own, without a ratio or a mean" {
         "| Operation | drawn |\n|---|---:|\n| create 1,000 rows | 0.1 [0.1, 0.1] |\n",
     });
     try testing.expectEqual(1, std.mem.count(u8, out.written(), "Geometric mean"));
+}
+
+test "size and memory have a table for each kind of work, and only the first compares" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var targets = [_]Target{ testTarget("drawn", &.{}), testTarget(baseline, &.{}), testTarget("boxes", &.{}), testTarget("table", &.{}) };
+    targets[0].workload = .canvas;
+    targets[2].workload = .other_dom;
+    const idle: gates.Memory = .{ .heap = 1 << 20, .wasm = 0 };
+    const more: gates.Memory = .{ .heap = 3 << 19, .wasm = 0 };
+    for (targets[0..3]) |*target| {
+        target.memory = .{ .samples = 1, .idle = idle, .after_1k = more, .after_updates = more, .after_10k = more, .cleared = more, .retained = .of(idle, more) };
+        target.size = .{ .script_bytes = 5 };
+    }
+    var card = testCard(&targets);
+    var out: Writer.Allocating = .init(arena);
+    try card.writeMarkdown(&out.writer);
+    const text = out.written();
+    const size = text[std.mem.find(u8, text, "## Size and start").?..std.mem.find(u8, text, "## Memory").?];
+    const memory = text[std.mem.find(u8, text, "## Memory").?..std.mem.find(u8, text, "## Targets").?];
+    for ([_][]const u8{ size, memory }) |section| {
+        var parts = std.mem.splitSequence(u8, section, "\n### ");
+        _ = parts.next();
+        for ([_][]const []const u8{ &.{ baseline, "table" }, &.{"boxes"}, &.{"drawn"} }) |names| {
+            const part = parts.next().?;
+            var rows: usize = 0;
+            var columns: ?usize = null;
+            var lines = std.mem.splitScalar(u8, part, '\n');
+            while (lines.next()) |line| if (std.mem.startsWith(u8, line, "|")) {
+                const count = std.mem.countScalar(u8, line, '|');
+                try testing.expectEqual(columns orelse count, count);
+                columns = count;
+                rows += 1;
+            };
+            try testing.expectEqual(names.len + 2, rows);
+            for (names) |name| try expectParts(part, &.{try std.fmt.allocPrint(arena, "\n| {s} |", .{name})});
+            const compares = std.mem.find(u8, part, "Heap kept over Vanilla JS") != null;
+            try testing.expectEqual(section.ptr == memory.ptr and names.len == 2, compares);
+        }
+        try testing.expectEqual(null, parts.next());
+    }
+    try expectParts(memory, &.{ "| 0.50 | pass | 0.00 | 0.00 | 0 |", "| 0.50 | pass | 0.00 | 0 |" });
+    // Without the baseline nothing is compared.
+    targets[1].id = "other";
+    out.clearRetainingCapacity();
+    try card.writeMarkdown(&out.writer);
+    try testing.expectEqual(null, std.mem.find(u8, out.written(), "over Vanilla JS |"));
 }
 
 test "starts have their interval, and the host has no name unless it is given" {

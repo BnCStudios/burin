@@ -47,8 +47,11 @@ pub const Memory = struct {
 /// behind than the plain data of those rows, about 100 bytes each. Whoever keeps more keeps
 /// something that was made to show them. A megabyte is that, in whole WebAssembly pages.
 ///
-/// This is about the heap alone. Linear memory cannot shrink, so what it has after clearing is the
-/// most that the page ever needed, whether or not the rows were freed. That is reported and not judged.
+/// The limit has not changed since, but what it applies to has. At first (97cf827a) linear memory
+/// could not grow by more than this either. dd398318 dropped that half: linear memory cannot shrink,
+/// so what it has after clearing is the most that the page ever needed, whether or not the rows were
+/// freed. Its peak growth is reported and not judged, which is to the advantage of targets that keep
+/// their rows there.
 pub const max_retained_bytes = 1024 * 1024;
 pub const retained_rows = 10_000;
 

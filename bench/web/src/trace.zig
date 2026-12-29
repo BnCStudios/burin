@@ -4,6 +4,8 @@
 //! at the pinned commit): from the start of the input event to the end of the commit that follows
 //! the last script, timer, animation frame or layout. It includes style, layout, paint and the
 //! commit, but not what the compositor and the GPU process do after that.
+//!
+//! The names and the categories they need are in Chromium's and V8's sources. `driver.zig` lists them.
 
 const std = @import("std");
 const Value = std.json.Value;
@@ -19,10 +21,27 @@ pub const Kind = enum {
     timer,
     animation_request,
     script,
-    rendering,
+    /// A script that was evaluated, by the page or for a question of the driver.
+    evaluation,
     /// Any other event of the page. Its handlers, if there are any, are function calls.
     dispatch,
+    /// Anything else that a thread was busy with, such as a task, a paint or a collection of
+    /// garbage. It is neither script nor a reason to wait for another commit.
+    busy,
+    /// Says that the evaluation around it is a question of the driver.
+    probe_mark,
+    /// Only the driver made the page do this.
+    driver,
 };
+
+/// `probe` has the page put this into the trace.
+const probe_label = "burin-bench-probe";
+
+/// An expression for the driver to ask in the page during a trace. The evaluation of any other
+/// expression counts as work of the page.
+pub fn probe(comptime expression: []const u8) []const u8 {
+    return "(console.timeStamp('" ++ probe_label ++ "'), " ++ expression ++ ")";
+}
 
 pub const Event = struct {
     kind: Kind,
@@ -30,6 +49,7 @@ pub const Event = struct {
     start: f64,
     end: f64,
     pid: i64,
+    tid: i64,
 
     /// Null for events that do not matter here.
     pub fn parse(value: Value) ?Event {
@@ -40,18 +60,33 @@ pub const Event = struct {
         const name = string(object.get("name")) orelse return null;
         const start = number(object.get("ts")) orelse return null;
         const pid: i64 = @trunc(number(object.get("pid")) orelse return null);
-        const is_complete = if (string(object.get("ph"))) |phase| std.mem.eql(u8, phase, "X") else false;
-        const kind: Kind = if (std.mem.eql(u8, name, "EventDispatch"))
-            std.meta.stringToEnum(Kind, eventType(object) orelse return null) orelse .dispatch
-        else if (std.mem.eql(u8, name, "RequestAnimationFrame"))
+        const tid: i64 = @trunc(number(object.get("tid")) orelse return null);
+        // What takes less than a microsecond comes as an instant event.
+        const phase = string(object.get("ph")) orelse return null;
+        const is_instant = std.mem.eql(u8, phase, "I");
+        const kind: Kind = if (std.mem.eql(u8, name, "RequestAnimationFrame"))
             .animation_request
-        else if (!is_complete or isFromDriver(name, object))
+        else if (std.mem.eql(u8, name, "TimeStamp"))
+            if (std.mem.eql(u8, inData(object, "message") orelse return null, probe_label)) .probe_mark else return null
+        else if (!is_instant and !std.mem.eql(u8, phase, "X"))
             return null
+        else if (std.mem.eql(u8, name, "EventDispatch"))
+            inputs.get(inData(object, "type") orelse "") orelse .dispatch
         else
-            names.get(name) orelse return null;
-        const duration = if (kind == .animation_request) 0 else number(object.get("dur")) orelse 0;
-        return .{ .kind = kind, .start = start, .end = start + duration, .pid = pid };
+            names.get(name) orelse if (is_instant) return null else .busy;
+        const duration = switch (kind) {
+            .animation_request, .probe_mark => 0,
+            else => number(object.get("dur")) orelse 0,
+        };
+        return .{ .kind = kind, .start = start, .end = start + duration, .pid = pid, .tid = tid };
     }
+
+    /// The only events of the page that count for themselves. Pages can give their own any name.
+    const inputs: std.StaticStringMap(Kind) = .initComptime(.{
+        .{ "click", .click },
+        .{ "pointerup", .pointerup },
+        .{ "mousedown", .mousedown },
+    });
 
     const names: std.StaticStringMap(Kind) = .initComptime(.{
         .{ "Layout", .layout },
@@ -60,35 +95,35 @@ pub const Event = struct {
         .{ "FireAnimationFrame", .animation_frame },
         .{ "TimerFire", .timer },
         .{ "RunMicrotasks", .script },
-        .{ "EvaluateScript", .script },
+        .{ "EvaluateScript", .evaluation },
         .{ "v8.evaluateModule", .script },
         .{ "FireIdleCallback", .script },
         .{ "V8.Execute", .script },
-        .{ "UpdateLayoutTree", .rendering },
-        .{ "PrePaint", .rendering },
-        .{ "Paint", .rendering },
-        .{ "Layerize", .rendering },
     });
 
     fn isScript(self: Event) bool {
         return switch (self.kind) {
-            .layout, .commit, .animation_request, .rendering => false,
-            else => true,
+            .click, .pointerup, .mousedown, .function_call, .animation_frame, .timer, .script, .evaluation, .dispatch => true,
+            .layout, .commit, .animation_request, .busy, .probe_mark, .driver => false,
         };
+    }
+
+    fn isAnything(self: Event) bool {
+        return self.kind != .driver;
+    }
+
+    fn isOnSameThread(self: Event, other: Event) bool {
+        return self.pid == other.pid and self.tid == other.tid;
+    }
+
+    fn holds(self: Event, other: Event) bool {
+        return self.isOnSameThread(other) and self.start <= other.start and self.end >= other.end;
     }
 };
 
-/// Each question of the driver runs as a script that, unlike those of the page, comes without data
-/// about its source. It is not work of the page, and would keep every page from being done.
-fn isFromDriver(name: []const u8, object: std.json.ObjectMap) bool {
-    if (!std.mem.eql(u8, name, "EvaluateScript")) return false;
-    const args = object.get("args") orelse return false;
-    return args == .object and args.object.get("data") == null;
-}
-
-fn eventType(object: std.json.ObjectMap) ?[]const u8 {
+fn inData(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     var found: Value = .{ .object = object };
-    for ([_][]const u8{ "args", "data", "type" }) |key| found = switch (found) {
+    for ([_][]const u8{ "args", "data", name }) |key| found = switch (found) {
         .object => |o| o.get(key) orelse return null,
         else => return null,
     };
@@ -146,8 +181,27 @@ pub const Timing = struct {
 
 pub const Error = error{ NotOneInput, NoFrame, NoCommit };
 
-/// Sorts the events.
+/// Takes the questions of the driver out of the work of the page: each evaluation around a mark, all
+/// that ran in it, and the task that ran nothing else. What has a kind of its own in that task stays.
+fn leaveOutProbes(events: []Event) void {
+    for (0..events.len) |i| {
+        const mark = events[i];
+        if (mark.kind != .probe_mark) continue;
+        var around: ?Event = null;
+        for (events) |event| if (event.kind == .evaluation and event.holds(mark)) {
+            if (around == null or around.?.holds(event)) around = event;
+        };
+        const question = around orelse continue;
+        for (events) |*event| {
+            if (question.holds(event.*) or (event.kind == .busy and event.holds(question))) event.kind = .driver;
+        }
+    }
+}
+
+/// Sorts the events, and looks only at the thread that had the input. That is the main thread of the
+/// page, on which Chromium records its commits too (`ProxyMain::BeginMainFrame`).
 pub fn measure(events: []Event, rule: Rule) Error!Timing {
+    leaveOutProbes(events);
     std.mem.sort(Event, events, {}, struct {
         fn before(_: void, a: Event, b: Event) bool {
             return a.end < b.end;
@@ -168,14 +222,16 @@ pub fn measure(events: []Event, rule: Rule) Error!Timing {
     var is_settled = true;
     const commit = switch (rule) {
         .until_quiet => blk: {
-            var last = first;
-            for (events) |event| if (event.pid == first.pid and event.start > first.end) switch (event.kind) {
-                .animation_frame, .timer, .layout, .function_call, .script => last = event,
+            // Tasks of a thread come one after the other or lie in each other, so what ends last is
+            // what the page did last.
+            var done = first.end;
+            for (events) |event| if (event.isOnSameThread(first) and event.end > first.end) switch (event.kind) {
+                .animation_frame, .timer, .layout, .function_call, .script, .evaluation => done = event.end,
                 else => {},
             };
             var fallback: ?Event = null;
-            for (events) |event| if (event.pid == first.pid and event.kind == .commit and event.start > first.end) {
-                if (event.start > last.end) break :blk event;
+            for (events) |event| if (event.isOnSameThread(first) and event.kind == .commit and event.start >= first.end) {
+                if (event.end >= done) break :blk event;
                 fallback = event;
             };
             is_settled = false;
@@ -183,9 +239,9 @@ pub fn measure(events: []Event, rule: Rule) Error!Timing {
         },
         .next_frame => blk: {
             const frame = for (events) |event| {
-                if (event.pid == first.pid and event.kind == .animation_frame and event.start > first.end) break event;
+                if (event.isOnSameThread(first) and event.kind == .animation_frame and event.start >= first.end) break event;
             } else return error.NoFrame;
-            for (events) |event| if (event.pid == first.pid and event.kind == .commit and event.start > frame.end) break :blk event;
+            for (events) |event| if (event.isOnSameThread(first) and event.kind == .commit and event.start >= frame.end) break :blk event;
             return error.NoCommit;
         },
     };
@@ -196,13 +252,13 @@ pub fn measure(events: []Event, rule: Rule) Error!Timing {
 
 /// An action that waits for one animation frame can wait for longer than a frame takes when the
 /// browser was idle. Upstream takes off what is over 16 ms. This counts only the time in which the
-/// trace has nothing of the page at all, because a page that works until the frame is not idle.
+/// thread did nothing at all, or nothing but answer the driver.
 fn idleBeforeFrame(events: []const Event, input: Event, commit: Event) f64 {
     var requests: usize = 0;
     var frames: usize = 0;
     var frame: Event = undefined;
     for (events) |event| {
-        if (event.pid != input.pid) continue;
+        if (!event.isOnSameThread(input)) continue;
         if (event.kind == .animation_request and event.start >= input.start and event.start <= input.end) requests += 1;
         if (event.kind == .animation_frame and event.start >= input.start and event.start < commit.start) {
             if (frames == 0) frame = event;
@@ -210,22 +266,18 @@ fn idleBeforeFrame(events: []const Event, input: Event, commit: Event) f64 {
         }
     }
     if (requests != 1 or frames != 1 or frame.start <= input.end) return 0;
-    for (events) |event| if (event.pid == input.pid and event.kind == .layout and event.start > input.end and event.start < frame.start) return 0;
-    const idle = frame.start - input.end - covered(events, input.pid, input.end, frame.start, isAnything);
+    for (events) |event| if (event.isOnSameThread(input) and event.kind == .layout and event.start > input.end and event.start < frame.start) return 0;
+    const idle = frame.start - input.end - covered(events, input, input.end, frame.start, Event.isAnything);
     return @max(0, idle - 16_000);
 }
 
-fn isAnything(_: Event) bool {
-    return true;
-}
-
 fn scriptBetween(events: []const Event, input: Event, end: f64) f64 {
-    return covered(events, input.pid, input.start, end, Event.isScript);
+    return covered(events, input, input.start, end, Event.isScript);
 }
 
-/// How much of the time between `start` and `end` has an event that `counts`. Events that lie in
-/// each other count once. The events are sorted by their end.
-fn covered(events: []const Event, pid: i64, start: f64, end: f64, counts: fn (Event) bool) f64 {
+/// How much of the time between `start` and `end` has an event that `counts`, on the thread of
+/// `input`. Events that lie in each other count once. The events are sorted by their end.
+fn covered(events: []const Event, input: Event, start: f64, end: f64, counts: fn (Event) bool) f64 {
     var total: f64 = 0;
     // Backwards, everything after `from` is counted.
     var from = end;
@@ -233,7 +285,7 @@ fn covered(events: []const Event, pid: i64, start: f64, end: f64, counts: fn (Ev
     while (i > 0) {
         i -= 1;
         const event = events[i];
-        if (event.pid != pid or !counts(event)) continue;
+        if (!event.isOnSameThread(input) or !counts(event)) continue;
         const a = @max(event.start, start);
         const b = @min(event.end, from);
         if (b <= a) continue;
@@ -246,14 +298,29 @@ fn covered(events: []const Event, pid: i64, start: f64, end: f64, counts: fn (Ev
 const testing = std.testing;
 
 fn at(kind: Kind, start: f64, end: f64) Event {
-    return .{ .kind = kind, .start = start * 1000, .end = end * 1000, .pid = 7 };
+    return .{ .kind = kind, .start = start * 1000, .end = end * 1000, .pid = 7, .tid = 1 };
+}
+
+/// Measures events as the browser sends them. They are on thread 1 of process 7 unless they say
+/// otherwise, and last from `ts` to `ts + dur` in milliseconds.
+fn measureText(comptime text: []const u8) !Timing {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var events: std.ArrayList(Event) = .empty;
+    for (try std.json.parseFromSliceLeaky([]Value, arena, "[" ++ text ++ "]", .{})) |*value| {
+        for ([_][]const u8{ "ts", "dur" }) |key| if (number(value.object.get(key))) |ms| try value.object.put(arena, key, .{ .float = 1000 * ms });
+        for ([_][]const u8{ "pid", "tid" }, [_]i64{ 7, 1 }) |key, usual| if (value.object.get(key) == null) try value.object.put(arena, key, .{ .integer = usual });
+        if (Event.parse(value.*)) |event| try events.append(arena, event);
+    }
+    return measure(events.items, .until_quiet);
 }
 
 test "from the click to the end of the commit after the last layout" {
     var events = [_]Event{
-        at(.mousedown, 90, 91),                                           at(.commit, 92, 93),   at(.click, 100, 110),  at(.function_call, 101, 109),
-        at(.commit, 111, 112),                                            at(.layout, 113, 120), at(.commit, 125, 128), at(.commit, 200, 201),
-        .{ .kind = .commit, .start = 121_000, .end = 122_000, .pid = 8 },
+        at(.mousedown, 90, 91),                                                     at(.commit, 92, 93),   at(.click, 100, 110),  at(.function_call, 101, 109),
+        at(.commit, 111, 112),                                                      at(.layout, 113, 120), at(.commit, 125, 128), at(.commit, 200, 201),
+        .{ .kind = .commit, .start = 121_000, .end = 122_000, .pid = 8, .tid = 1 },
     };
     const timing = try measure(&events, .until_quiet);
     try testing.expectApproxEqAbs(28, timing.total, 1e-9);
@@ -311,7 +378,7 @@ test "a page that works until the frame was not idle" {
     const click = at(.click, 0, 2);
     const request = at(.animation_request, 1, 1);
     const rest = [_]Event{ at(.animation_frame, 30, 31), at(.layout, 32, 33), at(.commit, 34, 35) };
-    for ([_]Kind{ .timer, .script, .rendering, .dispatch, .commit }) |kind| {
+    for ([_]Kind{ .timer, .script, .evaluation, .busy, .dispatch, .commit }) |kind| {
         // Only 2 of the 28 ms before the frame have nothing in them.
         var busy = [_]Event{ click, request, at(kind, 3, 29) } ++ rest;
         try testing.expectApproxEqAbs(35, (try measure(&busy, .until_quiet)).total, 1e-9);
@@ -319,10 +386,120 @@ test "a page that works until the frame was not idle" {
     // 18 of the 28 ms are idle, 2 more than a frame takes.
     var half = [_]Event{ click, request, at(.timer, 3, 13) } ++ rest;
     try testing.expectApproxEqAbs(33, (try measure(&half, .until_quiet)).total, 1e-9);
-    // Another process does not make this one busy.
-    var other = [_]Event{ click, request, at(.timer, 3, 29) } ++ rest;
-    other[2].pid = 8;
-    try testing.expectApproxEqAbs(23, (try measure(&other, .until_quiet)).total, 1e-9);
+    // Another process or thread does not make this one busy.
+    for ([_][2]i64{ .{ 8, 1 }, .{ 7, 2 } }) |place| {
+        var other = [_]Event{ click, request, at(.timer, 3, 29) } ++ rest;
+        other[2].pid, other[2].tid = place;
+        try testing.expectApproxEqAbs(23, (try measure(&other, .until_quiet)).total, 1e-9);
+    }
+}
+
+test "a collection of garbage before the frame is not idle time" {
+    const timing = try measureText(
+        \\{"name":"EventDispatch","ph":"X","ts":0,"dur":2,"args":{"data":{"type":"click"}}},
+        \\{"name":"RequestAnimationFrame","ph":"I","ts":1,"args":{"data":{"id":1}}},
+        \\{"name":"MajorGC","ph":"X","ts":3,"dur":26,"args":{"type":"allocation limit"}},
+        \\{"name":"FireAnimationFrame","ph":"X","ts":30,"dur":1,"args":{"data":{"id":1}}},
+        \\{"name":"Layout","ph":"X","ts":32,"dur":1,"args":{}},
+        \\{"name":"Commit","ph":"X","ts":34,"dur":1,"args":{}}
+    );
+    try testing.expectApproxEqAbs(35, timing.total, 1e-9);
+    try testing.expect(timing.is_settled);
+    // It is not script either.
+    try testing.expectApproxEqAbs(3, timing.script, 1e-9);
+}
+
+test "an event of the page that is named commit does not end the measurement" {
+    const timing = try measureText(
+        \\{"name":"EventDispatch","ph":"X","ts":0,"dur":2,"args":{"data":{"type":"click"}}},
+        \\{"name":"EventDispatch","ph":"X","ts":3,"dur":1,"args":{"data":{"type":"commit"}}},
+        \\{"name":"Commit","ph":"X","ts":10,"dur":1,"args":{}}
+    );
+    try testing.expectApproxEqAbs(11, timing.total, 1e-9);
+    try testing.expectApproxEqAbs(3, timing.script, 1e-9);
+}
+
+test "a commit settles nothing while script still runs, or on another thread" {
+    const start =
+        \\{"name":"EventDispatch","ph":"X","ts":0,"dur":2,"args":{"data":{"type":"click"}}},
+        \\{"name":"FunctionCall","ph":"X","ts":2,"dur":10,"args":{"data":{}}},
+        \\{"name":"Commit","ph":"X","ts":3,"dur":1,"tid":2,"args":{}}
+    ;
+    try testing.expectError(error.NoCommit, measureText(start));
+    const settled = try measureText(start ++
+        \\,{"name":"Commit","ph":"X","ts":12,"dur":1,"args":{}}
+    );
+    try testing.expectApproxEqAbs(13, settled.total, 1e-9);
+    try testing.expect(settled.is_settled);
+    // On one thread, script that began before the commit and ends after it.
+    const around = try measureText(
+        \\{"name":"EventDispatch","ph":"X","ts":0,"dur":2,"args":{"data":{"type":"click"}}},
+        \\{"name":"FunctionCall","ph":"X","ts":2,"dur":10,"args":{"data":{}}},
+        \\{"name":"Commit","ph":"X","ts":3,"dur":1,"args":{}}
+    );
+    try testing.expect(!around.is_settled);
+}
+
+test "script that does not say whose it is belongs to the page" {
+    const start =
+        \\{"name":"EventDispatch","ph":"X","ts":0,"dur":2,"args":{"data":{"type":"click"}}},
+        \\{"name":"Commit","ph":"X","ts":3,"dur":1,"args":{}}
+    ;
+    for ([_]Timing{
+        try measureText(start ++
+            \\,{"name":"EvaluateScript","ph":"X","ts":5,"dur":20,"args":{}}
+        ),
+        try measureText(start ++
+            \\,{"name":"RunMicrotasks","ph":"X","ts":5,"dur":20,"args":{"microtask_count":1}}
+        ),
+        try measureText(start ++
+            \\,{"name":"V8.Execute","ph":"X","ts":5,"dur":20,"args":{}}
+        ),
+        // The mark of another label, on another thread, or next to the evaluation.
+        try measureText(start ++
+            \\,{"name":"EvaluateScript","ph":"X","ts":5,"dur":20,"args":{}},
+            \\{"name":"TimeStamp","ph":"I","ts":6,"args":{"data":{"message":"mine"}}},
+            \\{"name":"TimeStamp","ph":"I","ts":6,"tid":2,"args":{"data":{"message":"burin-bench-probe"}}},
+            \\{"name":"TimeStamp","ph":"I","ts":26,"args":{"data":{"message":"burin-bench-probe"}}}
+        ),
+    }) |timing| {
+        try testing.expectApproxEqAbs(4, timing.total, 1e-9);
+        try testing.expect(!timing.is_settled);
+    }
+    const asked = try measureText(start ++
+        \\,{"name":"EvaluateScript","ph":"X","ts":5,"dur":20,"args":{}},
+        \\{"name":"TimeStamp","ph":"I","ts":6,"args":{"data":{"message":"burin-bench-probe"}}},
+        \\{"name":"V8.Execute","ph":"X","ts":7,"dur":2,"args":{}}
+    );
+    try testing.expect(asked.is_settled);
+    try testing.expect(std.mem.find(u8, probe("0"), "'burin-bench-probe'") != null);
+}
+
+test "a question of the driver is neither work nor a reason to wait" {
+    const page =
+        \\{"name":"EventDispatch","ph":"X","ts":0,"dur":2,"args":{"data":{"type":"click"}}},
+        \\{"name":"RequestAnimationFrame","ph":"I","ts":1,"args":{"data":{"id":1}}},
+        \\{"name":"FireAnimationFrame","ph":"X","ts":30,"dur":1,"args":{"data":{"id":1}}},
+        \\{"name":"Layout","ph":"X","ts":32,"dur":1,"args":{}},
+        \\{"name":"Commit","ph":"X","ts":34,"dur":1,"args":{}},
+        \\{"name":"RunTask","ph":"X","ts":5,"dur":20,"args":{}},
+        \\{"name":"EvaluateScript","ph":"X","ts":6,"dur":18,"args":{}}
+    ;
+    // Without a mark it is work, so 8 of the 28 ms before the frame are idle.
+    try testing.expectApproxEqAbs(35, (try measureText(page)).total, 1e-9);
+    const mark =
+        \\,{"name":"TimeStamp","ph":"I","ts":7,"args":{"data":{"message":"burin-bench-probe"}}}
+    ;
+    const asked = try measureText(page ++ mark);
+    try testing.expectApproxEqAbs(23, asked.total, 1e-9);
+    try testing.expectApproxEqAbs(3, asked.script, 1e-9);
+    // The page's own work in the same task stays.
+    const both = try measureText(page ++ mark ++
+        \\,{"name":"MinorGC","ph":"X","ts":5,"dur":1,"args":{}},
+        \\{"name":"TimerFire","ph":"X","ts":24,"dur":1,"args":{}}
+    );
+    try testing.expectApproxEqAbs(25, both.total, 1e-9);
+    try testing.expectApproxEqAbs(4, both.script, 1e-9);
 }
 
 test "script never takes longer than all of it" {
@@ -337,6 +514,7 @@ test "script never takes longer than all of it" {
             const start = 40 * random.float(f64);
             const kind: Kind = if (i == 0) .animation_frame else if (i == 1) .commit else random.enumValue(Kind);
             event.* = at(if (kind == .click or kind == .mousedown) .timer else kind, start, start + 15 * random.float(f64));
+            if (i > 1) event.tid = random.intRangeAtMost(i64, 1, 2);
         }
         const timing = measure(&events, .until_quiet) catch continue;
         settled += @intFromBool(timing.is_settled);
@@ -367,36 +545,49 @@ test "a trace with a loss is not whole, though it can be measured" {
     try testing.expect(!isWhole(null));
     // The layout and its commit after this one are gone, and nothing in the events shows it.
     var events = [_]Event{
-        .{ .kind = .click, .start = 0, .end = 1000, .pid = 1 },
-        .{ .kind = .commit, .start = 2000, .end = 3000, .pid = 1 },
+        .{ .kind = .click, .start = 0, .end = 1000, .pid = 1, .tid = 1 },
+        .{ .kind = .commit, .start = 2000, .end = 3000, .pid = 1, .tid = 1 },
     };
     try testing.expectApproxEqAbs(3, (try measure(&events, .until_quiet)).total, 1e-9);
 }
 
 test "events are read from the protocol" {
     const text =
-        \\[{"name":"EventDispatch","ph":"X","ts":1000,"dur":50,"pid":3,"args":{"data":{"type":"click"}}},
-        \\{"name":"EventDispatch","ph":"X","ts":1000,"dur":50,"pid":3,"args":{"data":{"type":"focus"}}},
-        \\{"name":"Commit","ph":"X","ts":2000.5,"dur":10,"pid":3,"args":{}},
-        \\{"name":"Commit","ph":"B","ts":2000,"pid":3},
-        \\{"name":"RequestAnimationFrame","ph":"I","ts":5,"pid":3,"args":{}},
-        \\{"name":"EvaluateScript","ph":"X","ts":1,"dur":1,"pid":3,"args":{"data":{"url":"http://a/b.js"}}},
-        \\{"name":"EvaluateScript","ph":"X","ts":1,"dur":1,"pid":3,"args":{}},
-        \\{"name":"Other","ph":"X","ts":2000,"dur":10,"pid":3}, 7, {"name":"Commit","ph":"X","ts":"x","pid":3}]
+        \\[{"name":"EventDispatch","ph":"X","ts":1000,"dur":50,"pid":3,"tid":4,"args":{"data":{"type":"click"}}},
+        \\{"name":"EventDispatch","ph":"X","ts":1000,"dur":50,"pid":3,"tid":4,"args":{"data":{"type":"focus"}}},
+        \\{"name":"EventDispatch","ph":"X","ts":1000,"dur":50,"pid":3,"tid":4,"args":{}},
+        \\{"name":"Commit","ph":"X","ts":2000.5,"dur":10,"pid":3,"tid":4,"args":{}},
+        \\{"name":"RequestAnimationFrame","ph":"I","ts":5,"pid":3,"tid":4,"args":{}},
+        \\{"name":"EvaluateScript","ph":"X","ts":1,"dur":1,"pid":3,"tid":4,"args":{"data":{"url":"http://a/b.js"}}},
+        \\{"name":"RunMicrotasks","ph":"X","ts":1,"dur":1,"pid":3,"tid":4},
+        \\{"name":"Other","ph":"X","ts":1,"dur":1,"pid":3,"tid":4},
+        \\{"name":"TimeStamp","ph":"I","ts":5,"pid":3,"tid":4,"args":{"data":{"message":"burin-bench-probe"}}},
+        \\{"name":"TimeStamp","ph":"I","ts":5,"pid":3,"tid":4,"args":{"data":{"message":"other"}}},
+        \\{"name":"EventDispatch","ph":"I","ts":5,"pid":3,"tid":4,"args":{"data":{"type":"pointerup"}}}, {"name":"Other","ph":"I","ts":5,"pid":3,"tid":4},
+        \\{"name":"Commit","ph":"B","ts":2000,"pid":3,"tid":4}, {"name":"Commit","ph":"X","ts":2000,"dur":10,"pid":3},
+        \\7, {"name":"Commit","ph":"X","ts":"x","pid":3,"tid":4}]
     ;
     var parsed = try std.json.parseFromSlice(Value, testing.allocator, text, .{});
     defer parsed.deinit();
-    const want = [_]?Event{
-        .{ .kind = .click, .start = 1000, .end = 1050, .pid = 3 },
-        .{ .kind = .dispatch, .start = 1000, .end = 1050, .pid = 3 },
-        .{ .kind = .commit, .start = 2000.5, .end = 2010.5, .pid = 3 },
-        null,
-        .{ .kind = .animation_request, .start = 5, .end = 5, .pid = 3 },
-        .{ .kind = .script, .start = 1, .end = 2, .pid = 3 },
-        null,
-        null,
-        null,
+    const Want = struct { Kind, f64, f64 };
+    const want = [_]?Want{
+        .{ .click, 1000, 1050 }, .{ .dispatch, 1000, 1050 }, .{ .dispatch, 1000, 1050 }, .{ .commit, 2000.5, 2010.5 }, .{ .animation_request, 5, 5 },
+        .{ .evaluation, 1, 2 },  .{ .script, 1, 2 },         .{ .busy, 1, 2 },           .{ .probe_mark, 5, 5 },       null,
+        .{ .pointerup, 5, 5 },   null,                       null,                       null,                         null,
         null,
     };
-    for (want, parsed.value.array.items) |event, value| try testing.expectEqualDeep(event, Event.parse(value));
+    try testing.expectEqual(want.len, parsed.value.array.items.len);
+    for (want, parsed.value.array.items) |one, value| {
+        const event: ?Event = if (one) |w| .{ .kind = w[0], .start = w[1], .end = w[2], .pid = 3, .tid = 4 } else null;
+        try testing.expectEqualDeep(event, Event.parse(value));
+    }
+    // What a page calls its events says nothing about what they are.
+    for (std.meta.fieldNames(Kind)) |name| {
+        const json = try std.fmt.allocPrint(testing.allocator, "{{\"name\":\"EventDispatch\",\"ph\":\"X\",\"ts\":1,\"dur\":1,\"pid\":3,\"tid\":4,\"args\":{{\"data\":{{\"type\":\"{s}\"}}}}}}", .{name});
+        defer testing.allocator.free(json);
+        var own = try std.json.parseFromSlice(Value, testing.allocator, json, .{});
+        defer own.deinit();
+        const is_input = std.mem.eql(u8, name, "click") or std.mem.eql(u8, name, "pointerup") or std.mem.eql(u8, name, "mousedown");
+        if (!is_input) try testing.expectEqual(Kind.dispatch, Event.parse(own.value).?.kind);
+    }
 }

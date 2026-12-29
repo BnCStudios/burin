@@ -17,6 +17,10 @@ const header_height = 150;
 const row_height = 37;
 const scrollbar_width = 8;
 const text_size = 14;
+const text_height = text_size + 2;
+const text_top = @divTrunc(row_height - text_size, 2);
+/// No text comes this close to the upper or the lower end of a row.
+const text_margin = @min(text_top, row_height - text_top - text_height);
 const button_names = [_][]const u8{ "Create 1,000 rows", "Create 10,000 rows", "Append 1,000 rows", "Update every 10th row", "Clear", "Swap Rows" };
 const Button = enum(u32) { run = 1, runlots, add, update, clear, swaprows };
 
@@ -65,13 +69,15 @@ pub const App = struct {
     }
 
     /// Where to click for a button, or for the label or the cross of the row at `index`. Kind 3 is
-    /// the part of the page that has rows, without the scrollbar.
+    /// the part of the page that has rows, without the scrollbar. The height of kind 4 is what is
+    /// free of text at either end of a row.
     pub fn target(self: *const App, kind: u32, index: u32) ?Rect {
         const rect = switch (kind) {
             0 => self.buttonRect(std.enums.fromInt(Button, index) orelse return null),
             1 => if (index < self.rows.items.len) self.labelRect(index) else return null,
             2 => if (index < self.rows.items.len) self.removeRect(index) else return null,
             3 => Rect{ .x = 0, .y = header_height, .w = @as(f32, @floatFromInt(self.bridge.width)) - scrollbar_width, .h = self.listHeight() },
+            4 => Rect{ .x = 0, .y = 0, .w = 0, .h = text_margin },
             else => return null,
         };
         return if (rect.y + rect.h <= @as(f32, @floatFromInt(self.bridge.height))) rect else null;
@@ -141,12 +147,12 @@ pub const App = struct {
             if (y >= height) break;
             const row = self.rows.items[index];
             const fill = if (row.key == self.selected) theme.danger else if (index % 2 == 0) theme.surface_elevated else theme.surface;
-            const text_y = y + (row_height - text_size) / 2;
+            const text_y = y + text_top;
             try ui.rect(0, y, width, row_height, fill, none, 0, 0);
             try ui.emitText(std.fmt.bufPrint(&buf, "{d}", .{row.key}) catch unreachable, 20, text_y, text_size, theme.text_primary, null);
             const label = self.labelRect(index);
             try ui.rectId(label.x, label.y, label.w, label.h, none, none, 0, 0, labelNode(row.key));
-            try ui.textBox(label.x, text_y, label.w, text_size + 2, row.label.bytes, text_size, theme.accent, .ellipsis, 0);
+            try ui.textBox(label.x, text_y, label.w, text_height, row.label.bytes, text_size, theme.accent, .ellipsis, 0);
             const cross = self.removeRect(index);
             try ui.rectId(cross.x, cross.y, cross.w, cross.h, none, none, 0, 0, removeNode(row.key));
             try ui.emitText("x", cross.x + 16, text_y, text_size, theme.text_muted, null);
