@@ -724,21 +724,28 @@ function run() {
 
   // 5. Validation reads only what a batch touches, however many other nodes the page retains, and
   //    still refuses what it refused before.
-  const readsWith = (rowCount) => {
+  const list = { op: dom.OP_INSERT_NODE, role: 0, nodeId: 900000, parentId: 1, surfaceId: 1 };
+  const spare = { op: dom.OP_INSERT_NODE, role: 0, nodeId: 900001, parentId: 1, surfaceId: 1 };
+  const pageOf = (rowCount) => {
+    const rows = [{ op: dom.OP_INSERT_NODE, role: 0, nodeId: 1, parentId: 0, surfaceId: 1 }, list];
+    for (let i = 1; i <= rowCount; i++) {
+      rows.push({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 2 * i, parentId: 900000, surfaceId: 1 });
+      rows.push({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 2 * i + 1, parentId: 2 * i, surfaceId: 1, text: "Row" });
+    }
+    return rows;
+  };
+  /** Reads of the page that the validation of each batch takes. Valid batches are applied as well. */
+  const readsOf = (page, maxRetainedNodes, batches) => batches.map(([code, patches, check]) => {
     const root15 = makeFakeDom();
     const host15 = new dom.BurinDomHost({
       root: root15,
-      limits: { maxPatchOps: 8192, maxPatchBytes: 8192 * dom.PATCH_SIZE, maxRetainedNodes: 2 * rowCount + 2 },
+      limits: { maxPatchOps: 8192, maxPatchBytes: 8192 * dom.PATCH_SIZE, maxRetainedNodes },
     });
-    const rows = [{ op: dom.OP_INSERT_NODE, role: 0, nodeId: 1, parentId: 0 }];
-    for (let i = 1; i <= rowCount; i++) {
-      rows.push({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 2 * i, parentId: 1 });
-      rows.push({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 2 * i + 1, parentId: 2 * i, text: "Row" });
-    }
-    assert.equal(host15.applyPatchBuffer(concatPatches(rows)), rows.length);
+    assert.equal(host15.applyPatchBuffer(concatPatches(page)), page.length);
 
     let reads = 0;
     let walks = 0;
+    // Each child that a walk looks at is asked for its id, and looked up.
     const proto = Object.getPrototypeOf(root15);
     for (const name of ["getAttribute", "hasAttribute", "contains", "querySelector", "querySelectorAll"]) {
       const original = proto[name];
@@ -747,11 +754,13 @@ function run() {
         return original.apply(this, args);
       };
     }
-    const lookUp = host15.nodes.get;
-    host15.nodes.get = function (id) {
-      reads += 1;
-      return lookUp.call(this, id);
-    };
+    for (const name of ["get", "has"]) {
+      const original = host15.nodes[name];
+      host15.nodes[name] = function (id) {
+        reads += 1;
+        return original.call(this, id);
+      };
+    }
     for (const name of ["entries", "keys", "values", "forEach", Symbol.iterator]) {
       const original = host15.nodes[name];
       host15.nodes[name] = function (...args) {
@@ -760,31 +769,122 @@ function run() {
       };
     }
 
-    const spare = { op: dom.OP_INSERT_NODE, role: 0, nodeId: 900001, parentId: 1 };
-    const batches = [
-      [null, [{ op: dom.OP_SET_TEXT, nodeId: 3, text: "New" }, { op: dom.OP_SET_CHECKED, role: 1, nodeId: 5 }]],
-      [null, [spare, { op: dom.OP_INSERT_NODE, role: 1, nodeId: 3, parentId: 900001 }, { op: dom.OP_REMOVE_NODE, nodeId: 4 }]],
-      ["INVALID_PARENT_MISSING", [spare, { op: dom.OP_REMOVE_NODE, nodeId: 4 }, { op: dom.OP_INSERT_NODE, role: 1, nodeId: 900002, parentId: 5 }]],
-      ["INVALID_PARENT_CYCLE", [{ op: dom.OP_SET_TEXT, nodeId: 3, text: "Lost" }, { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: 3 }]],
-      ["INVALID_RECT", [spare, { op: dom.OP_SET_RECT, nodeId: 3, rect: [0, 0, -1, 1] }]],
-      ["NODE_LIMIT_EXCEEDED", [spare, { ...spare, nodeId: 900002 }]],
-    ];
-    return batches.map(([code, patches]) => {
-      reads = 0;
-      walks = 0;
-      const result = host15.validatePatchBuffer(concatPatches(patches));
-      const found = [code, reads];
-      assert.equal(result.error?.code ?? null, code);
-      assert.equal(walks, 0, `Validation must not go through all retained nodes (${code ?? "valid batch"})`);
-      if (code) assert.equal(host15.applyPatchBuffer(concatPatches(patches)), 0);
-      assert.equal(host15.nodes.size, 2 * rowCount + 1);
+    const bytes = concatPatches(patches);
+    const result = host15.validatePatchBuffer(bytes);
+    const found = { code, reads, walks };
+    assert.equal(result.error?.code ?? null, code);
+    assert.equal(host15.nodes.size, page.length);
+    assert.equal(host15.nodes.get(3).textContent, "Row");
+    assert.equal(host15.applyPatchBuffer(bytes), code ? 0 : patches.length);
+    assert.equal(host15.lastError?.code ?? null, code);
+    if (code) {
+      assert.equal(host15.nodes.size, page.length);
       assert.equal(host15.nodes.get(3).textContent, "Row");
-      return found;
-    });
-  };
+    } else check(host15);
+    host15.destroy();
+    return found;
+  });
+
+  const parentIdOf = (host15, id) => Number(host15.nodes.get(id).parent.getAttribute("data-node-id"));
+  const readsWith = (rowCount) => readsOf(pageOf(rowCount), 2 * rowCount + 3, [
+    [null, [{ op: dom.OP_SET_TEXT, nodeId: 3, text: "New" }, { op: dom.OP_SET_CHECKED, role: 1, nodeId: 5 }],
+      (h) => assert.equal(h.nodes.get(3).textContent, "New")],
+    [null, [spare, { op: dom.OP_INSERT_NODE, role: 1, nodeId: 3, parentId: 900001, surfaceId: 1 }, { op: dom.OP_REMOVE_NODE, nodeId: 4 }],
+      (h) => assert.deepEqual([parentIdOf(h, 3), h.nodes.has(4), h.nodes.has(5)], [900001, false, false])],
+    // The list keeps its parent, so none of its rows is looked at.
+    [null, Array(50).fill(list),
+      (h) => assert.deepEqual([parentIdOf(h, 900000), h.nodes.get(900000).childElementCount], [1, rowCount])],
+    // Rows that keep their parent, one of them below a node that moved before.
+    [null, [spare, { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: 900001, surfaceId: 1 },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 3, parentId: 2, surfaceId: 1, text: "Kept" }, { ...list, nodeId: 4, parentId: 900000 }, list],
+      (h) => assert.deepEqual([parentIdOf(h, 2), parentIdOf(h, 3), parentIdOf(h, 4), h.nodes.get(3).textContent], [900001, 2, 900000, "Kept"])],
+    ["INVALID_PARENT_MISSING", [spare, { op: dom.OP_REMOVE_NODE, nodeId: 4 }, { op: dom.OP_INSERT_NODE, role: 1, nodeId: 900002, parentId: 5 }]],
+    ["INVALID_PARENT_CYCLE", [{ op: dom.OP_SET_TEXT, nodeId: 3, text: "Lost" }, { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: 3 }]],
+    ["INVALID_RECT", [spare, { op: dom.OP_SET_RECT, nodeId: 3, rect: [0, 0, -1, 1] }]],
+    ["NODE_LIMIT_EXCEEDED", [spare, { ...spare, nodeId: 900002 }]],
+  ]);
   const fewReads = readsWith(20);
   assert.deepEqual(readsWith(2000), fewReads, "A batch must read as much with 2,000 rows retained as with 20");
-  for (const [code, reads] of fewReads) assert.ok(reads < 60, `${code ?? "valid batch"} took ${reads} reads`);
+  for (const { code, reads, walks } of fewReads) {
+    assert.ok(reads < 100, `${code ?? "valid batch"} took ${reads} reads`);
+    assert.equal(walks, 0, `Validation must not go through all retained nodes (${code ?? "valid batch"})`);
+  }
+
+  // Batches about the whole page, a surface or its roots do search the page. That costs the same for
+  // each node however many there are, and more patches do not make them search it again.
+  const again = Array(50).fill(list);
+  const readsOfWholePage = (rowCount) => {
+    const page = pageOf(rowCount);
+    const isWhole = (surfaceId) => (h) => {
+      assert.deepEqual([h.nodes.size, h.nodes.get(900000).childElementCount], [page.length, rowCount]);
+      assert.deepEqual(h._retainedSurfaceIds(), new Set([surfaceId]));
+      assert.equal(h.nodes.get(1).parent.getAttribute("data-surface-id"), String(surfaceId));
+    };
+    const begin = { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 1 };
+    const end = { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END };
+    const move = { ...page[0], surfaceId: 2 };
+    const remove = { op: dom.OP_REMOVE_SURFACE, surfaceId: 1 };
+    const found = readsOf(page, 2 * rowCount + 3, [
+      [null, [begin, ...page, end], isWhole(1)],
+      [null, [begin, ...page, ...again, end], isWhole(1)],
+      [null, [move, remove], isWhole(2)],
+      [null, [move, ...again, remove], isWhole(2)],
+      [null, [remove, move], (h) => assert.deepEqual([[...h.nodes.keys()], h._retainedSurfaceIds()], [[1], new Set([2])])],
+    ]).map(({ reads }) => reads);
+    return { forEachNode: [0, 2, 4].map((k) => found[k] / page.length), forAgain: [found[1] - found[0], found[3] - found[2]] };
+  };
+  const fewRows = readsOfWholePage(20);
+  const manyRows = readsOfWholePage(2000);
+  assert.deepEqual(manyRows.forAgain, fewRows.forAgain, "Patches after the first must not search the page again");
+  manyRows.forEachNode.forEach((reads, k) => {
+    assert.ok(reads < fewRows.forEachNode[k] + 1, `Batch ${k} took ${reads} reads for each node of 2,000 rows and ${fewRows.forEachNode[k]} of 20`);
+  });
+
+  // A node that keeps its parent is not measured again, so every move has to be, with all that is below.
+  const depthHost = () => {
+    const host16 = new dom.BurinDomHost({ root: makeFakeDom(), limits: { maxTreeDepth: 3 } });
+    // 2 has 3 below it. 4 and 5 are below 1.
+    const page = [[1, 0], [2, 1], [3, 2], [4, 1], [5, 1]].map(([nodeId, parentId]) => ({ op: dom.OP_INSERT_NODE, role: 0, nodeId, parentId, surfaceId: 1 }));
+    assert.equal(host16.applyPatchBuffer(concatPatches(page)), page.length);
+    return host16;
+  };
+  const put = (nodeId, parentId, surfaceId = 1) => ({ op: dom.OP_INSERT_NODE, role: 0, nodeId, parentId, surfaceId });
+  const drop = (nodeId) => ({ op: dom.OP_REMOVE_NODE, nodeId });
+  for (const [name, code, patches] of [
+    ["the ancestor moves down, and its child is inserted again", null, [put(2, 4), put(3, 2)]],
+    ["the ancestor moves further down than its child may go", "TREE_DEPTH_EXCEEDED", [put(4, 5), put(2, 4), put(3, 2)]],
+    ["the same with the child inserted first", "TREE_DEPTH_EXCEEDED", [put(3, 2), put(4, 5), put(2, 4)]],
+    ["a new parent is put in between", null, [put(6, 1), put(2, 6), put(3, 2)]],
+    ["a child gets a child and stays", "TREE_DEPTH_EXCEEDED", [put(6, 3), put(3, 2), put(2, 4)]],
+    ["a removed node comes back without its child", null, [drop(2), put(4, 5), put(2, 4)]],
+    ["a removed node comes back, and so does its child", "TREE_DEPTH_EXCEEDED", [drop(2), put(4, 5), put(2, 4), put(3, 2)]],
+    ["a removed child comes back below a parent that has moved", "TREE_DEPTH_EXCEEDED", [drop(3), put(4, 5), put(2, 4), put(2, 4), put(3, 2)]],
+    ["the page goes to another surface, and a node moves there", "TREE_DEPTH_EXCEEDED", [put(1, 0, 2), put(2, 1, 2), put(4, 5, 2), put(2, 4, 2)]],
+    ["a node goes to a surface of its own and back", null, [put(2, 0, 2), put(3, 2, 2), put(2, 1), put(3, 2)]],
+  ]) {
+    const host16 = depthHost();
+    const count = host16.applyPatchBuffer(concatPatches(patches));
+    assert.equal(host16.lastError?.code ?? null, code, name);
+    assert.equal(count, code ? 0 : patches.length, name);
+    for (const [id, el] of host16.nodes) {
+      let depth = 0;
+      for (let at = el.parent; at; at = at.parent) depth += at.hasAttribute("data-node-id") ? 1 : 0;
+      assert.ok(depth <= 3, `${name}: node ${id} is at depth ${depth}`);
+    }
+    host16.destroy();
+  }
+
+  // Only the check before a batch is atomic. A callback that throws stops the batch where it was.
+  const throwingHost = new dom.BurinDomHost({
+    root: makeFakeDom(),
+    callbacks: { onMountIsland: () => { throw new Error("MOUNT_FAIL"); } },
+  });
+  assert.throws(
+    () => throwingHost.applyPatchBuffer(concatPatches([put(1, 0), { ...put(2, 1), role: 10 }, put(3, 1)])),
+    /MOUNT_FAIL/,
+  );
+  assert.deepEqual([throwingHost.nodes.has(1), throwingHost.nodes.has(3)], [true, false]);
+  throwingHost.destroy();
 
   // 15. GLB metadata complexity limits (JSON chunk size, chunk count, depth, node count, entity counts)
   //     and host isolation on rejected GLBs.
