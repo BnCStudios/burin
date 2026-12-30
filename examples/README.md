@@ -6,7 +6,7 @@ Run these commands from the repository root with Zig 0.17.1. For a named step in
 
 | I want to see | Start with | Command |
 | --- | --- | --- |
-| Four synchronized views of one app | [Adversarial Reality Compiler](#live-browser-demo) | [Open the live demo](https://william-bncrocks.github.io/burin/) |
+| Four synchronized views of one app | [Adversarial Reality Compiler](#live-browser-demo) | [Open the live demo](https://bncstudios.github.io/burin/) |
 | One live HTML app in three linked Etch viewports | [Etch preview](etch_preview.md) and [swatch fixture](../tests/etch_preview_fixture.zig) | `zig build etch-preview-serve "-Dcomponent-app=tests/etch_preview_fixture.zig" -Dsluice=false` |
 | A clickable single-file Wasm preview | [Browser previews](#browser-previews) | `zig build html-preview -Dsluice=false` |
 | One document at desktop and mobile widths | [Script-free site studies](../tests/site_studies.md) | `zig build site-studies -Dsluice=false -Doptimize=ReleaseFast` |
