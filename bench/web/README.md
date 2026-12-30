@@ -31,7 +31,7 @@ Zig fetches the rest, at the versions and hashes in `build.zig.zon`: Chrome for 
 
 `src/stage.zig` builds the pages. Vanilla JS, SolidJS, Svelte and Dioxus are upstream's own implementations, built for production from their lock files. blood-web and the two Burin apps are in `apps`.
 
-`src/driver.zig` runs them in the browser through [loupe](https://github.com/William-BnCRocks/loupe).
+`src/driver.zig` runs them in the browser through [loupe](https://github.com/BnCStudios/loupe).
 
 1. Each operation runs once without a clock. The driver compares the id, label and selection of every row with a model, and checks that rows kept their elements. For the canvas it also looks at the rows in view in screenshots: their ids, labels and backgrounds have to change where they should and nowhere else. A target that fails gets no time for that operation.
 2. The operations are timed from the input to the end of the commit, with upstream's warmup, CPU slowdown and rules for reading the trace. The targets take turns, in an order that changes each round. A sample is taken again if script or layout still ran after its last commit. Upstream takes off what a page waits for an animation frame beyond 16 ms; here only time in which the main thread did nothing at all counts as waiting.

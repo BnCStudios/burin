@@ -4,7 +4,7 @@
 
 Instead of spinning up a browser or GPU to test an interface, Burin runs the entire UI, layout, and software rasterizer headlessly on the CPU, so you and your agents can run thousands of deterministic UI checks per second, inspect and control widgets directly, catch layout/contrast bugs automatically, and replay any session frame-by-frame.
 
-**[Browse demos and runnable examples](examples/README.md)** · [Live four-view demo](https://william-bncrocks.github.io/burin/) · [Etch viewers and input](examples/README.md#etch-compositor-and-transport) · [Preview one UI at different sizes](examples/README.md#browser-previews)
+**[Browse demos and runnable examples](examples/README.md)** · [Live four-view demo](https://bncstudios.github.io/burin/) · [Etch viewers and input](examples/README.md#etch-compositor-and-transport) · [Preview one UI at different sizes](examples/README.md#browser-previews)
 
 Try the [Zig authoring lab](examples/authoring/README.md) to compare poster designs, replay a layout failure, or get a tested example from the CLI.
 
@@ -47,7 +47,7 @@ describe the source views, supported interactions and frame measurements.
 Requires Zig `0.17.1+`. Fetch Burin into your `build.zig.zon`:
 
 ```bash
-zig fetch --save=burin git+https://github.com/BnCStudios/burin#main
+zig fetch --save=burin https://github.com/BnCStudios/burin/archive/refs/tags/v0.4.0.tar.gz
 ```
 
 Then import the `"burin"` Zig module (or link the `"burin"` C-ABI static library artifact) in your `build.zig`:

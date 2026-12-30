@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 
 const index_path = "examples/README.md";
 const live = "https://william-bncrocks.github.io/burin/";
-const source_prefix = "https://github.com/William-BnCRocks/burin/blob/";
+const source_prefix = "https://github.com/BnCStudios/burin/blob/";
 const max_page_bytes = 4 * 1024 * 1024;
 
 const Names = std.StringArrayHashMapUnmanaged(void);

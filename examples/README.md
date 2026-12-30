@@ -40,7 +40,7 @@ Render steps overwrite tracked captures in `../demo/` and add untracked `frames_
 
 Open the [Adversarial Reality Compiler](https://william-bncrocks.github.io/burin/) and change a control in any pane. The desktop, high contrast, narrow mobile and stress views update together. Each view checks its own geometry and contrast. The page uses JavaScript to project one instrument state into four DOM and canvas views.
 
-The source lives on [`gh-pages`](https://github.com/William-BnCRocks/burin/tree/gh-pages). Follow the [shared state](https://github.com/William-BnCRocks/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L189), [render loop](https://github.com/William-BnCRocks/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1033), [verification](https://github.com/William-BnCRocks/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1489) and [pointer mirroring](https://github.com/William-BnCRocks/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1622). For multiplayer delivery, use [Etch fanout](#etch-compositor-and-transport). The Pages demo shares its state inside one browser tab.
+The source lives on [`gh-pages`](https://github.com/BnCStudios/burin/tree/gh-pages). Follow the [shared state](https://github.com/BnCStudios/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L189), [render loop](https://github.com/BnCStudios/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1033), [verification](https://github.com/BnCStudios/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1489) and [pointer mirroring](https://github.com/BnCStudios/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1622). For multiplayer delivery, use [Etch fanout](#etch-compositor-and-transport). The Pages demo shares its state inside one browser tab.
 
 ## Browser previews
 
@@ -210,4 +210,4 @@ Fixtures are [event.zig](authoring/event.zig), [family.zig](authoring/family.zig
 
 ## Keeping the index current
 
-Link every top-level example, package and example guide. Include both the Zig source and the guide for each copyable template. Run `zig run tests/demo_index.zig` to check source coverage and local links offline. The hosted demo has its own branch. Check [the deployed page](https://william-bncrocks.github.io/burin/) and [its source](https://github.com/William-BnCRocks/burin/tree/gh-pages) together when updating that entry.
+Link every top-level example, package and example guide. Include both the Zig source and the guide for each copyable template. Run `zig run tests/demo_index.zig` to check source coverage and local links offline. The hosted demo has its own branch. Check [the deployed page](https://bncstudios.github.io/burin/) and [its source](https://github.com/BnCStudios/burin/tree/gh-pages) together when updating that entry.
