@@ -1496,7 +1496,6 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   assert.ok(leaseHost.surfaces.get("flaky-surf")?._evictTimer, "Stale suspend_ack must not clear newer watchdog timer");
   leaseHost.detachSurface("flaky-surf");
 
-  // Regression tests for CodeRabbit #6189675825:
   // 1) Synchronous surface:suspend_ack during host:suspend clears watchdog cleanly.
   let syncAckEvicted = false;
   const syncAckHost = new dom.BurinSurfaceAssetLeaseHost({
@@ -1588,7 +1587,6 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   assert.equal(cancelRestoreCalls, 1, "Subsequent resume() must still call restoreContext()");
   cancelIsland.destroy();
 
-  // Regression tests for getouroboros[bot] #6190585608:
   // 5) Invalid or missing buffer URIs on unbacked GLB buffers must be rejected.
   assert.throws(
     () => dom.parseGlbContainer(buildGlb({

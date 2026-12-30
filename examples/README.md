@@ -6,7 +6,7 @@ Run these commands from the repository root with Zig 0.17.1. For a named step in
 
 | I want to see | Start with | Command |
 | --- | --- | --- |
-| Four synchronized views of one app | [Adversarial Reality Compiler](#live-browser-demo) | [Open the live demo](https://william-bncrocks.github.io/burin/) |
+| Four synchronized views of one app | [Adversarial Reality Compiler](#live-browser-demo) | [Open the live demo](https://bncstudios.github.io/burin/) |
 | One live HTML app in three linked Etch viewports | [Etch preview](etch_preview.md) and [swatch fixture](../tests/etch_preview_fixture.zig) | `zig build etch-preview-serve "-Dcomponent-app=tests/etch_preview_fixture.zig" -Dsluice=false` |
 | A clickable single-file Wasm preview | [Browser previews](#browser-previews) | `zig build html-preview -Dsluice=false` |
 | One document at desktop and mobile widths | [Script-free site studies](../tests/site_studies.md) | `zig build site-studies -Dsluice=false -Doptimize=ReleaseFast` |
@@ -38,9 +38,9 @@ Render steps overwrite tracked captures in `../demo/` and add untracked `frames_
 
 ## Live browser demo
 
-Open the [Adversarial Reality Compiler](https://william-bncrocks.github.io/burin/) and change a control in any pane. The desktop, high contrast, narrow mobile and stress views update together. Each view checks its own geometry and contrast. The page uses JavaScript to project one instrument state into four DOM and canvas views.
+Open the [Adversarial Reality Compiler](https://bncstudios.github.io/burin/) and change a control in any pane. The desktop, high contrast, narrow mobile and stress views update together. Each view checks its own geometry and contrast. The page uses JavaScript to project one instrument state into four DOM and canvas views.
 
-The source lives on [`gh-pages`](https://github.com/William-BnCRocks/burin/tree/gh-pages). Follow the [shared state](https://github.com/William-BnCRocks/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L189), [render loop](https://github.com/William-BnCRocks/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1033), [verification](https://github.com/William-BnCRocks/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1489) and [pointer mirroring](https://github.com/William-BnCRocks/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1622). For multiplayer delivery, use [Etch fanout](#etch-compositor-and-transport). The Pages demo shares its state inside one browser tab.
+The source lives on [`gh-pages`](https://github.com/BnCStudios/burin/tree/gh-pages). Follow the [shared state](https://github.com/BnCStudios/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L189), [render loop](https://github.com/BnCStudios/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1033), [verification](https://github.com/BnCStudios/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1489) and [pointer mirroring](https://github.com/BnCStudios/burin/blob/1032350f2049cb953f62abd5013ac60520902a30/app.js#L1622). For multiplayer delivery, use [Etch fanout](#etch-compositor-and-transport). The Pages demo shares its state inside one browser tab.
 
 ## Browser previews
 
@@ -210,4 +210,4 @@ Fixtures are [event.zig](authoring/event.zig), [family.zig](authoring/family.zig
 
 ## Keeping the index current
 
-Link every top-level example, package and example guide. Include both the Zig source and the guide for each copyable template. Run `zig run tests/demo_index.zig` to check source coverage and local links offline. The hosted demo has its own branch. Check [the deployed page](https://william-bncrocks.github.io/burin/) and [its source](https://github.com/William-BnCRocks/burin/tree/gh-pages) together when updating that entry.
+Link every top-level example, package and example guide. Include both the Zig source and the guide for each copyable template. Run `zig run tests/demo_index.zig` to check source coverage and local links offline. The hosted demo has its own branch. Check [the deployed page](https://bncstudios.github.io/burin/) and [its source](https://github.com/BnCStudios/burin/tree/gh-pages) together when updating that entry.

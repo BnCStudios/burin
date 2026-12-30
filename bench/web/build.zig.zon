@@ -6,7 +6,7 @@
     .dependencies = .{
         .burin = .{ .path = "../.." },
         .loupe = .{
-            .url = "https://github.com/William-BnCRocks/loupe/archive/e4ad17b490c82e5d45117030cec0560d180d1905.tar.gz",
+            .url = "https://github.com/BnCStudios/loupe/archive/e4ad17b490c82e5d45117030cec0560d180d1905.tar.gz",
             .hash = "loupe-0.1.0-jeXcra95DADud-TU1g_Ow7mbdFU_vo0vFEFaSRs321Gv",
         },
         .chrome = .{

@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Burin is under active pre-1.0 development targeting Zig `0.17.1+`. Until the first tagged release is cut (while `build.zig.zon` declares `.version = "0.0.0"`), security fixes are applied directly to `main`. Once release tags are published (bumping `.version` in `build.zig.zon` at each tag), security fixes apply to `main` and the latest tagged `0.x.y` release:
+Burin is under active pre-1.0 development targeting Zig `0.17.1+`. Current version is `0.4.0` (`build.zig.zon`, tagged `v0.4.0`). Security fixes apply to `main` and the latest tagged `0.x.y` release:
 
 | Version / Branch | Supported |
 | :--- | :--- |
 | `main` (current development tip) | Yes |
-| Latest tagged `0.x.y` release (once tagged in `build.zig.zon`) | Yes |
+| `0.4.0` (latest tagged release) | Yes |
 | Older pre-1.0 commits and superseded `0.x.y` tags | No |
 
 ## Transport & Post-Quantum Cryptography Policy
