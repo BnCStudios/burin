@@ -26,7 +26,7 @@ Burin ships no cryptography or TLS implementation of its own (`build.zig` compil
 
 Please **do not** report security vulnerabilities through public GitHub issues, pull requests, or discussions.
 
-Instead, report vulnerabilities privately using **[GitHub Private Vulnerability Reporting](https://github.com/William-BnCRocks/burin/security/advisories/new)**.
+Instead, report vulnerabilities privately using **[GitHub Private Vulnerability Reporting](https://github.com/BnCStudios/burin/security/advisories/new)**.
 
 When submitting a report, please include:
 

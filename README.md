@@ -19,7 +19,7 @@ Try the [offline task list](examples/tasks.md) to add, reorder, filter and resto
 
 - **Agent-First UI Testing on CPU**: Run full headless UI loops on the CPU at thousands of steps per second with zero heap allocations. Agents query the live element tree, trigger controls directly (no brittle pixel clicking), and verify contrast, overlap, density, and clipping automatically.
 - **Time-Travel Replay**: Every command is a fixed 128-byte wire frame. Record any session, rewind to any step, and reproduce bugs with bit-exact state hashes.
-- **Window Compositor & App Embedding (Etch)**: Manage multiple native surfaces with focus, z-order, and tiling, or embed external apps (like Electron or WebViews) via shared textures and surface-local input forwarding, with remote TCP and WebSocket streaming powered by [Sluice](https://github.com/William-BnCRocks/sluice).
+- **Window Compositor & App Embedding (Etch)**: Manage multiple native surfaces with focus, z-order, and tiling, or embed external apps (like Electron or WebViews) via shared textures and surface-local input forwarding, with remote TCP and WebSocket streaming powered by [Sluice](https://github.com/BnCStudios/sluice).
 - **Fast Native & WebAssembly Targets**: Direct TrueType Bezier text rendering, 120Hz spring animations, a C/C++ API (`include/burin.h` + `libburin.a`), and a reusable `wasm_bridge` exporting compact 128-byte `Instance[]` command buffers for WebGL2/WebGPU (with straight-alpha RGBA fragment output blended into a premultiplied WebGL2 canvas on `BurinWebGL2Island`, or `{ premultipliedFragmentOutput: true }` for custom premultiplied `fragmentGlsl` shaders).
 
 Try the [three-tier web benchmarks](tests/web_workloads/README.md) to replay a market chart and a transit map across semantic HTML, live DOM updates and WebGL2.
@@ -47,7 +47,7 @@ describe the source views, supported interactions and frame measurements.
 Requires Zig `0.17.1+`. Fetch Burin into your `build.zig.zon`:
 
 ```bash
-zig fetch --save=burin git+https://github.com/William-BnCRocks/burin#main
+zig fetch --save=burin git+https://github.com/BnCStudios/burin#main
 ```
 
 Then import the `"burin"` Zig module (or link the `"burin"` C-ABI static library artifact) in your `build.zig`:
@@ -82,7 +82,7 @@ pub fn main() !void {
     // Optionally prepare a known style before the first frame.
     _ = try ga.prewarm(.{ .px_height = 12 }, .{
         .printable_ascii = true,
-        .codepoints = &.{ '·', '—', '…' },
+        .codepoints = &.{ 0x00B7, 0x2014, 0x2026 },
     });
 
     // 2. Build a frame of 128-byte Instance draw records with DrawBuilder.
@@ -127,19 +127,9 @@ pub fn main() !void {
 
 ### Updating a retained overlay
 
-Use `ga.prewarm` after choosing a font and scale. It returns the number of added
-entries. A failed batch leaves the atlas unchanged. Other text still loads on demand.
+Use `ga.prewarm` to prepare a font/scale batch (failures leave the atlas unchanged). For retained CPU surfaces, keep `burin.cpu_raster.DamageRenderer` alive across frames and call `invalidate()` if another writer touches the surface.
 
-For a retained CPU surface, keep `burin.cpu_raster.DamageRenderer` and its
-history alive across frames. Its `draw` method returns the pixel rectangles to
-upload. Call `invalidate()` if another writer touches the surface.
-
-For a retained **tiled** surface, keep the grid, tracker and pixels across
-frames. Use a separate grid and history for each retained pixel buffer.
-The grid follows framebuffer resizes. Diff the draw lists using
-the logical dimensions of your scene. After diffing, call
-`tracker.markFull(width, height)` on the first frame, when replacing the pixel
-buffer or when changing the background. Use logical units for both dimensions.
+For retained **tiled** surfaces, keep the grid, tracker, and pixels alive per buffer, call `tracker.markFull(width, height)` **after** diffing using **logical** dimensions on the first frame or buffer/background changes, and upload only the returned rectangles:
 
 ```zig
 var slots: [16]burin.cpu_raster.PixelRect = undefined;
@@ -151,40 +141,9 @@ for (drawn.rects) |r| {
 }
 ```
 
-`drawn.tiles` counts the rasterized tiles. The returned rectangles borrow
-`slots` and include changes detected by the grid, even if the draw list stayed
-the same. `uploadRegion` is your texture upload function. The upper edges are
-exclusive. An empty result skips the upload. Extra rectangles merge into the
-last slot, so a smaller buffer can increase the area copied.
+If you track damage yourself, use `burin.cpu_raster.damagePixelRects` (pass atlas generations via `tracker.diffInstancesWithAtlases` when atlases can change; if an atlas is replaced reusing the same generation, call `markFull` or use the tiled helper above, which also checks atlas identity).
 
-If you already track every change in your own renderer, convert the tracker's
-logical damage to physical pixels directly. This only covers declared damage.
-`tracker.diffInstances` compares draw lists only. If an atlas can change
-between frames, diff with `tracker.diffInstancesWithAtlases` and pass each
-atlas `generation`, or add the changed area yourself. The generation check
-cannot see an atlas replaced by one that reuses the same generation. In that
-case mark the frame dirty or use the tiled upload helper above, which also
-checks atlas identity.
-
-```zig
-var slots: [16]burin.cpu_raster.PixelRect = undefined;
-const rects = try burin.cpu_raster.damagePixelRects(
-    &tracker, fb.width, fb.height, fb.scale_factor, &slots,
-);
-for (rects) |r| {
-    try uploadRegion(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
-}
-```
-
-To check a transparent opening, compare the rendered RGBA8 pixels
-against a separate frame without the overlay using
-`burin.ui_verifier.firstCutoutChange`. Use `burin.screen_test.verify` to
-check that the intended actions receive input at their centers.
-
-To check an animation, record each frame as a slice of `burin.ui_verifier.MotionNode`
-and pass the frames to `burin.ui_verifier.verifyNodeMotion`. It follows every `node_id`
-and reports the frame, node and box of each pop, jump, snap, jiggle and cut fade.
-Declare a deliberate scene change by the index of its first frame:
+To verify transparent cutouts, input hit targets, or animation smoothness, use `burin.ui_verifier.firstCutoutChange`, `burin.screen_test.verify`, and `burin.ui_verifier.verifyNodeMotion`:
 
 ```zig
 var findings: [32]burin.ui_verifier.NodeMotionFinding = undefined;
@@ -194,22 +153,7 @@ if (!report.ok()) return error.MotionDefect;
 
 ### Core `Instance` Struct Layout (`burin.instance.Instance`, 128 bytes)
 
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `rect` | `[4]f32` | `[x, y, width, height]` in logical pixels (`[x0, y0, x1, y1]` for `.segment`, `[cx, cy, radius, thickness]` for `.arc`). |
-| `radii` | `[4]f32` | Corner radii `[tl, tr, br, bl]` for `.rect`/`.backdrop_blur`, or atlas UV box `[u0, v0, u1, v1]` for `.glyph`. |
-| `fill_rgba` | `[4]f32` | Straight RGBA fill color in `[0.0, 1.0]`. |
-| `border_rgba` | `[4]f32` | Border stroke color (or secondary gradient stop when `FLAG_GRADIENT` is set). |
-| `shadow_rgba` | `[4]f32` | Drop-shadow / glow RGBA color. |
-| `clip_rect` | `[4]f32` | Scissor clip box `[x, y, w, h]` active when `FLAG_CLIP_ENABLED` is set in `flags`. |
-| `border_width` | `f32` | Border thickness in pixels (or line width for `.segment`). |
-| `shadow_blur` | `f32` | Drop-shadow blur radius in pixels (or frosted-glass box-blur radius for `.backdrop_blur` / glow spread for `.segment` and `.glow`). |
-| `shadow_offset_x` | `f32` | Drop-shadow horizontal offset in pixels (or gradient angle in radians when `FLAG_GRADIENT` is set). |
-| `shadow_offset_y` | `f32` | Drop-shadow vertical offset in pixels (should be `0.0` when `FLAG_SPECULAR_RIM` is set on `.backdrop_blur` glass surfaces). |
-| `kind` | `u32` | `@intFromEnum(instance.Kind)` (`rect`, `glyph`, `backdrop_blur`, `glow`, `segment`, `arc`). |
-| `flags` | `u32` | Bitmask of `FLAG_CLIP_ENABLED`, `FLAG_GRADIENT`, `FLAG_SPECULAR_RIM` (`FLAG_ADDITIVE` is reserved/ignored by single-pass source-over rendering). |
-| `node_id` | `u32` | Widget/node identifier returned by `hit_test.hitTestInstances` / `hitTestWidgetId`. |
-| `z_order` | `u32` | Monotonic painter's-order index assigned automatically by `DrawBuilder.push`. |
+Every draw command is a fixed 128-byte `burin.instance.Instance` record (`rect`, `radii`, `fill_rgba`, `border_rgba`, `shadow_rgba`, `clip_rect`, `border_width`, `shadow_blur`, `shadow_offset_x`, `shadow_offset_y`, `kind`, `flags`, `node_id`, `z_order`). See `src/instance.zig` for exact field semantics and `FLAG_*` bit definitions.
 
 ## Mesh scenes (`burin_mesh`)
 
@@ -250,7 +194,7 @@ Open `snapshots/index.html` to inspect the original PNGs. Use a new directory fo
 
 The [composer](examples/responsive_composer.zig) defaults to `prefer_inline`. It tries an inline row and then a stack. The [example application](examples/screen_cases.zig) explicitly requests compact spacing when neither fits above a keyboard. Pin a custom 1× viewport with `--size` and `--layout inline_only`, `stacked_only` or `compact_only`. A pinned layout returns `NoLayoutSpace` if it cannot fit. The example uses bundled fonts and printable ASCII labels.
 
-The [width sweep](examples/screen_sweep.zig) compares each choice with the first valid pinned layout, replays it, and finds both sides of each transition. Cases 0–4967 cover widths 280–900 dp at height 760. Cases 4968–6263 vary height, keyboard, display scale, text size and label. The gallery also renders phones, folds, split windows, desktops and 4K. Five small [reference PNGs](examples/screens) are checked pixel by pixel even without export. To review a deliberate change, export its single `--profile`, compare the images and replace only the corresponding reference with `screen-0.png` after review.
+The [width sweep](examples/screen_sweep.zig) compares each choice with the first valid pinned layout, replays it, and finds both sides of each transition. Cases 0-4967 cover widths 280-900 dp at height 760. Cases 4968-6263 vary height, keyboard, display scale, text size and label. The gallery also renders phones, folds, split windows, desktops and 4K. Five small [reference PNGs](examples/screens) are checked pixel by pixel even without export. To review a deliberate change, export its single `--profile`, compare the images and replace only the corresponding reference with `screen-0.png` after review.
 
 For an existing UI, pass viewport profiles to `burin.ui_explorer.WidthSweep.init`. Call `burin.screen_test.verify` with the viewport, draw list, background and published actions. Use `burin.screen_test.compare` for a rendered RGBA8 framebuffer and a same-size reference. Both checks accept caller-owned buffers. The [fixed toolbar](examples/fixed_toolbar.zig) tests unchanged geometry across 1,162 viewports without any responsive policy.
 
@@ -292,8 +236,8 @@ burin_etch_destroy(comp);
 To pin both Burin and Sluice in a downstream application's `build.zig.zon`, generate both hashes with `zig fetch --save`:
 
 ```bash
-zig fetch --save "git+https://github.com/William-BnCRocks/burin#<burin-commit-or-tag>"
-zig fetch --save "https://github.com/William-BnCRocks/sluice/archive/refs/tags/v0.4.0.tar.gz"
+zig fetch --save "git+https://github.com/BnCStudios/burin#<burin-commit-or-tag>"
+zig fetch --save "https://github.com/BnCStudios/sluice/archive/refs/tags/v0.4.0.tar.gz"
 ```
 
 Wire both dependencies in `build.zig` using Sluice's `.profile = .core` profile:
