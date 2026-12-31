@@ -1,4 +1,4 @@
-// Contract tests for Linux Wayland nonblocking clipboard reads and hardened shm allocation.
+// Contract tests for Linux Wayland clipboard reads, shm allocation, double buffering and frame pacing.
 // Runs directly on Linux via `zig build test-linux-wayland` and `zig build audit`.
 
 #define BURIN_LINUX_HOST_NO_MAIN
@@ -102,13 +102,19 @@ static int is_fd_closed(int fd) {
     return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
 }
 
-/* Mock Wayland proxy marshal hooks for testing ensure_slot_shm_buffer failure/recovery paths. */
+/* Mock Wayland proxy marshal hooks: buffer allocation failures, and what a surface was sent. */
+#define MOCK_SURFACE ((struct wl_surface *)0x2000U)
 static struct wl_interface g_mock_shm_pool_iface;
 static struct wl_interface g_mock_buffer_iface;
+static struct wl_interface g_mock_callback_iface;
 static int g_mock_pool_fail = 0;
 static int g_mock_buf_fail = 0;
 static int g_mock_pool_destroys = 0;
 static int g_mock_buf_destroys = 0;
+static int g_mock_commits = 0;
+static int g_mock_frame_requests = 0;
+static int g_mock_proxy_destroys = 0;
+static struct wl_buffer *g_mock_attached = NULL;
 static uintptr_t g_mock_next_ptr = 0x10000U;
 
 static uint32_t mock_proxy_get_version(struct wl_proxy *p) {
@@ -124,9 +130,7 @@ static struct wl_proxy *mock_proxy_marshal_flags(
     uint32_t                    flags,
     ...
 ) {
-    (void)proxy;
     (void)version;
-    (void)flags;
     if (interface == &g_mock_shm_pool_iface) {
         if (g_mock_pool_fail) return NULL;
         g_mock_next_ptr += 16U;
@@ -137,15 +141,74 @@ static struct wl_proxy *mock_proxy_marshal_flags(
         g_mock_next_ptr += 16U;
         return (struct wl_proxy *)g_mock_next_ptr;
     }
-    if (interface == NULL) {
+    if (interface == &g_mock_callback_iface) {
+        CHECK(proxy == (struct wl_proxy *)MOCK_SURFACE && opcode == 3U);
+        g_mock_frame_requests += 1;
+        g_mock_next_ptr += 16U;
+        return (struct wl_proxy *)g_mock_next_ptr;
+    }
+    if (flags & WL_MARSHAL_FLAG_DESTROY) {
         if (opcode == 1U) g_mock_pool_destroys += 1;
-        if (opcode == 0U) g_mock_buf_destroys += 1;
+        if (opcode == 0U && proxy != (struct wl_proxy *)MOCK_SURFACE) g_mock_buf_destroys += 1;
+    } else if (proxy == (struct wl_proxy *)MOCK_SURFACE) {
+        if (opcode == 1U) {
+            va_list args;
+            va_start(args, flags);
+            g_mock_attached = va_arg(args, struct wl_buffer *);
+            va_end(args);
+        }
+        if (opcode == 6U) g_mock_commits += 1;
     }
     return NULL;
 }
 
 static void mock_proxy_destroy(struct wl_proxy *p) {
     (void)p;
+    g_mock_proxy_destroys += 1;
+}
+
+static int mock_proxy_add_listener(struct wl_proxy *p, void (**listener)(void), void *data) {
+    (void)p;
+    (void)listener;
+    (void)data;
+    return 0;
+}
+
+static int mock_display_get_fd(struct wl_display *d) {
+    (void)d;
+    return -1;
+}
+
+static void install_mock_wayland(void) {
+    memset(&g_wl, 0, sizeof(g_wl));
+    memset(&g_wl_api, 0, sizeof(g_wl_api));
+    memset(&g_callbacks, 0, sizeof(g_callbacks));
+    g_wl.display = (struct wl_display *)0x1200U;
+    g_wl.shm = (struct wl_shm *)0x1234U;
+    g_wl_api.shm_pool_iface = &g_mock_shm_pool_iface;
+    g_wl_api.buffer_iface = &g_mock_buffer_iface;
+    g_wl_api.callback_iface = &g_mock_callback_iface;
+    g_wl_api.proxy_get_version = mock_proxy_get_version;
+    g_wl_api.proxy_marshal_flags = mock_proxy_marshal_flags;
+    g_wl_api.proxy_destroy = mock_proxy_destroy;
+    g_wl_api.proxy_add_listener = mock_proxy_add_listener;
+    g_wl_api.display_get_fd = mock_display_get_fd;
+    g_mock_pool_fail = 0;
+    g_mock_buf_fail = 0;
+    g_mock_commits = 0;
+    g_mock_frame_requests = 0;
+    g_mock_attached = NULL;
+}
+
+static uint8_t g_shade = 0;
+static int g_paint_calls = 0;
+
+static void paint_shade(
+    void *user, uint32_t surface_id, uint8_t *out, uint32_t w, uint32_t h, float scale, int focused, int low_power
+) {
+    (void)user; (void)surface_id; (void)scale; (void)focused; (void)low_power;
+    g_paint_calls += 1;
+    memset(out, g_shade, (size_t)w * h * 4U);
 }
 
 static void test_clipboard_nonblocking_fast_and_utf8_cap(void) {
@@ -256,87 +319,280 @@ static void test_shm_allocation_hardening_and_recovery(void) {
     CHECK(create_wayland_shm_fd(0U) == -1);
     CHECK(create_wayland_shm_fd((size_t)INT32_MAX + 1U) == -1);
 
-    /* 4. ensure_slot_shm_buffer cleans up on wl_shm_create_pool / wl_shm_pool_create_buffer failure
-     *    and preserves an existing valid framebuffer when a resize allocation fails. */
-    memset(&g_wl, 0, sizeof(g_wl));
-    memset(&g_wl_api, 0, sizeof(g_wl_api));
-    g_wl.display = (struct wl_display *)0x1200U;
-    g_wl.shm = (struct wl_shm *)0x1234U;
-    g_wl_api.shm_pool_iface = &g_mock_shm_pool_iface;
-    g_wl_api.buffer_iface = &g_mock_buffer_iface;
-    g_wl_api.proxy_get_version = mock_proxy_get_version;
-    g_wl_api.proxy_marshal_flags = mock_proxy_marshal_flags;
-    g_wl_api.proxy_destroy = mock_proxy_destroy;
-
+    /* 4. A failed wl_shm_create_pool / wl_shm_pool_create_buffer leaks nothing, and a failed resize
+     *    keeps the framebuffers the slot already has. */
+    install_mock_wayland();
     LinuxSurfaceSlot slot;
     memset(&slot, 0, sizeof(slot));
     slot.surface_id = 1U;
-    slot.shm_fd = -1;
     slot.width = 64U;
     slot.height = 32U;
+    LinuxShmBuffer *buf = NULL;
+    int next_fd = dup(0);
+    CHECK(next_fd >= 0);
+    close(next_fd);
 
-    /* Initial pool creation failure leaves slot clean with no leaked fd/map. */
     g_mock_pool_fail = 1;
-    g_mock_buf_fail = 0;
-    CHECK(ensure_slot_shm_buffer(&slot) == -1);
-    CHECK(slot.shm_fd == -1);
-    CHECK(slot.shm_data == NULL);
-    CHECK(slot.shm_pool == NULL);
-    CHECK(slot.wl_buf == NULL);
+    CHECK(acquire_slot_buffer(&slot, &buf) == ACQUIRE_BUFFER_FAILED);
+    CHECK(buf == NULL && slot.buffers[0] == NULL && slot.buffers[1] == NULL);
+    CHECK(is_fd_closed(next_fd));
 
-    /* Initial buffer creation failure destroys the newly created pool and leaves slot clean. */
     g_mock_pool_fail = 0;
     g_mock_buf_fail = 1;
     int prev_pool_destroys = g_mock_pool_destroys;
-    CHECK(ensure_slot_shm_buffer(&slot) == -1);
+    CHECK(acquire_slot_buffer(&slot, &buf) == ACQUIRE_BUFFER_FAILED);
     CHECK(g_mock_pool_destroys == prev_pool_destroys + 1);
-    CHECK(slot.shm_fd == -1);
-    CHECK(slot.shm_data == NULL);
-    CHECK(slot.shm_pool == NULL);
-    CHECK(slot.wl_buf == NULL);
+    CHECK(slot.buffers[0] == NULL && slot.buffers[1] == NULL);
+    CHECK(is_fd_closed(next_fd));
 
     /* Normal startup succeeds. */
-    g_mock_pool_fail = 0;
     g_mock_buf_fail = 0;
-    CHECK(ensure_slot_shm_buffer(&slot) == 0);
-    CHECK(slot.shm_fd >= 0);
-    CHECK(slot.shm_data != NULL);
-    CHECK(slot.shm_bytes == 64U * 32U * 4U);
-    CHECK(slot.buf_w == 64U && slot.buf_h == 32U);
-    int orig_fd = slot.shm_fd;
-    uint8_t *orig_data = slot.shm_data;
-    struct wl_buffer *orig_buf = slot.wl_buf;
-
-    /* Failed resize preserves the previously valid framebuffer intact and stays recoverable
-     * in render_and_present_wayland_slot instead of exiting the Wayland host loop. */
+    g_callbacks.on_frame = paint_shade;
     slot.alive = 1;
     slot.visible = 1;
-    slot.wl_surf = (struct wl_surface *)0x2000U;
-    slot.width = 128U;
-    slot.height = 64U;
-    g_mock_buf_fail = 1;
-    CHECK(ensure_slot_shm_buffer(&slot) == -1);
-    CHECK(slot.shm_fd == orig_fd);
-    CHECK(slot.shm_data == orig_data);
-    CHECK(slot.wl_buf == orig_buf);
-    CHECK(slot.buf_w == 64U && slot.buf_h == 32U);
+    slot.wl_surf = MOCK_SURFACE;
+    slot.needs_redraw = 1;
     CHECK(render_and_present_wayland_slot(&slot) == BURIN_LINUX_OK);
-    CHECK(slot.width == 64U && slot.height == 32U);
-    CHECK(slot.shm_fd == orig_fd);
+    LinuxShmBuffer *orig = slot.front;
+    CHECK(orig != NULL && orig->fd >= 0 && orig->data != NULL && orig->bytes == 64U * 32U * 4U);
+    CHECK(orig->width == 64U && orig->height == 32U);
+    int orig_fd = orig->fd;
+
+    /* A failed resize falls back to the old size instead of ending the host loop. */
     slot.width = 128U;
     slot.height = 64U;
+    slot.needs_redraw = 1;
+    cancel_frame_callback(&slot);
+    g_mock_buf_fail = 1;
+    CHECK(render_and_present_wayland_slot(&slot) == BURIN_LINUX_OK);
+    CHECK(slot.width == 64U && slot.height == 32U && slot.needs_redraw == 0);
+    CHECK(slot.front == orig && !is_fd_closed(orig_fd));
 
-    /* Subsequent recovery succeeds and closes the old fd cleanly. */
+    /* With only one buffer to be had, frames wait for it rather than writing into it. */
+    slot.needs_redraw = 1;
+    CHECK(render_and_present_wayland_slot(&slot) == BURIN_LINUX_OK);
+    CHECK(g_mock_commits == 1 && slot.needs_redraw == 1);
+    buffer_release(orig, orig->wl_buf);
+    CHECK(render_and_present_wayland_slot(&slot) == BURIN_LINUX_OK);
+    CHECK(g_mock_commits == 2 && slot.front == orig && slot.needs_redraw == 0);
+
     g_mock_buf_fail = 0;
-    CHECK(ensure_slot_shm_buffer(&slot) == 0);
-    CHECK(slot.buf_w == 128U && slot.buf_h == 64U);
-    CHECK(slot.shm_bytes == 128U * 64U * 4U);
-    CHECK(is_fd_closed(orig_fd));
-
-    int final_fd = slot.shm_fd;
     release_surface_wayland_resources(&slot);
-    CHECK(is_fd_closed(final_fd));
-    CHECK(slot.shm_fd == -1 && slot.shm_data == NULL);
+    CHECK(is_fd_closed(orig_fd));
+    CHECK(slot.buffers[0] == NULL && slot.buffers[1] == NULL && slot.front == NULL && slot.frame_cb == NULL);
+    memset(&g_callbacks, 0, sizeof(g_callbacks));
+}
+
+static LinuxSurfaceSlot *open_mock_surface(void) {
+    install_mock_wayland();
+    g_callbacks.on_frame = paint_shade;
+    g_paint_calls = 0;
+    BurinDesktopSurfaceConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 16U;
+    cfg.height = 8U;
+    cfg.backdrop_material = BURIN_MATERIAL_LINUX_XDG_BLUR;
+    CHECK(burin_linux_create_surface_window(1U, &cfg) == BURIN_LINUX_OK);
+    LinuxSurfaceSlot *slot = find_surface(1U);
+    CHECK(slot != NULL);
+    slot->wl_surf = MOCK_SURFACE;
+    slot->configured = 1;
+    return slot;
+}
+
+static void close_mock_surface(void) {
+    CHECK(burin_linux_destroy_surface_window(1U) == BURIN_LINUX_OK);
+    memset(&g_callbacks, 0, sizeof(g_callbacks));
+}
+
+/* Paints `shade` and presents it, as a redraw pass after the previous frame was shown. */
+static void present_shade(LinuxSurfaceSlot *slot, uint8_t shade) {
+    if (slot->frame_cb) surface_frame_done(slot, slot->frame_cb, 0U);
+    g_shade = shade;
+    slot->needs_redraw = 1;
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+}
+
+static void test_buffers_alternate_and_wait_for_release(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    present_shade(slot, 1U);
+    LinuxShmBuffer *a = slot->front;
+    CHECK(a != NULL && a->busy == 1 && g_mock_attached == a->wl_buf && a->data[0] == 1U);
+
+    /* The next frame goes to the other buffer and leaves the one being read alone. */
+    present_shade(slot, 2U);
+    LinuxShmBuffer *b = slot->front;
+    CHECK(b != NULL && b != a && b->busy == 1 && g_mock_attached == b->wl_buf);
+    CHECK(a->data[0] == 1U && b->data[0] == 2U);
+    CHECK(g_mock_commits == 2);
+
+    /* Both busy: nothing is painted or committed, and the frame stays wanted. */
+    present_shade(slot, 3U);
+    CHECK(g_mock_commits == 2 && g_paint_calls == 2);
+    CHECK(slot->needs_redraw == 1 && slot->frame_cb == NULL);
+    CHECK(a->data[0] == 1U && b->data[0] == 2U);
+
+    /* A release clears that buffer only, and the next pass presents the deferred frame in it. */
+    buffer_release(a, a->wl_buf);
+    CHECK(a->busy == 0 && b->busy == 1);
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_mock_commits == 3 && slot->front == a && a->busy == 1 && a->data[0] == 3U);
+    CHECK(slot->needs_redraw == 0 && b->data[0] == 2U);
+
+    buffer_release(b, b->wl_buf);
+    present_shade(slot, 4U);
+    CHECK(slot->front == b && a->data[0] == 3U && b->data[0] == 4U);
+    close_mock_surface();
+}
+
+static void test_resize_keeps_busy_buffers_until_release(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    present_shade(slot, 1U);
+    LinuxShmBuffer *a = slot->front;
+    present_shade(slot, 2U);
+    LinuxShmBuffer *b = slot->front;
+    int a_fd = a->fd;
+    int b_fd = b->fd;
+
+    /* Neither old buffer is free, yet the resized frame is presented at once in a new one. */
+    slot->width = 32U;
+    int destroys = g_mock_buf_destroys;
+    present_shade(slot, 3U);
+    CHECK(slot->front->width == 32U && slot->front->data[0] == 3U && g_mock_commits == 3);
+    CHECK(slot->retired == a && !is_fd_closed(a_fd) && a->data[0] == 1U);
+    present_shade(slot, 4U);
+    CHECK(slot->front->width == 32U && slot->front->data[0] == 4U && g_mock_commits == 4);
+    CHECK(slot->retired == b && b->next_retired == a && g_mock_buf_destroys == destroys);
+
+    /* Released in either order, each goes exactly once. */
+    buffer_release(a, a->wl_buf);
+    CHECK(is_fd_closed(a_fd) && slot->retired == b && b->next_retired == NULL);
+    CHECK(g_mock_buf_destroys == destroys + 1);
+
+    /* One still held when the surface goes is freed with it. */
+    close_mock_surface();
+    CHECK(is_fd_closed(b_fd) && g_mock_buf_destroys == destroys + 4);
+}
+
+static void test_frame_callback_coalesces_presents(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    present_shade(slot, 1U);
+    struct wl_callback *cb = slot->frame_cb;
+    CHECK(cb != NULL && g_mock_frame_requests == 1 && g_mock_commits == 1);
+
+    /* Any number of redraws before the frame is shown become one, with the latest content. */
+    for (uint8_t i = 2U; i < 10U; ++i) {
+        g_shade = i;
+        slot->needs_redraw = 1;
+        CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    }
+    CHECK(burin_linux_show_surface_window(1U, 1) == BURIN_LINUX_OK);
+    CHECK(g_mock_commits == 1 && g_paint_calls == 1 && slot->needs_redraw == 1);
+    int destroys = g_mock_proxy_destroys;
+    surface_frame_done(slot, cb, 0U);
+    CHECK(slot->frame_cb == NULL && g_mock_proxy_destroys == destroys + 1);
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_mock_commits == 2 && g_mock_frame_requests == 2 && slot->front->data[0] == 9U);
+
+    /* A configure is answered without waiting for the pending frame. */
+    buffer_release(slot->buffers[0], slot->buffers[0]->wl_buf);
+    cb = slot->frame_cb;
+    destroys = g_mock_proxy_destroys;
+    slot->width = 24U;
+    xdg_surface_configure(slot, (struct xdg_surface *)0x2100U, 1U);
+    CHECK(g_mock_commits == 3 && slot->front->width == 24U && slot->needs_redraw == 0);
+    CHECK(slot->frame_cb != NULL && slot->frame_cb != cb && g_mock_proxy_destroys == destroys + 1);
+
+    /* Hiding and destroying drop the pending callback. */
+    CHECK(burin_linux_show_surface_window(1U, 0) == BURIN_LINUX_OK);
+    CHECK(slot->frame_cb == NULL && g_mock_attached == NULL && g_mock_proxy_destroys == destroys + 2);
+    CHECK(burin_linux_show_surface_window(1U, 1) == BURIN_LINUX_OK);
+    xdg_surface_configure(slot, (struct xdg_surface *)0x2100U, 2U);
+    CHECK(slot->frame_cb != NULL);
+    close_mock_surface();
+    CHECK(slot->frame_cb == NULL && g_mock_proxy_destroys == destroys + 3);
+}
+
+static int g_moves = 0;
+static void count_moves(
+    void *user, uint32_t surface_id, uint8_t kind, uint8_t mods, float x, float y,
+    float dx, float dy, uint32_t key, const uint8_t *utf8, uint8_t utf8_len
+) {
+    (void)user; (void)mods; (void)y; (void)dx; (void)dy; (void)key; (void)utf8; (void)utf8_len;
+    CHECK(surface_id == 1U && kind == BURIN_INPUT_POINTER_MOVE && x == 3.0f);
+    g_moves += 1;
+}
+
+static void test_pointer_motion_presents_only_changes(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    g_callbacks.on_input = count_moves;
+    g_wl.pointer_surface_id = 1U;
+    g_moves = 0;
+
+    /* Without on_frame, motion reaches on_input at once and leaves the surface clean. */
+    g_callbacks.on_frame = NULL;
+    slot->needs_redraw = 0;
+    pointer_motion(NULL, NULL, 0U, 3 * 256, 0);
+    CHECK(g_moves == 1 && slot->needs_redraw == 0);
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_mock_commits == 0);
+    g_wl.pointer_moved = 0;
+
+    g_callbacks.on_frame = paint_shade;
+    present_shade(slot, 1U);
+    surface_frame_done(slot, slot->frame_cb, 0U);
+    LinuxShmBuffer *front = slot->front;
+    buffer_release(front, front->wl_buf);
+
+    /* Soon after a frame, on_frame is not asked again until the check is due. */
+    slot->last_frame_ms = burin_monotonic_now_ms() + 100000ULL;
+    uint64_t due_ms = slot->last_frame_ms + BURIN_LINUX_MOTION_CHECK_MS;
+    pointer_motion(NULL, NULL, 0U, 3 * 256, 0);
+    CHECK(g_moves == 2 && slot->needs_redraw == 0);
+    schedule_frame_checks(due_ms - 5ULL);
+    CHECK(g_wl.pointer_moved == 0 && slot->check_due_ms == due_ms);
+    CHECK(postponed_check_wait_ms(due_ms - 5ULL) == 5 && postponed_check_wait_ms(due_ms + 1ULL) == 0);
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_paint_calls == 1 && slot->needs_check == 1);
+
+    /* Once due, it is asked, and an unchanged picture is not committed. */
+    pointer_motion(NULL, NULL, 0U, 3 * 256, 0);
+    schedule_frame_checks(due_ms);
+    CHECK(slot->check_due_ms == 0 && postponed_check_wait_ms(due_ms) == -1);
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_paint_calls == 2 && g_mock_commits == 1 && slot->front == front);
+    CHECK(slot->needs_check == 0 && slot->frame_cb == NULL);
+
+    /* A dispatch without motion, such as an embedder's wake, is checked at once; a change is shown. */
+    g_shade = 2U;
+    schedule_frame_checks(0ULL);
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_mock_commits == 2 && slot->front != front && slot->front->data[0] == 2U);
+
+    /* An explicit redraw is committed even when the pixels are the same. */
+    present_shade(slot, 2U);
+    CHECK(g_mock_commits == 3);
+    close_mock_surface();
+}
+
+static void paint_one_byte(
+    void *user, uint32_t surface_id, uint8_t *out, uint32_t w, uint32_t h, float scale, int focused, int low_power
+) {
+    (void)user; (void)surface_id; (void)w; (void)h; (void)scale; (void)focused; (void)low_power;
+    out[g_paint_calls++] = 0xEEU;
+}
+
+static void test_on_frame_starts_from_last_presented_pixels(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    present_shade(slot, 7U);
+    g_callbacks.on_frame = paint_one_byte;
+    g_paint_calls = 0;
+    present_shade(slot, 0U);
+    CHECK(slot->front->data[0] == 0xEEU && slot->front->data[1] == 7U);
+    for (size_t i = 0; i < 2; ++i) slot->buffers[i]->busy = 0;
+    present_shade(slot, 0U);
+    CHECK(slot->front->data[0] == 0xEEU && slot->front->data[1] == 0xEEU && slot->front->data[2] == 7U);
+    close_mock_surface();
 }
 
 static void test_image_atlas_setter_rejects_without_side_effects(void) {
@@ -422,8 +678,13 @@ int main(void) {
     test_clipboard_nonblocking_fast_and_utf8_cap();
     test_clipboard_overall_deadline_and_cancel();
     test_shm_allocation_hardening_and_recovery();
+    test_buffers_alternate_and_wait_for_release();
+    test_resize_keeps_busy_buffers_until_release();
+    test_frame_callback_coalesces_presents();
+    test_pointer_motion_presents_only_changes();
+    test_on_frame_starts_from_last_presented_pixels();
     test_image_atlas_setter_rejects_without_side_effects();
     test_low_power_mode_updates_open_surfaces();
-    printf("burin-linux-wayland-test: PASS (nonblocking clipboard + hardened shm allocation + image atlas binding + low-power mode)\n");
+    printf("burin-linux-wayland-test: PASS (nonblocking clipboard + hardened shm allocation + double buffering + frame pacing + image atlas binding + low-power mode)\n");
     return 0;
 }
