@@ -18,6 +18,7 @@
 
 static struct wl_interface g_img_mock_pool_iface;
 static struct wl_interface g_img_mock_buffer_iface;
+static struct wl_interface g_img_mock_callback_iface;
 static uintptr_t g_img_mock_next = 0x20000U;
 
 static uint32_t img_mock_get_version(struct wl_proxy *p) {
@@ -37,7 +38,9 @@ static struct wl_proxy *img_mock_marshal_flags(
     (void)opcode;
     (void)version;
     (void)flags;
-    if (interface == &g_img_mock_pool_iface || interface == &g_img_mock_buffer_iface) {
+    if (interface == &g_img_mock_pool_iface || interface == &g_img_mock_buffer_iface ||
+        interface == &g_img_mock_callback_iface)
+    {
         g_img_mock_next += 16U;
         return (struct wl_proxy *)g_img_mock_next;
     }
@@ -55,9 +58,10 @@ static int img_mock_add_listener(struct wl_proxy *p, void (**listener)(void), vo
     return 0;
 }
 
-/* Runs a redraw pass on a compositor that releases every committed buffer at once. */
+/* Runs a redraw pass on a compositor that shows every frame and releases its buffer at once. */
 static void redraw_and_release(LinuxSurfaceSlot *slot) {
     CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    if (slot->frame_cb) surface_frame_done(slot, slot->frame_cb, 0U);
     for (size_t i = 0; i < 2; ++i) {
         if (slot->buffers[i] && slot->buffers[i]->busy) buffer_release(slot->buffers[i], slot->buffers[i]->wl_buf);
     }
@@ -345,6 +349,7 @@ static void test_redraw_pass_presents_after_atlas_only_change(void) {
     g_wl.shm = (struct wl_shm *)0x1234U;
     g_wl_api.shm_pool_iface = &g_img_mock_pool_iface;
     g_wl_api.buffer_iface = &g_img_mock_buffer_iface;
+    g_wl_api.callback_iface = &g_img_mock_callback_iface;
     g_wl_api.proxy_get_version = img_mock_get_version;
     g_wl_api.proxy_marshal_flags = img_mock_marshal_flags;
     g_wl_api.proxy_destroy = img_mock_destroy;

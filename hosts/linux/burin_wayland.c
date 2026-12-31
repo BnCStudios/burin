@@ -237,7 +237,8 @@ static int ensure_wayland_api(void) {
         !g_wl_api.proxy_marshal_flags || !g_wl_api.proxy_add_listener ||
         !g_wl_api.proxy_destroy || !g_wl_api.proxy_get_version ||
         !g_wl_api.registry_iface || !g_wl_api.compositor_iface ||
-        !g_wl_api.shm_iface || !g_wl_api.shm_pool_iface || !g_wl_api.surface_iface)
+        !g_wl_api.shm_iface || !g_wl_api.shm_pool_iface || !g_wl_api.surface_iface ||
+        !g_wl_api.callback_iface)
     {
         dlclose(lib);
         memset(&g_wl_api, 0, sizeof(g_wl_api));
@@ -348,7 +349,11 @@ typedef struct {
     LinuxShmBuffer           *buffers[2];
     LinuxShmBuffer           *front;    /* Last committed entry of `buffers`, or NULL. */
     LinuxShmBuffer           *retired;
+    uint8_t                  *snapshot; /* Presented pixels, kept while on_frame repaints `front` itself. */
+    size_t                    snapshot_bytes;
     struct wl_callback       *frame_cb; /* Pending wl_surface.frame; no commit until it is done. */
+    uint64_t                  paint_id; /* Nonzero while this surface is being painted; unique per paint. */
+    int                       paint_void; /* Unmapped since that paint began, so it must not be committed. */
     BurinDesktopImageBinding  image_atlas;
     BurinDesktopScene         scene;
     pthread_t                 owner;
@@ -563,9 +568,10 @@ static void (*g_frame_listener[])(void) = {
     (void (*)(void))surface_frame_done,
 };
 
-/* Asks to be told when the frame about to be committed has been shown. */
-static void request_frame_callback(LinuxSurfaceSlot *slot) {
-    if (!g_wl_api.callback_iface || !g_wl_api.proxy_add_listener) return;
+/* Asks to be told when the frame about to be committed has been shown. Returns 0 on success; without the
+ * callback nothing would pace the surface, so the caller must not commit. */
+static int request_frame_callback(LinuxSurfaceSlot *slot) {
+    if (!g_wl_api.callback_iface || !g_wl_api.proxy_add_listener) return -1;
     slot->frame_cb = (struct wl_callback *)g_wl_api.proxy_marshal_flags(
         (struct wl_proxy *)slot->wl_surf,
         3U, /* WL_SURFACE_FRAME */
@@ -574,11 +580,12 @@ static void request_frame_callback(LinuxSurfaceSlot *slot) {
         0U,
         NULL
     );
-    if (slot->frame_cb &&
-        g_wl_api.proxy_add_listener((struct wl_proxy *)slot->frame_cb, g_frame_listener, slot) != 0)
-    {
+    if (!slot->frame_cb) return -1;
+    if (g_wl_api.proxy_add_listener((struct wl_proxy *)slot->frame_cb, g_frame_listener, slot) != 0) {
         cancel_frame_callback(slot);
+        return -1;
     }
+    return 0;
 }
 
 static void release_surface_wayland_resources(LinuxSurfaceSlot *slot) {
@@ -607,6 +614,10 @@ static void release_surface_wayland_resources(LinuxSurfaceSlot *slot) {
         slot->retired = next;
     }
     slot->front = NULL;
+    free(slot->snapshot);
+    slot->snapshot = NULL;
+    slot->snapshot_bytes = 0;
+    slot->paint_id = 0;
     slot->needs_check = 0;
     slot->check_due_ms = 0;
     slot->configured = 0;
@@ -1944,6 +1955,21 @@ static int render_slot_pixels(LinuxSurfaceSlot *slot, uint8_t *bgra) {
     return BURIN_LINUX_OK;
 }
 
+/* Copies the presented pixels aside before on_frame paints over them in `front`. NULL if out of memory. */
+static const uint8_t *snapshot_front(LinuxSurfaceSlot *slot) {
+    const LinuxShmBuffer *front = slot->front;
+    if (slot->snapshot_bytes != front->bytes) {
+        free(slot->snapshot);
+        slot->snapshot = (uint8_t *)malloc(front->bytes);
+        slot->snapshot_bytes = slot->snapshot ? front->bytes : 0;
+    }
+    if (slot->snapshot) memcpy(slot->snapshot, front->data, front->bytes);
+    return slot->snapshot;
+}
+
+/* Paints started so far; also the source of `paint_id`. */
+static uint64_t g_paint_count = 0;
+
 static int render_and_present_wayland_slot(LinuxSurfaceSlot *slot) {
     if (!slot || !slot->alive || !slot->wl_surf) return -1;
     if (!slot->visible) {
@@ -1964,13 +1990,15 @@ static int render_and_present_wayland_slot(LinuxSurfaceSlot *slot) {
         );
         cancel_frame_callback(slot); /* An unmapped surface gets no frame events. */
         slot->configured = 0;
+        slot->paint_void = 1;
         slot->needs_redraw = 0;
         slot->needs_check = 0;
         slot->check_due_ms = 0;
         return 0;
     }
-    /* Deferred frames keep their marks: the frame or release event wakes the loop, which retries. */
-    if (slot->frame_cb) return BURIN_LINUX_OK;
+    /* Deferred frames keep their marks: the frame or release event wakes the loop, which retries. One
+     * asked for by on_frame while it paints this surface is retried once that paint is done. */
+    if (slot->frame_cb || slot->paint_id) return BURIN_LINUX_OK;
     LinuxShmBuffer *back = NULL;
     AcquireBufferStatus acquired = acquire_slot_buffer(slot, &back);
     if (acquired == ACQUIRE_BUFFER_BUSY) return BURIN_LINUX_OK;
@@ -1984,24 +2012,37 @@ static int render_and_present_wayland_slot(LinuxSurfaceSlot *slot) {
     }
 
     LinuxShmBuffer *front = slot->front;
-    int comparable = g_callbacks.on_frame && front && front != back && front->bytes == back->bytes &&
-                     front->width == back->width;
-    int must_present = slot->needs_redraw || !comparable;
-    /* on_frame may paint only what changed, so it always starts from the last presented pixels. */
-    if (comparable && !slot->using_solid_fallback) memcpy(back->data, front->data, back->bytes);
-    slot->last_frame_ms = burin_monotonic_now_ms();
-    int rc = render_slot_pixels(slot, back->data);
-    if (rc != BURIN_LINUX_OK) return rc;
-    /* on_frame may destroy, hide or present this surface synchronously; verify the frame is still wanted. */
-    if (!slot->alive || !slot->wl_surf || !slot->visible ||
-        (slot->buffers[0] != back && slot->buffers[1] != back) || back->busy)
-    {
-        return BURIN_LINUX_OK;
+    /* The last presented pixels at this size. on_frame may paint only what changed, so it starts from them. */
+    const uint8_t *shown = NULL;
+    if (g_callbacks.on_frame && front && front->width == back->width && front->height == back->height) {
+        shown = front == back ? snapshot_front(slot) : front->data;
+        if (shown && front != back && !slot->using_solid_fallback) memcpy(back->data, shown, back->bytes);
     }
+    /* Consumed before painting, so that whatever on_frame invalidates stays marked for the next frame. */
+    int must_present = slot->needs_redraw || !shown;
     slot->needs_redraw = 0;
     slot->needs_check = 0;
+    slot->check_due_ms = 0;
+    slot->last_frame_ms = burin_monotonic_now_ms();
+    uint64_t paint_id = ++g_paint_count;
+    slot->paint_id = paint_id;
+    slot->paint_void = 0;
+    int rc = render_slot_pixels(slot, back->data);
+    /* on_frame destroyed this surface, and perhaps created another in the slot: `back` is gone. */
+    if (slot->paint_id != paint_id) return BURIN_LINUX_OK;
+    slot->paint_id = 0;
+    int wanted = rc == BURIN_LINUX_OK && slot->visible && !slot->paint_void;
     /* Nothing changed: committing would only earn another frame event and keep the loop spinning. */
-    if (!must_present && memcmp(back->data, front->data, back->bytes) == 0) return BURIN_LINUX_OK;
+    if (wanted && !must_present && memcmp(back->data, shown, back->bytes) == 0) return BURIN_LINUX_OK;
+    if (wanted && request_frame_callback(slot) != 0) {
+        rc = BURIN_LINUX_ERR_BACKEND;
+        wanted = 0;
+    }
+    if (!wanted) {
+        if (front == back && shown) memcpy(back->data, shown, back->bytes);
+        if (rc != BURIN_LINUX_OK) slot->needs_redraw = 1;
+        return rc;
+    }
 
     g_wl_api.proxy_marshal_flags(
         (struct wl_proxy *)slot->wl_surf,
@@ -2019,7 +2060,6 @@ static int render_and_present_wayland_slot(LinuxSurfaceSlot *slot) {
         0U,
         0, 0, (int32_t)back->width, (int32_t)back->height
     );
-    request_frame_callback(slot);
     g_wl_api.proxy_marshal_flags(
         (struct wl_proxy *)slot->wl_surf,
         6U, /* WL_SURFACE_COMMIT */
@@ -2032,11 +2072,12 @@ static int render_and_present_wayland_slot(LinuxSurfaceSlot *slot) {
     return BURIN_LINUX_OK;
 }
 
-/* Runs after each dispatch when on_frame owns the pixels. The host cannot tell whether the embedder has
- * something new, since an embedder may also wake the loop through its own display_dispatch hook, so it
- * asks on_frame. Pointer motion can arrive far faster than frames, so on its account the question is
- * put at most once per BURIN_LINUX_MOTION_CHECK_MS. It is postponed rather than dropped, because a
- * wake may have shared the dispatch with the motion. */
+/* Runs after each wake that may have brought news when on_frame owns the pixels. The host cannot tell
+ * whether the embedder has something new, since an embedder may also wake the loop through its own
+ * display_dispatch hook, so it asks on_frame. Pointer motion can arrive far faster than frames, so on its
+ * account the question is put at most once per BURIN_LINUX_MOTION_CHECK_MS. It is postponed rather than
+ * dropped, because a wake may have shared the dispatch with the motion. A wake that only ends such a wait
+ * must not come here: the redraw pass runs the checks that are due, and the others keep waiting. */
 static void schedule_frame_checks(uint64_t now_ms) {
     int moved = g_wl.pointer_moved;
     g_wl.pointer_moved = 0;
@@ -2061,20 +2102,27 @@ static int postponed_check_wait_ms(uint64_t now_ms) {
     return wait_ms;
 }
 
+/* on_frame may invalidate any surface, including ones this pass is done with, and no event need follow, so
+ * passes repeat until one paints nothing. That ends: a redraw commits, which defers the surface's next
+ * frame until the compositor answers. */
 static int redraw_dirty_wayland_surfaces(void) {
-    for (size_t i = 0; i < BURIN_DESKTOP_MAX_SURFACES; ++i) {
-        LinuxSurfaceSlot *slot = &g_surfaces[i];
-        if (slot->alive && !g_callbacks.on_frame && burin_desktop_image_stale(&slot->image_atlas)) {
-            slot->needs_redraw = 1;
+    uint64_t paints_before;
+    do {
+        paints_before = g_paint_count;
+        for (size_t i = 0; i < BURIN_DESKTOP_MAX_SURFACES; ++i) {
+            LinuxSurfaceSlot *slot = &g_surfaces[i];
+            if (slot->alive && !g_callbacks.on_frame && burin_desktop_image_stale(&slot->image_atlas)) {
+                slot->needs_redraw = 1;
+            }
+            if (!slot->alive || !slot->wl_surf || !slot->configured) continue;
+            if (slot->check_due_ms && burin_monotonic_now_ms() >= slot->check_due_ms) slot->check_due_ms = 0;
+            if (slot->needs_redraw || (slot->needs_check && !slot->check_due_ms)) {
+                slot->check_due_ms = 0;
+                int rc = render_and_present_wayland_slot(slot);
+                if (rc != BURIN_LINUX_OK) return rc;
+            }
         }
-        if (!slot->alive || !slot->wl_surf || !slot->configured) continue;
-        if (slot->check_due_ms && burin_monotonic_now_ms() >= slot->check_due_ms) slot->check_due_ms = 0;
-        if (slot->needs_redraw || (slot->needs_check && !slot->check_due_ms)) {
-            slot->check_due_ms = 0;
-            int rc = render_and_present_wayland_slot(slot);
-            if (rc != BURIN_LINUX_OK) return rc;
-        }
-    }
+    } while (g_paint_count != paints_before);
     return BURIN_LINUX_OK;
 }
 
@@ -2576,11 +2624,14 @@ int burin_linux_host_run(
             int check_wait_ms = postponed_check_wait_ms(burin_monotonic_now_ms());
             int need_tray_poll = burin_linux_status_item_needs_poll();
             int need_clip_poll = g_wl.clip_read.active && g_wl.clip_read.fd >= 0;
+            int has_events = 1;
             if ((need_tray_poll || need_clip_poll) &&
                 g_wl_api.display_get_fd && g_wl_api.display_dispatch_pending)
             {
+                int tray_events = 0;
                 if (need_tray_poll) {
                     int pr1 = burin_linux_status_item_poll(0);
+                    tray_events = pr1 != 0;
                     BurinLinuxTrayBackend cur_tray_backend = burin_linux_status_item_backend();
                     if (pr1 == BURIN_LINUX_ERR_BACKEND ||
                         (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
@@ -2625,13 +2676,17 @@ int burin_linux_host_run(
                     loop_rc = BURIN_LINUX_ERR_BACKEND;
                     break;
                 } else {
-                    if (g_wl_api.display_dispatch_pending(g_wl.display) < 0) {
+                    int dispatched = g_wl_api.display_dispatch_pending(g_wl.display);
+                    if (dispatched < 0) {
                         loop_rc = BURIN_LINUX_ERR_BACKEND;
                         break;
                     }
+                    /* The regular poll tick still asks on_frame; a wait cut short for a motion check does not. */
+                    has_events = prc > 0 || dispatched > 0 || check_wait_ms < 0;
                 }
                 if (need_tray_poll) {
                     int pr2 = burin_linux_status_item_poll(0);
+                    tray_events |= pr2 != 0;
                     BurinLinuxTrayBackend cur_tray_backend = burin_linux_status_item_backend();
                     if (pr2 == BURIN_LINUX_ERR_BACKEND ||
                         (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
@@ -2640,8 +2695,8 @@ int burin_linux_host_run(
                     }
                     prev_tray_backend = cur_tray_backend;
                 }
+                has_events |= tray_events;
             } else {
-                int has_events = 1;
                 if (check_wait_ms >= 0) {
                     if (g_wl_api.display_flush) (void)g_wl_api.display_flush(g_wl.display);
                     struct pollfd pfd;
@@ -2663,7 +2718,7 @@ int burin_linux_host_run(
                     (void)clipboard_read_step(burin_monotonic_now_ms());
                 }
             }
-            if (g_callbacks.on_frame) {
+            if (g_callbacks.on_frame && has_events) {
                 schedule_frame_checks(burin_monotonic_now_ms());
             }
             loop_rc = redraw_dirty_wayland_surfaces();

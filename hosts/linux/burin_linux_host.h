@@ -35,7 +35,9 @@ typedef enum BurinLinuxTrayBackend {
  * except when answering a configure. on_input is called at once for every event. Pointer motion alone
  * does not repaint a surface drawn from instances; the setters below do. With on_frame, the host calls it
  * after dispatched events, with out_bgra holding the pixels last presented at that size (or the solid
- * fallback fill), and commits only if the pixels changed or the surface was marked for redraw. */
+ * fallback fill), and commits only if the pixels changed or the surface was marked for redraw. A redraw
+ * asked for inside on_frame, by showing the surface or changing its backdrop, is a further frame painted
+ * after on_frame returns. Hiding the surface there discards the frame being painted. */
 int burin_linux_host_run(
     const BurinDesktopSurfaceConfig *cfg,
     const BurinDesktopHostCallbacks *cb

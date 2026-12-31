@@ -109,6 +109,8 @@ static struct wl_interface g_mock_buffer_iface;
 static struct wl_interface g_mock_callback_iface;
 static int g_mock_pool_fail = 0;
 static int g_mock_buf_fail = 0;
+static int g_mock_callback_fail = 0;
+static int g_mock_listener_fail = 0;
 static int g_mock_pool_destroys = 0;
 static int g_mock_buf_destroys = 0;
 static int g_mock_commits = 0;
@@ -143,6 +145,7 @@ static struct wl_proxy *mock_proxy_marshal_flags(
     }
     if (interface == &g_mock_callback_iface) {
         CHECK(proxy == (struct wl_proxy *)MOCK_SURFACE && opcode == 3U);
+        if (g_mock_callback_fail) return NULL;
         g_mock_frame_requests += 1;
         g_mock_next_ptr += 16U;
         return (struct wl_proxy *)g_mock_next_ptr;
@@ -171,7 +174,7 @@ static int mock_proxy_add_listener(struct wl_proxy *p, void (**listener)(void), 
     (void)p;
     (void)listener;
     (void)data;
-    return 0;
+    return g_mock_listener_fail ? -1 : 0;
 }
 
 static int mock_display_get_fd(struct wl_display *d) {
@@ -195,6 +198,8 @@ static void install_mock_wayland(void) {
     g_wl_api.display_get_fd = mock_display_get_fd;
     g_mock_pool_fail = 0;
     g_mock_buf_fail = 0;
+    g_mock_callback_fail = 0;
+    g_mock_listener_fail = 0;
     g_mock_commits = 0;
     g_mock_frame_requests = 0;
     g_mock_attached = NULL;
@@ -595,6 +600,319 @@ static void test_on_frame_starts_from_last_presented_pixels(void) {
     close_mock_surface();
 }
 
+/* Runs `g_in_paint` once, from inside on_frame, then paints as an embedder that notices nothing would. */
+static void (*g_in_paint)(void) = NULL;
+
+static LinuxShmBuffer *buffer_of(const LinuxSurfaceSlot *slot, const uint8_t *pixels) {
+    for (size_t i = 0; i < 2; ++i) {
+        if (slot->buffers[i] && slot->buffers[i]->data == pixels) return slot->buffers[i];
+    }
+    return NULL;
+}
+
+static void paint_reentrant(
+    void *user, uint32_t surface_id, uint8_t *out, uint32_t w, uint32_t h, float scale, int focused, int low_power
+) {
+    void (*hook)(void) = g_in_paint;
+    g_in_paint = NULL;
+    if (hook) hook();
+    LinuxShmBuffer *buf = buffer_of(find_surface(surface_id), out);
+    CHECK(buf != NULL && buf->busy == 0);
+    paint_shade(user, surface_id, out, w, h, scale, focused, low_power);
+}
+
+static void show_in_paint(void) {
+    int commits = g_mock_commits;
+    int paints = g_paint_calls;
+    CHECK(burin_linux_show_surface_window(1U, 1) == BURIN_LINUX_OK);
+    CHECK(g_mock_commits == commits && g_paint_calls == paints);
+}
+
+static void test_show_inside_on_frame_waits_for_the_paint(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    g_callbacks.on_frame = paint_reentrant;
+    g_in_paint = show_in_paint;
+    present_shade(slot, 1U);
+    CHECK(g_paint_calls == 1 && g_mock_commits == 1 && slot->front->data[0] == 1U);
+
+    /* The frame asked for meanwhile follows once the compositor is ready for it. */
+    CHECK(slot->needs_redraw == 1);
+    surface_frame_done(slot, slot->frame_cb, 0U);
+    g_shade = 2U;
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_paint_calls == 2 && g_mock_commits == 2 && slot->front->data[0] == 2U && slot->needs_redraw == 0);
+
+    /* Asked for by a check that then changes nothing, it cannot wait for a frame event: none is due. */
+    surface_frame_done(slot, slot->frame_cb, 0U);
+    for (size_t i = 0; i < 2; ++i) slot->buffers[i]->busy = 0;
+    g_in_paint = show_in_paint;
+    schedule_frame_checks(0ULL);
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_paint_calls == 4 && g_mock_commits == 3 && slot->needs_redraw == 0);
+    close_mock_surface();
+}
+
+static void remap_in_paint(void) {
+    CHECK(burin_linux_show_surface_window(1U, 0) == BURIN_LINUX_OK);
+    CHECK(burin_linux_show_surface_window(1U, 1) == BURIN_LINUX_OK);
+}
+
+static void hide_in_paint(void) {
+    CHECK(burin_linux_show_surface_window(1U, 0) == BURIN_LINUX_OK);
+}
+
+static void test_remap_inside_on_frame_waits_for_configure(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    present_shade(slot, 1U);
+    g_callbacks.on_frame = paint_reentrant;
+    g_in_paint = remap_in_paint;
+    present_shade(slot, 2U);
+
+    /* Sent: the unmap and the bufferless commit that asks for a configure. Not sent: the outer frame. */
+    CHECK(g_paint_calls == 2 && g_mock_commits == 3 && g_mock_attached == NULL);
+    CHECK(slot->configured == 0 && slot->frame_cb == NULL && slot->needs_redraw == 1);
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_paint_calls == 2 && g_mock_commits == 3);
+    xdg_surface_configure(slot, (struct xdg_surface *)0x2100U, 1U);
+    CHECK(g_paint_calls == 3 && g_mock_commits == 4 && g_mock_attached == slot->front->wl_buf);
+
+    /* A discarded paint made in the front buffer itself does not pass for presented pixels. */
+    surface_frame_done(slot, slot->frame_cb, 0U);
+    g_mock_buf_fail = 1;
+    LinuxShmBuffer *front = slot->front;
+    size_t peer = slot->buffers[0] == front ? 1U : 0U;
+    slot->buffers[peer]->busy = 1;
+    buffer_release(front, front->wl_buf);
+    g_in_paint = hide_in_paint;
+    present_shade(slot, 9U);
+    CHECK(g_paint_calls == 4 && g_mock_commits == 5 && g_mock_attached == NULL);
+    CHECK(slot->front == front && front->busy == 0 && front->data[0] == 2U && slot->needs_redraw == 0);
+    close_mock_surface();
+}
+
+static void recreate_in_paint(void) {
+    BurinDesktopSurfaceConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 16U;
+    cfg.height = 8U;
+    CHECK(burin_linux_destroy_surface_window(1U) == BURIN_LINUX_OK);
+    CHECK(burin_linux_create_surface_window(1U, &cfg) == BURIN_LINUX_OK);
+    find_surface(1U)->wl_surf = MOCK_SURFACE;
+}
+
+static void paint_nothing(
+    void *user, uint32_t surface_id, uint8_t *out, uint32_t w, uint32_t h, float scale, int focused, int low_power
+) {
+    (void)user; (void)surface_id; (void)out; (void)w; (void)h; (void)scale; (void)focused; (void)low_power;
+    void (*hook)(void) = g_in_paint;
+    g_in_paint = NULL;
+    if (hook) hook();
+}
+
+static void test_recreate_inside_on_frame_leaves_the_new_surface_alone(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    g_callbacks.on_frame = paint_nothing;
+    g_in_paint = recreate_in_paint;
+    present_shade(slot, 1U);
+    CHECK(find_surface(1U) == slot && slot->configured == 0 && slot->needs_redraw == 1);
+    CHECK(g_mock_commits == 0 && slot->front == NULL && slot->paint_id == 0);
+    close_mock_surface();
+}
+
+static void tint_in_paint(void) {
+    burin_linux_apply_backdrop(1U, BURIN_MATERIAL_SOLID_SURFACE, 0, 0xFF332211U, 0);
+}
+
+static void test_invalidation_inside_on_frame_is_kept(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    g_callbacks.on_frame = paint_nothing;
+    burin_linux_apply_backdrop(1U, BURIN_MATERIAL_SOLID_SURFACE, 0, 0xFF665544U, 0);
+    present_shade(slot, 0U);
+    CHECK(slot->front->data[0] == 0x66U && g_mock_commits == 1);
+    surface_frame_done(slot, slot->frame_cb, 0U);
+
+    /* The new tint misses this check's fill, whose pixels are unchanged, so no event would follow. */
+    g_in_paint = tint_in_paint;
+    schedule_frame_checks(0ULL);
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(g_mock_commits == 2 && slot->front->data[0] == 0x33U && slot->needs_redraw == 0);
+    close_mock_surface();
+}
+
+static void test_unchanged_front_is_not_committed_again(void) {
+    LinuxSurfaceSlot *slot = open_mock_surface();
+    present_shade(slot, 1U);
+    LinuxShmBuffer *peer = slot->front;
+    present_shade(slot, 2U);
+    LinuxShmBuffer *front = slot->front;
+    surface_frame_done(slot, slot->frame_cb, 0U);
+
+    /* The front comes back first, leaving it as the only buffer to paint in. */
+    buffer_release(front, front->wl_buf);
+    for (int i = 0; i < 10; ++i) {
+        schedule_frame_checks(0ULL);
+        CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    }
+    CHECK(g_paint_calls == 12 && g_mock_commits == 2 && slot->frame_cb == NULL && peer->busy == 1);
+
+    /* A change is still seen, and so is the one after it. */
+    for (uint8_t shade = 3U; shade < 5U; ++shade) {
+        g_shade = shade;
+        schedule_frame_checks(0ULL);
+        CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+        CHECK(g_mock_commits == shade && slot->front == front && front->data[0] == shade && peer->data[0] == 1U);
+        surface_frame_done(slot, slot->frame_cb, 0U);
+        buffer_release(front, front->wl_buf);
+    }
+    close_mock_surface();
+
+    /* The same with no second buffer to be had. */
+    slot = open_mock_surface();
+    present_shade(slot, 1U);
+    g_mock_buf_fail = 1;
+    for (int i = 0; i < 10; ++i) {
+        if (slot->frame_cb) surface_frame_done(slot, slot->frame_cb, 0U);
+        if (slot->front->busy) buffer_release(slot->front, slot->front->wl_buf);
+        schedule_frame_checks(0ULL);
+        CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    }
+    CHECK(g_paint_calls == 11 && g_mock_commits == 1);
+    close_mock_surface();
+}
+
+static void test_no_commit_without_frame_callback(void) {
+    for (int failure = 0; failure < 3; ++failure) {
+        LinuxSurfaceSlot *slot = open_mock_surface();
+        present_shade(slot, 1U);
+        surface_frame_done(slot, slot->frame_cb, 0U);
+        if (failure == 0) g_wl_api.callback_iface = NULL;
+        if (failure == 1) g_mock_callback_fail = 1;
+        g_shade = 2U;
+        schedule_frame_checks(0ULL);
+        /* The peer is allocated first, so only the callback's listener fails. */
+        size_t peer = slot->buffers[0] ? 1U : 0U;
+        slot->buffers[peer] = create_shm_buffer(slot->width, slot->height);
+        CHECK(slot->buffers[peer] != NULL && slot->buffers[peer] != slot->front);
+        if (failure == 2) g_mock_listener_fail = 1;
+        CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_ERR_BACKEND);
+        CHECK(g_mock_commits == 1 && slot->frame_cb == NULL && slot->needs_redraw == 1);
+        g_mock_listener_fail = 0;
+        close_mock_surface();
+    }
+}
+
+/* Drives burin_linux_host_run itself with two surfaces: pointer motion postpones a check of each, the
+ * first due long before the second. */
+#define LOOP_COMPOSITOR ((struct wl_proxy *)0x5000U)
+static struct wl_interface g_loop_iface = { .name = "mock" };
+static int g_loop_pipe[2];
+static int g_loop_roundtrips = 0;
+static int g_loop_dispatches = 0;
+static int g_loop_paints[3];
+static uint64_t g_loop_first_due_ms = 0;
+
+static struct wl_proxy *loop_marshal_flags(
+    struct wl_proxy *proxy, uint32_t opcode, const struct wl_interface *interface, uint32_t version, uint32_t flags, ...
+) {
+    (void)proxy; (void)opcode; (void)version; (void)flags;
+    if (!interface) return NULL;
+    g_mock_next_ptr += 16U;
+    return (struct wl_proxy *)g_mock_next_ptr;
+}
+
+static struct wl_display *loop_connect(const char *name) {
+    (void)name;
+    return (struct wl_display *)0x1200U;
+}
+
+static void loop_disconnect(struct wl_display *d) {
+    (void)d;
+}
+
+static int loop_roundtrip(struct wl_display *d) {
+    (void)d;
+    if (g_loop_roundtrips++ == 0) {
+        g_wl.compositor = (struct wl_compositor *)LOOP_COMPOSITOR;
+        g_wl.shm = (struct wl_shm *)0x5010U;
+        g_wl.xdg_wm_base = (struct xdg_wm_base *)0x5020U;
+        return 0;
+    }
+    for (uint32_t id = 1U; id <= 2U; ++id) {
+        LinuxSurfaceSlot *slot = find_surface(id);
+        xdg_surface_configure(slot, slot->xdg_surf, id);
+        surface_frame_done(slot, slot->frame_cb, 0U);
+    }
+    return 0;
+}
+
+static int loop_get_fd(struct wl_display *d) {
+    (void)d;
+    return g_loop_pipe[0];
+}
+
+static int loop_dispatch(struct wl_display *d) {
+    (void)d;
+    if (g_loop_dispatches++ == 0) {
+        uint64_t now_ms = burin_monotonic_now_ms();
+        g_loop_first_due_ms = now_ms + 20ULL;
+        find_surface(1U)->last_frame_ms = g_loop_first_due_ms - BURIN_LINUX_MOTION_CHECK_MS;
+        find_surface(2U)->last_frame_ms = now_ms + 60000ULL;
+        memset(g_loop_paints, 0, sizeof(g_loop_paints));
+        g_wl.pointer_moved = 1;
+        return 1;
+    }
+    /* The first surface's check wrote the byte that led here. */
+    CHECK(g_loop_paints[1] == 1 && g_loop_paints[2] == 0);
+    CHECK(find_surface(2U)->needs_check == 1 && find_surface(2U)->check_due_ms > burin_monotonic_now_ms());
+    g_wl.running = 0;
+    return 1;
+}
+
+static void loop_paint(
+    void *user, uint32_t surface_id, uint8_t *out, uint32_t w, uint32_t h, float scale, int focused, int low_power
+) {
+    (void)user; (void)out; (void)w; (void)h; (void)scale; (void)focused; (void)low_power;
+    g_loop_paints[surface_id] += 1;
+    if (g_loop_dispatches == 1 && surface_id == 1U && g_loop_paints[1] == 1) {
+        CHECK(burin_monotonic_now_ms() >= g_loop_first_due_ms);
+        CHECK(write(g_loop_pipe[1], "x", 1) == 1);
+    }
+}
+
+static void test_timer_wake_runs_only_due_checks(void) {
+    install_mock_wayland();
+    memset(&g_wl, 0, sizeof(g_wl));
+    CHECK(pipe(g_loop_pipe) == 0);
+    g_wl_api.loaded = 1;
+    g_wl_api.lib = &g_loop_iface;
+    g_wl_api.registry_iface = g_wl_api.surface_iface = &g_loop_iface;
+    g_wl_api.display_connect = loop_connect;
+    g_wl_api.display_disconnect = loop_disconnect;
+    g_wl_api.display_roundtrip = loop_roundtrip;
+    g_wl_api.display_dispatch = loop_dispatch;
+    g_wl_api.display_get_fd = loop_get_fd;
+    g_wl_api.proxy_marshal_flags = loop_marshal_flags;
+
+    BurinDesktopSurfaceConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 16U;
+    cfg.height = 8U;
+    cfg.backdrop_material = BURIN_MATERIAL_LINUX_XDG_BLUR;
+    CHECK(burin_linux_create_surface_window(1U, &cfg) == BURIN_LINUX_OK);
+    CHECK(burin_linux_create_surface_window(2U, &cfg) == BURIN_LINUX_OK);
+    BurinDesktopHostCallbacks cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.on_frame = loop_paint;
+    CHECK(burin_linux_host_run(&cfg, &cb) == BURIN_LINUX_OK);
+    CHECK(g_loop_dispatches == 2);
+
+    CHECK(burin_linux_destroy_surface_window(1U) == BURIN_LINUX_OK);
+    CHECK(burin_linux_destroy_surface_window(2U) == BURIN_LINUX_OK);
+    close(g_loop_pipe[0]);
+    close(g_loop_pipe[1]);
+    memset(&g_wl_api, 0, sizeof(g_wl_api));
+}
+
 static void test_image_atlas_setter_rejects_without_side_effects(void) {
     memset(&g_wl, 0, sizeof(g_wl));
     BurinDesktopSurfaceConfig cfg;
@@ -683,6 +1001,13 @@ int main(void) {
     test_frame_callback_coalesces_presents();
     test_pointer_motion_presents_only_changes();
     test_on_frame_starts_from_last_presented_pixels();
+    test_show_inside_on_frame_waits_for_the_paint();
+    test_remap_inside_on_frame_waits_for_configure();
+    test_recreate_inside_on_frame_leaves_the_new_surface_alone();
+    test_invalidation_inside_on_frame_is_kept();
+    test_unchanged_front_is_not_committed_again();
+    test_no_commit_without_frame_callback();
+    test_timer_wake_runs_only_due_checks();
     test_image_atlas_setter_rejects_without_side_effects();
     test_low_power_mode_updates_open_surfaces();
     printf("burin-linux-wayland-test: PASS (nonblocking clipboard + hardened shm allocation + double buffering + frame pacing + image atlas binding + low-power mode)\n");
