@@ -1177,7 +1177,7 @@ pub fn build(b: *std.Build) void {
     });
     const test_linux_wayland_step = b.step(
         "test-linux-wayland",
-        "Run Linux Wayland nonblocking clipboard and hardened shm allocation contract tests",
+        "Run Linux Wayland clipboard, shm allocation, double-buffering and frame pacing contract tests",
     );
     const run_linux_wayland_test: ?*std.Build.Step.Run = if (can_run_linux_tray) blk: {
         const run_w = b.addRunArtifact(linux_wayland_test_exe);

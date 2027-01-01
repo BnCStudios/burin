@@ -28,7 +28,16 @@ typedef enum BurinLinuxTrayBackend {
  * Connects to the active Wayland compositor (`wl_display_connect`), binds `wl_compositor`,
  * `wl_shm`, `xdg_wm_base`, `wl_seat` (`wl_pointer` + `wl_keyboard`), and `wl_data_device_manager`,
  * creates `wl_surface` + `xdg_toplevel` surfaces, and dispatches events.
- * Falls back to a deterministic single-frame verification pass only when no Wayland compositor is available. */
+ * Falls back to a deterministic single-frame verification pass only when no Wayland compositor is available.
+ *
+ * Frames: each surface alternates between two wl_shm buffers and never writes to one the compositor has
+ * not released. Commits are paced by wl_surface.frame, so there is at most one per compositor frame
+ * except when answering a configure. on_input is called at once for every event. Pointer motion alone
+ * does not repaint a surface drawn from instances; the setters below do. With on_frame, the host calls it
+ * after dispatched events, with out_bgra holding the pixels last presented at that size (or the solid
+ * fallback fill), and commits only if the pixels changed or the surface was marked for redraw. A redraw
+ * asked for inside on_frame, by showing the surface or changing its backdrop, is a further frame painted
+ * after on_frame returns. Hiding the surface there discards the frame being painted. */
 int burin_linux_host_run(
     const BurinDesktopSurfaceConfig *cfg,
     const BurinDesktopHostCallbacks *cb

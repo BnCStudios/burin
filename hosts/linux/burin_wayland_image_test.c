@@ -18,6 +18,7 @@
 
 static struct wl_interface g_img_mock_pool_iface;
 static struct wl_interface g_img_mock_buffer_iface;
+static struct wl_interface g_img_mock_callback_iface;
 static uintptr_t g_img_mock_next = 0x20000U;
 
 static uint32_t img_mock_get_version(struct wl_proxy *p) {
@@ -37,7 +38,9 @@ static struct wl_proxy *img_mock_marshal_flags(
     (void)opcode;
     (void)version;
     (void)flags;
-    if (interface == &g_img_mock_pool_iface || interface == &g_img_mock_buffer_iface) {
+    if (interface == &g_img_mock_pool_iface || interface == &g_img_mock_buffer_iface ||
+        interface == &g_img_mock_callback_iface)
+    {
         g_img_mock_next += 16U;
         return (struct wl_proxy *)g_img_mock_next;
     }
@@ -46,6 +49,22 @@ static struct wl_proxy *img_mock_marshal_flags(
 
 static void img_mock_destroy(struct wl_proxy *p) {
     (void)p;
+}
+
+static int img_mock_add_listener(struct wl_proxy *p, void (**listener)(void), void *data) {
+    (void)p;
+    (void)listener;
+    (void)data;
+    return 0;
+}
+
+/* Runs a redraw pass on a compositor that shows every frame and releases its buffer at once. */
+static void redraw_and_release(LinuxSurfaceSlot *slot) {
+    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    if (slot->frame_cb) surface_frame_done(slot, slot->frame_cb, 0U);
+    for (size_t i = 0; i < 2; ++i) {
+        if (slot->buffers[i] && slot->buffers[i]->busy) buffer_release(slot->buffers[i], slot->buffers[i]->wl_buf);
+    }
 }
 
 static void fill_image(uint8_t px[IMG * IMG * 4U], uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -330,9 +349,11 @@ static void test_redraw_pass_presents_after_atlas_only_change(void) {
     g_wl.shm = (struct wl_shm *)0x1234U;
     g_wl_api.shm_pool_iface = &g_img_mock_pool_iface;
     g_wl_api.buffer_iface = &g_img_mock_buffer_iface;
+    g_wl_api.callback_iface = &g_img_mock_callback_iface;
     g_wl_api.proxy_get_version = img_mock_get_version;
     g_wl_api.proxy_marshal_flags = img_mock_marshal_flags;
     g_wl_api.proxy_destroy = img_mock_destroy;
+    g_wl_api.proxy_add_listener = img_mock_add_listener;
 
     LinuxSurfaceSlot *slot = make_surface(8U, 24U, 12U);
     slot->wl_surf = (struct wl_surface *)0x3000U;
@@ -344,14 +365,14 @@ static void test_redraw_pass_presents_after_atlas_only_change(void) {
     fill_image(px, 90U, 80U, 70U, 255U);
     BurinInstance image = image_instance(upload(d, px));
     CHECK(burin_linux_set_surface_image_atlas(8U, d) == BURIN_LINUX_OK);
-    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
-    CHECK(slot->shm_data != NULL && slot->buf_w == 24U && slot->buf_h == 12U);
+    redraw_and_release(slot);
+    CHECK(slot->front != NULL && slot->front->width == 24U && slot->front->height == 12U);
     CHECK(slot->needs_redraw == 0);
     CHECK(!burin_desktop_image_stale(&slot->image_atlas));
 
     /* The kernel draw list has no image instances, so the bound frame matches the legacy frame. */
     uint8_t *legacy = legacy_draw(24U, 12U, slot->scale_factor);
-    CHECK(frames_equal(slot->shm_data, legacy, 24U, 12U));
+    CHECK(frames_equal(slot->front->data, legacy, 24U, 12U));
 
     image.flags = BURIN_INSTANCE_FLAG_IMAGE_TAPS;
     image.shadow_rgba[0] = image.shadow_rgba[1] = 0.125f;
@@ -373,33 +394,33 @@ static void test_redraw_pass_presents_after_atlas_only_change(void) {
     CHECK(pthread_create(&worker, NULL, try_clear_from_worker, NULL) == 0);
     CHECK(pthread_join(worker, NULL) == 0);
     CHECK(slot->needs_redraw);
-    CHECK(redraw_dirty_wayland_surfaces() == 0);
-    CHECK(pixel_is(slot->shm_data, 24, 1, 1, 70, 80, 90, 255));
-    CHECK(pixel_is(slot->shm_data, 24, 8, 5, 0, 255, 0, 255));
+    redraw_and_release(slot);
+    CHECK(pixel_is(slot->front->data, 24, 1, 1, 70, 80, 90, 255));
+    CHECK(pixel_is(slot->front->data, 24, 8, 5, 0, 255, 0, 255));
 
-    /* An image-only change re-presents the retained shm frame on the next redraw pass. */
-    memset(slot->shm_data, 0xCD, slot->shm_bytes);
+    /* An image-only change presents a new shm frame on the next redraw pass. */
+    memset(slot->front->data, 0xCD, slot->front->bytes);
     fill_image(px, 91U, 80U, 70U, 255U);
     burin_image_atlas_reset(d);
     (void)upload(d, px);
     CHECK(burin_desktop_image_stale(&slot->image_atlas));
-    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    redraw_and_release(slot);
     CHECK(slot->needs_redraw == 0);
     CHECK(!burin_desktop_image_stale(&slot->image_atlas));
-    CHECK(pixel_is(slot->shm_data, 24, 1, 1, 70, 80, 91, 255));
+    CHECK(pixel_is(slot->front->data, 24, 1, 1, 70, 80, 91, 255));
 
     /* Unchanged atlas: nothing is redrawn. */
-    memset(slot->shm_data, 0xCD, slot->shm_bytes);
-    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
-    CHECK(slot->shm_data[0] == 0xCDU);
+    memset(slot->front->data, 0xCD, slot->front->bytes);
+    redraw_and_release(slot);
+    CHECK(slot->front->data[0] == 0xCDU);
 
     CHECK(burin_linux_set_surface_image_atlas(8U, NULL) == BURIN_LINUX_OK);
     burin_image_atlas_destroy(d);
-    CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
-    CHECK(pixel_is(slot->shm_data, 24, 1, 1, 0, 255, 0, 255));
+    redraw_and_release(slot);
+    CHECK(pixel_is(slot->front->data, 24, 1, 1, 0, 255, 0, 255));
     CHECK(burin_linux_set_surface_instances(8, NULL, 0) == 0);
-    CHECK(redraw_dirty_wayland_surfaces() == 0);
-    CHECK(frames_equal(slot->shm_data, legacy, 24U, 12U));
+    redraw_and_release(slot);
+    CHECK(frames_equal(slot->front->data, legacy, 24U, 12U));
     free(legacy);
 
     CHECK(burin_linux_destroy_surface_window(8U) == BURIN_LINUX_OK);
