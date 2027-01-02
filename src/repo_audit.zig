@@ -209,6 +209,12 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test";
         }
+        if (std.mem.eql(u8, name, "img_ops.zig") or
+            std.mem.eql(u8, name, "img_cli.zig") or
+            std.mem.eql(u8, name, "img_tests.zig"))
+        {
+            return "zig build test-cli";
+        }
         if (std.mem.eql(u8, name, "repo_audit.zig") or std.mem.eql(u8, name, "repo_allow.zig")) {
             return "zig build audit-boundaries";
         }
@@ -386,6 +392,8 @@ fn isOsBoundaryFile(rel_path: []const u8) bool {
     if (std.mem.eql(u8, rel_path, "src/replacement_native_engine.zig")) return true;
     return std.mem.eql(u8, rel_path, "src/etch_server.zig") or
         std.mem.eql(u8, rel_path, "src/main.zig") or
+        std.mem.eql(u8, rel_path, "src/img_cli.zig") or
+        std.mem.eql(u8, rel_path, "src/img_tests.zig") or
         std.mem.eql(u8, rel_path, "src/bench.zig") or
         std.mem.eql(u8, rel_path, "src/repo_audit.zig");
 }

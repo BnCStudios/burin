@@ -105,6 +105,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    const cli = b.addExecutable(.{
+        .name = "burin",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/img_cli.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const install_cli = b.addInstallArtifact(cli, .{});
+    b.getInstallStep().dependOn(&install_cli.step);
+    b.step("cli", "Install the burin command-line tools").dependOn(&install_cli.step);
+
     const showcase = b.addExecutable(.{
         .name = "burin-showcase",
         .root_module = b.createModule(.{
@@ -1033,6 +1045,17 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
+    const cli_paths = b.addOptions();
+    cli_paths.addOptionPath("exe", cli.getEmittedBin());
+    const cli_test_module = b.createModule(.{
+        .root_source_file = b.path("src/img_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_test_module.addOptions("cli_paths", cli_paths);
+    const cli_tests = b.addRunArtifact(b.addTest(.{ .root_module = cli_test_module }));
+    test_step.dependOn(&cli_tests.step);
+    b.step("test-cli", "Test the image commands").dependOn(&cli_tests.step);
     test_step.dependOn(&run_mod_tests.step);
     const font_stack_step = addFontStackTests(b, target);
     test_step.dependOn(font_stack_step);
@@ -1795,6 +1818,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(mesh_steps.shaders);
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
+    audit_step.dependOn(&cli_tests.step);
     audit_step.dependOn(&run_wasm_tests.step);
     audit_step.dependOn(&run_bench_web_tests.step);
     audit_step.dependOn(&install_html_preview.step);
