@@ -6,6 +6,7 @@ const atlas_mod = @import("atlas.zig");
 const image_atlas_mod = @import("image_atlas.zig");
 const spatial_grid = @import("spatial_grid.zig");
 const damage_mod = @import("damage.zig");
+const viewport = @import("viewport.zig");
 
 /// Caller-owned RGBA8 framebuffer. Zero allocations during rasterization.
 pub const MAX_FB_DIM: u32 = 8192;
@@ -1390,6 +1391,145 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
                     }
                 }
             }
+        }
+    }
+}
+
+/// One axis of the map from destination pixels to surface texels.
+const SurfaceAxis = struct {
+    dst_lo: f32,
+    src_lo: f32,
+    step: f32,
+    min: f32,
+    max: f32,
+    last: usize,
+
+    const Taps = struct { lo: usize, hi: usize, weight: f32 };
+
+    fn init(dst_lo: f32, dst_hi: f32, uv0: f32, uv1: f32, size: u32) SurfaceAxis {
+        const n: f32 = @floatFromInt(size);
+        const a = uv0 * n;
+        const b = uv1 * n;
+        // Stay on the texel centers inside `uv` so its neighbors never bleed in.
+        const mid = (a + b) * 0.5;
+        return .{
+            .dst_lo = dst_lo,
+            .src_lo = a,
+            .step = (b - a) / (dst_hi - dst_lo),
+            .min = @min(@min(a, b) + 0.5, mid),
+            .max = @max(@max(a, b) - 0.5, mid),
+            .last = size - 1,
+        };
+    }
+
+    fn taps(self: SurfaceAxis, pixel: u32) Taps {
+        const center = @as(f32, @floatFromInt(pixel)) + 0.5 - self.dst_lo;
+        const t = @max(0, std.math.clamp(self.src_lo + center * self.step, self.min, self.max) - 0.5);
+        const lo = @min(self.last, @as(usize, @intFromFloat(t)));
+        return .{ .lo = lo, .hi = @min(self.last, lo + 1), .weight = t - @as(f32, @floatFromInt(lo)) };
+    }
+};
+
+/// Loads one texel as premultiplied RGBA.
+inline fn surfaceTexel(row: []const u8, x: usize, mode: viewport.AlphaMode) @Vector(4, f32) {
+    const raw: @Vector(4, u8) = row[x * 4 ..][0..4].*;
+    const c = @as(@Vector(4, f32), @floatFromInt(raw)) / @as(@Vector(4, f32), @splat(255));
+    return switch (mode) {
+        .opaque_rgb => .{ c[0], c[1], c[2], 1 },
+        .premultiplied => c,
+        .straight => .{ c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3] },
+    };
+}
+
+inline fn lerpTexel(a: @Vector(4, f32), b: @Vector(4, f32), t: f32) @Vector(4, f32) {
+    return if (t == 0) a else a + (b - a) * @as(@Vector(4, f32), @splat(t));
+}
+
+/// Source-over of a premultiplied color onto a straight RGBA8 pixel.
+fn blendPremultipliedPixel(dst: *[4]u8, src: @Vector(4, f32)) void {
+    const inv_sa = 1.0 - src[3];
+    const dst_w = @as(f32, @floatFromInt(dst[3])) / 255.0 * inv_sa;
+    const out_a = src[3] + dst_w;
+    if (out_a <= 1e-6 or @reduce(.Max, src) <= 0) return;
+    const inv_out_a = 1.0 / out_a;
+    inline for (0..3) |i| {
+        const under = @as(f32, @floatFromInt(dst[i])) / 255.0 * dst_w;
+        dst[i] = floatToU8((src[i] + under) * inv_out_a);
+    }
+    dst[3] = floatToU8(out_a);
+}
+
+/// First pixel whose center is at or beyond the edge `v`.
+fn centerEdge(v: f32) f32 {
+    return @ceil(v - 0.5);
+}
+
+/// Composites an external surface straight from the caller's pixels over the
+/// straight-RGBA8 framebuffer, with bilinear scaling and no copies. Errors
+/// leave the framebuffer untouched. Surfaces are not instances: retained damage
+/// renderers do not track them, so redraw the frame when their pixels change.
+pub fn compositeViewportSurface(
+    fb: *Framebuffer,
+    surface: *const viewport.ViewportSurface,
+    placement: viewport.ViewportPlacement,
+) (viewport.ViewportSurface.Error || viewport.ViewportPlacement.Error || error{MissingPixels})!void {
+    try surface.validate();
+    const place = try placement.scaled(fb.scale_factor);
+    const pixels = surface.pixels orelse return error.MissingPixels;
+
+    const left = centerEdge(place.rect[0]);
+    const top = centerEdge(place.rect[1]);
+    const right = centerEdge(place.rect[0] + place.rect[2]);
+    const bottom = centerEdge(place.rect[1] + place.rect[3]);
+    var lo_x = left;
+    var lo_y = top;
+    var hi_x = right;
+    var hi_y = bottom;
+    if (place.clip_rect) |clip| {
+        lo_x = @max(lo_x, centerEdge(clip[0]));
+        lo_y = @max(lo_y, centerEdge(clip[1]));
+        hi_x = @min(hi_x, centerEdge(clip[0] + clip[2]));
+        hi_y = @min(hi_y, centerEdge(clip[1] + clip[3]));
+    }
+    const x0 = pixelEdge(lo_x, fb.width);
+    const y0 = pixelEdge(lo_y, fb.height);
+    const x1 = pixelEdge(hi_x, fb.width);
+    const y1 = pixelEdge(hi_y, fb.height);
+    if (x0 >= x1 or y0 >= y1) return;
+
+    const half_w = (right - left) * 0.5;
+    const half_h = (bottom - top) * 0.5;
+    const radius = @min(place.corner_radius, @min(half_w, half_h));
+    const axis_x = SurfaceAxis.init(left, right, surface.uv[0], surface.uv[2], surface.width);
+    const axis_y = SurfaceAxis.init(top, bottom, surface.uv[1], surface.uv[3], surface.height);
+    // validate() bounded every row start by pixels.len, so these fit usize.
+    const pitch: usize = @intCast(surface.rowBytes());
+    const row_len = @as(usize, surface.width) * 4;
+    const mode = surface.alpha_mode;
+
+    var py = y0;
+    while (py < y1) : (py += 1) {
+        const ty = axis_y.taps(py);
+        const row_a = pixels[ty.lo * pitch ..][0..row_len];
+        const row_b = pixels[ty.hi * pitch ..][0..row_len];
+        const row_off = @as(usize, py) * fb.width * 4;
+        var px = x0;
+        while (px < x1) : (px += 1) {
+            var cov: f32 = 1;
+            if (radius > 0) {
+                const dx = @as(f32, @floatFromInt(px)) + 0.5 - (left + half_w);
+                const dy = @as(f32, @floatFromInt(py)) + 0.5 - (top + half_h);
+                cov = std.math.clamp(0.5 - sdRoundedBox(dx, dy, half_w, half_h, radius), 0, 1);
+                if (cov <= 0.001) continue;
+            }
+            const tx = axis_x.taps(px);
+            var src = surfaceTexel(row_a, tx.lo, mode);
+            if (tx.weight != 0) src = lerpTexel(src, surfaceTexel(row_a, tx.hi, mode), tx.weight);
+            if (ty.weight != 0) {
+                const below = lerpTexel(surfaceTexel(row_b, tx.lo, mode), surfaceTexel(row_b, tx.hi, mode), tx.weight);
+                src = lerpTexel(src, below, ty.weight);
+            }
+            blendPremultipliedPixel(fb.pixels[row_off + @as(usize, px) * 4 ..][0..4], src * @as(@Vector(4, f32), @splat(cov)));
         }
     }
 }
@@ -3638,4 +3778,158 @@ test "an identical frame after a full mark stays idle on the tiled path at every
         try std.testing.expect(h.damage.unknown_atlas_only);
         try std.testing.expect((try h.frame(&list, &atlases[0])).rects.len > 0);
     }
+}
+
+const magenta = [4]u8{ 255, 0, 255, 255 };
+
+fn fillPixels(pixels: []u8, color: [4]u8) void {
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) pixels[i..][0..4].* = color;
+}
+
+test "opaque viewport surfaces hide a checker background behind alpha-zero dark pixels" {
+    const dark = [4]u8{ 18, 20, 24, 0 };
+    var src: [8 * 8 * 4]u8 = undefined;
+    fillPixels(&src, dark);
+    const surface: viewport.ViewportSurface = .{ .id = 7, .width = 8, .height = 8, .pixels = &src };
+
+    // 1:1, fractional edges, magnified, minified and a HiDPI framebuffer.
+    const cases = [_]struct { rect: [4]f32, scale: f32, bounds: [4]u32 }{
+        .{ .rect = .{ 4, 4, 8, 8 }, .scale = 1, .bounds = .{ 4, 4, 12, 12 } },
+        .{ .rect = .{ 4.3, 4.6, 8.4, 8.3 }, .scale = 1, .bounds = .{ 4, 5, 13, 13 } },
+        .{ .rect = .{ 1, 2, 19, 17 }, .scale = 1, .bounds = .{ 1, 2, 20, 19 } },
+        .{ .rect = .{ 3, 3, 3, 5 }, .scale = 1, .bounds = .{ 3, 3, 6, 8 } },
+        .{ .rect = .{ 2, 3, 5, 6 }, .scale = 1.5, .bounds = .{ 3, 4, 10, 13 } },
+        .{ .rect = .{ -4, -4, 100, 100 }, .scale = 1, .bounds = .{ 0, 0, 24, 24 } },
+    };
+    for (cases) |case| {
+        // The transparent checks catch alpha that is only opaque by inheritance.
+        const checker = [2][4]u8{ magenta, .{ 0, 255, 0, 0 } };
+        var pixels: [24 * 24 * 4]u8 = undefined;
+        for (0..24 * 24) |i| pixels[i * 4 ..][0..4].* = checker[(i % 24 + i / 24) % 2];
+        var fb = Framebuffer.initScaled(24, 24, case.scale, &pixels);
+        try compositeViewportSurface(&fb, &surface, .{ .rect = case.rect });
+        for (0..24 * 24) |i| {
+            const x = i % 24;
+            const y = i / 24;
+            const b = case.bounds;
+            const inside = x >= b[0] and x < b[2] and y >= b[1] and y < b[3];
+            const want: [4]u8 = if (inside) .{ 18, 20, 24, 255 } else checker[(x + y) % 2];
+            try std.testing.expectEqual(want, pixels[i * 4 ..][0..4].*);
+        }
+    }
+}
+
+test "premultiplied and straight viewport surfaces agree with source-over references" {
+    // Half red, transparent, and opaque blue in both encodings.
+    const straight = [_]u8{ 255, 0, 0, 128, 90, 80, 70, 0, 0, 0, 255, 255 };
+    const premultiplied = [_]u8{ 128, 0, 0, 128, 0, 0, 0, 0, 0, 0, 255, 255 };
+    const Mode = struct { mode: viewport.AlphaMode, px: []const u8 };
+    for ([_]Mode{ .{ .mode = .straight, .px = &straight }, .{ .mode = .premultiplied, .px = &premultiplied } }) |m| {
+        const surface: viewport.ViewportSurface = .{ .id = 1, .width = 3, .height = 1, .alpha_mode = m.mode, .pixels = m.px };
+        var pixels: [12]u8 = undefined;
+        var fb = Framebuffer.init(3, 1, &pixels);
+        const place: viewport.ViewportPlacement = .{ .rect = .{ 0, 0, 3, 1 } };
+
+        fillPixels(&pixels, .{ 0, 200, 0, 255 });
+        try compositeViewportSurface(&fb, &surface, place);
+        try std.testing.expectEqualSlices(u8, &.{ 128, 100, 0, 255, 0, 200, 0, 255, 0, 0, 255, 255 }, &pixels);
+
+        // The framebuffer stores straight alpha, so color survives an empty destination.
+        fillPixels(&pixels, @splat(0));
+        try compositeViewportSurface(&fb, &surface, place);
+        try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 128, 0, 0, 0, 0, 0, 0, 255, 255 }, &pixels);
+    }
+
+    // Premultiplied color without alpha is additive.
+    const glow: viewport.ViewportSurface = .{ .id = 1, .width = 1, .height = 1, .alpha_mode = .premultiplied, .pixels = &.{ 100, 0, 250, 0 } };
+    var one = [4]u8{ 20, 30, 40, 255 };
+    var fb = Framebuffer.init(1, 1, &one);
+    try compositeViewportSurface(&fb, &glow, .{ .rect = .{ 0, 0, 1, 1 } });
+    try std.testing.expectEqual([4]u8{ 120, 30, 255, 255 }, one);
+}
+
+test "straight viewport filtering keeps the hidden color of transparent texels out" {
+    const src = [_]u8{ 255, 255, 255, 255, 0, 255, 0, 0 };
+    const surface: viewport.ViewportSurface = .{ .id = 1, .width = 2, .height = 1, .alpha_mode = .straight, .pixels = &src };
+    var pixels: [8 * 4]u8 = @splat(0);
+    var fb = Framebuffer.init(8, 1, &pixels);
+    try compositeViewportSurface(&fb, &surface, .{ .rect = .{ 0, 0, 8, 1 } });
+    for (0..6) |x| {
+        const p = pixels[x * 4 ..][0..4].*;
+        try std.testing.expect(p[3] > 0);
+        try std.testing.expectEqual([3]u8{ 255, 255, 255 }, p[0..3].*);
+    }
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, pixels[28..32].*);
+}
+
+test "rejected viewport surfaces leave the framebuffer untouched" {
+    var src: [4 * 4 * 4]u8 = @splat(9);
+    const good: viewport.ViewportSurface = .{ .id = 1, .width = 4, .height = 4, .pixels = &src };
+    const rect: viewport.ViewportPlacement = .{ .rect = .{ 0, 0, 6, 6 } };
+    var pixels: [6 * 6 * 4]u8 = undefined;
+    fillPixels(&pixels, magenta);
+    const before = pixels;
+    var fb = Framebuffer.init(6, 6, &pixels);
+
+    var bad = good;
+    bad.pixels = src[0 .. src.len - 1];
+    try std.testing.expectError(error.ShortPixelBuffer, compositeViewportSurface(&fb, &bad, rect));
+    bad.pixels = src[0..0];
+    try std.testing.expectError(error.ShortPixelBuffer, compositeViewportSurface(&fb, &bad, rect));
+    bad = good;
+    bad.row_pitch = 15;
+    try std.testing.expectError(error.InvalidRowPitch, compositeViewportSurface(&fb, &bad, rect));
+    bad.row_pitch = 20;
+    try std.testing.expectError(error.ShortPixelBuffer, compositeViewportSurface(&fb, &bad, rect));
+    bad = good;
+    bad.pixels = null;
+    try std.testing.expectError(error.MissingPixels, compositeViewportSurface(&fb, &bad, rect));
+    try std.testing.expectError(error.InvalidPlacement, compositeViewportSurface(&fb, &good, .{ .rect = .{ 0, 0, std.math.nan(f32), 6 } }));
+    // Valid, but nothing to paint.
+    const huge = std.math.floatMax(f32);
+    for ([_]viewport.ViewportPlacement{
+        .{ .rect = .{ 0, 0, 0, 6 } },
+        .{ .rect = .{ 6, 0, 6, 6 } },
+        .{ .rect = .{ -huge, 0, 6, 6 } },
+        .{ .rect = .{ 0, 0, 6, 6 }, .clip_rect = .{ 2, 2, 0, 2 } },
+        .{ .rect = .{ 0, 0, 2, 6 }, .clip_rect = .{ 3, 0, 3, 6 } },
+    }) |place| try compositeViewportSurface(&fb, &good, place);
+    try std.testing.expectEqualSlices(u8, &before, &pixels);
+}
+
+test "viewport surfaces honor row padding, uv crops, flips, clips and rounded corners" {
+    // 2x2 texels with a poisoned pad after the first row and none after the last.
+    const src = [_]u8{ 10, 0, 0, 0, 20, 0, 0, 0, 255, 255, 255, 255, 30, 0, 0, 0, 40, 0, 0, 0 };
+    var surface: viewport.ViewportSurface = .{ .id = 1, .width = 2, .height = 2, .pixels = &src, .row_pitch = 12 };
+    var pixels: [4 * 4 * 4]u8 = undefined;
+    var fb = Framebuffer.init(2, 2, &pixels);
+    const Case = struct { uv: [4]f32, red: [4]u8 };
+    for ([_]Case{
+        .{ .uv = .{ 0, 0, 1, 1 }, .red = .{ 10, 20, 30, 40 } },
+        .{ .uv = .{ 0, 1, 1, 0 }, .red = .{ 30, 40, 10, 20 } },
+        .{ .uv = .{ 1, 0, 0, 1 }, .red = .{ 20, 10, 40, 30 } },
+        // Magnifying one texel must not filter in its neighbors.
+        .{ .uv = .{ 0.5, 0, 1, 0.5 }, .red = .{ 20, 20, 20, 20 } },
+    }) |case| {
+        surface.uv = case.uv;
+        fillPixels(fb.pixels, magenta);
+        try compositeViewportSurface(&fb, &surface, .{ .rect = .{ 0, 0, 2, 2 } });
+        for (case.red, 0..) |red, i| try std.testing.expectEqual([4]u8{ red, 0, 0, 255 }, pixels[i * 4 ..][0..4].*);
+    }
+
+    fb = Framebuffer.init(4, 4, &pixels);
+    surface.uv = .{ 0, 0, 0.5, 0.5 };
+    fillPixels(&pixels, magenta);
+    try compositeViewportSurface(&fb, &surface, .{ .rect = .{ 0, 0, 4, 4 }, .clip_rect = .{ 1, 2, 2, 9 } });
+    for (0..16) |i| {
+        const inside = i % 4 >= 1 and i % 4 < 3 and i / 4 >= 2;
+        const want: [4]u8 = if (inside) .{ 10, 0, 0, 255 } else magenta;
+        try std.testing.expectEqual(want, pixels[i * 4 ..][0..4].*);
+    }
+
+    fillPixels(&pixels, magenta);
+    try compositeViewportSurface(&fb, &surface, .{ .rect = .{ 0, 0, 4, 4 }, .corner_radius = 2 });
+    try std.testing.expect(pixels[0] > 10 and pixels[3] == 255);
+    try std.testing.expectEqual([4]u8{ 10, 0, 0, 255 }, pixels[(1 * 4 + 1) * 4 ..][0..4].*);
 }

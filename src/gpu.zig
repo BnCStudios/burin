@@ -6,10 +6,12 @@ const image_atlas_mod = @import("image_atlas.zig");
 const cpu_raster = @import("cpu_raster.zig");
 const effect_ir = @import("effect_ir.zig");
 const theme = @import("theme.zig");
+const viewport = @import("viewport.zig");
 
 pub const MAX_GPU_INSTANCES: u32 = 4096;
 pub const MAX_DIRTY_ATLAS_RECTS: u32 = 64;
 pub const MAX_EFFECTS: usize = effect_ir.MAX_EFFECTS;
+pub const MAX_VIEWPORTS: usize = 16;
 
 /// 16-byte uniform block matching `ViewportUniform` in `shaders/uber.wgsl` and `shaders/uber.metal`.
 pub const ViewportUniform = extern struct {
@@ -77,6 +79,15 @@ pub const EffectOp = struct {
     }
 };
 
+/// An external surface drawn above every instance with `z_order` at or below its
+/// own, and below effects at that `z_order`. A GPU backend binds the texture named
+/// by `surface.id` and blends it as `surface.alpha_mode` says.
+pub const ViewportOp = struct {
+    z_order: u32 = 0,
+    surface: viewport.ViewportSurface = .{ .id = 0, .width = 1, .height = 1 },
+    placement: viewport.ViewportPlacement = .{ .rect = @splat(0) },
+};
+
 /// Batched per-frame GPU upload packet (zero heap allocation after startup).
 pub const FrameUpload = struct {
     uniform: ViewportUniform = .{
@@ -91,6 +102,8 @@ pub const FrameUpload = struct {
     dirty_atlas_count: u32 = 0,
     effects: [MAX_EFFECTS]EffectOp = @splat(.{}),
     effect_count: u8 = 0,
+    viewports: [MAX_VIEWPORTS]ViewportOp = @splat(.{}),
+    viewport_count: u8 = 0,
     clear_color: theme.Color = theme.DARK.bg,
     frame_index: u64 = 0,
     image_atlas: ?*const image_atlas_mod.ImageAtlas = null,
@@ -107,6 +120,7 @@ pub const FrameUpload = struct {
         self.instance_count = 0;
         self.dirty_atlas_count = 0;
         self.effect_count = 0;
+        self.viewport_count = 0;
         self.clear_color = clear;
         self.frame_index = frame_index;
         self.image_atlas = null;
@@ -127,8 +141,8 @@ pub const FrameUpload = struct {
         return true;
     }
 
-    /// Appends `src` instances to the frame upload. Effect-free frames may append independent
-    /// draw lists without monotonic `z_order` constraints.
+    /// Appends `src` instances to the frame upload. Frames without effects or viewports may
+    /// append independent draw lists without monotonic `z_order` constraints.
     pub fn pushInstances(self: *FrameUpload, src: []const instance.Instance) error{UploadBufferFull}!void {
         if (self.instance_count + src.len > MAX_GPU_INSTANCES) return error.UploadBufferFull;
         for (src) |*inst| {
@@ -139,7 +153,7 @@ pub const FrameUpload = struct {
     }
 
     /// Appends `src` instances while enforcing non-decreasing `z_order` across the frame
-    /// atomically (required when z-order effect barriers are active).
+    /// atomically (required when effects or viewports are active).
     pub fn pushInstancesForEffects(self: *FrameUpload, src: []const instance.Instance) error{ UploadBufferFull, NonMonotonicZOrder }!void {
         if (self.instance_count + src.len > MAX_GPU_INSTANCES) return error.UploadBufferFull;
         if (!self.hasMonotonicZOrder()) return error.NonMonotonicZOrder;
@@ -175,9 +189,30 @@ pub const FrameUpload = struct {
         try self.pushEffect(EffectOp.applyRecipe(z_order, recipe));
     }
 
-    /// Validates that active effect barriers are valid and compatible with the frame's instance z-order.
+    /// Schedules an external surface without copying it. Its pixels, if any, must stay
+    /// alive until the upload is submitted. A CPU backend skips surfaces without pixels.
+    pub fn pushViewport(
+        self: *FrameUpload,
+        z_order: u32,
+        surface: viewport.ViewportSurface,
+        placement: viewport.ViewportPlacement,
+    ) (error{ ViewportQueueFull, NonMonotonicZOrder } || viewport.ViewportSurface.Error || viewport.ViewportPlacement.Error)!void {
+        try surface.validate();
+        try placement.validate();
+        if (!self.hasMonotonicZOrder()) return error.NonMonotonicZOrder;
+        if (self.viewport_count >= MAX_VIEWPORTS) return error.ViewportQueueFull;
+        self.viewports[self.viewport_count] = .{ .z_order = z_order, .surface = surface, .placement = placement };
+        self.viewport_count += 1;
+    }
+
+    pub fn activeViewports(self: *const FrameUpload) []const ViewportOp {
+        if (self.viewport_count > MAX_VIEWPORTS) @panic("FrameUpload.viewport_count exceeds MAX_VIEWPORTS");
+        return self.viewports[0..self.viewport_count];
+    }
+
+    /// Validates active effects and the instance z-order that effects and viewports rely on.
     pub fn validateEffects(self: *const FrameUpload) error{ InvalidEffect, NonMonotonicZOrder }!void {
-        if (self.effect_count == 0) return;
+        if (self.effect_count == 0 and self.viewport_count == 0) return;
         if (!self.hasMonotonicZOrder()) return error.NonMonotonicZOrder;
         for (self.activeEffects()) |*op| {
             if (!op.isValid()) return error.InvalidEffect;
@@ -238,6 +273,16 @@ fn slicesOverlap(a: []const u8, b: []const u8) bool {
     return a_start < b_end and b_start < a_end;
 }
 
+/// Stable insertion sort of the indices of a short op list by `z_order`.
+fn sortByZOrder(ops: anytype, order: []u8) []const u8 {
+    for (ops, 0..) |*op, i| {
+        var j = i;
+        while (j > 0 and ops[order[j - 1]].z_order > op.z_order) : (j -= 1) order[j] = order[j - 1];
+        order[j] = @intCast(i);
+    }
+    return order[0..ops.len];
+}
+
 /// Built-in deterministic CPU reference backend implementing `RenderBackend`.
 pub const CpuOracleBackend = struct {
     scratch: ?[]u8 = null,
@@ -290,7 +335,31 @@ pub const CpuOracleBackend = struct {
         }
     }
 
-    fn submitWithEffects(
+    /// Draws the instances and viewports with `z_order` in (`min_z_exclusive`, `max_z_inclusive`].
+    fn drawBand(
+        self: *const CpuOracleBackend,
+        upload: *const FrameUpload,
+        atlas: ?*const atlas_mod.GlyphAtlas,
+        out_fb: *cpu_raster.Framebuffer,
+        viewport_order: []const u8,
+        min_z_exclusive: ?u32,
+        max_z_inclusive: ?u32,
+    ) void {
+        const instances = upload.instances[0..upload.instance_count];
+        var below = min_z_exclusive;
+        for (viewport_order) |vi| {
+            const op = &upload.viewports[vi];
+            if (min_z_exclusive) |lo| if (op.z_order <= lo) continue;
+            if (max_z_inclusive) |hi| if (op.z_order > hi) break;
+            self.drawInstanceBand(out_fb, instances, atlas, upload.image_atlas, below, op.z_order);
+            // Like malformed instances, a surface that cannot be drawn is skipped.
+            cpu_raster.compositeViewportSurface(out_fb, &op.surface, op.placement) catch {};
+            below = op.z_order;
+        }
+        self.drawInstanceBand(out_fb, instances, atlas, upload.image_atlas, below, max_z_inclusive);
+    }
+
+    fn submitOrdered(
         self: *const CpuOracleBackend,
         upload: *const FrameUpload,
         atlas: ?*const atlas_mod.GlyphAtlas,
@@ -300,28 +369,15 @@ pub const CpuOracleBackend = struct {
             @panic("FrameUpload.instance_count exceeds MAX_GPU_INSTANCES");
         }
         if (!upload.hasMonotonicZOrder()) {
-            @panic("CpuOracleBackend effect barriers require monotonic instance z_order");
+            @panic("CpuOracleBackend effects and viewports require monotonic instance z_order");
         }
         const effects = upload.activeEffects();
-        const instances = upload.instances[0..upload.instance_count];
         out_fb.clear(upload.clear_color);
 
-        // Stable insertion sort of effect indices by `z_order` (bounded to MAX_EFFECTS = 16).
-        var order: [MAX_EFFECTS]u8 = undefined;
-        var idx: usize = 0;
-        while (idx < effects.len) : (idx += 1) {
-            order[idx] = @intCast(idx);
-        }
-        var i: usize = 1;
-        while (i < effects.len) : (i += 1) {
-            const key = order[i];
-            const key_z = effects[key].z_order;
-            var j: usize = i;
-            while (j > 0 and effects[order[j - 1]].z_order > key_z) : (j -= 1) {
-                order[j] = order[j - 1];
-            }
-            order[j] = key;
-        }
+        var effect_buf: [MAX_EFFECTS]u8 = undefined;
+        const order = sortByZOrder(effects, &effect_buf);
+        var viewport_buf: [MAX_VIEWPORTS]u8 = undefined;
+        const viewport_order = sortByZOrder(upload.activeViewports(), &viewport_buf);
 
         var needs_backdrop = false;
         for (effects) |*op| {
@@ -346,7 +402,7 @@ pub const CpuOracleBackend = struct {
         var cursor: usize = 0;
         while (cursor < effects.len) {
             const cur_z = effects[order[cursor]].z_order;
-            self.drawInstanceBand(out_fb, instances, atlas, upload.image_atlas, prev_z, cur_z);
+            self.drawBand(upload, atlas, out_fb, viewport_order, prev_z, cur_z);
 
             while (cursor < effects.len and effects[order[cursor]].z_order == cur_z) : (cursor += 1) {
                 const op = &effects[order[cursor]];
@@ -376,8 +432,8 @@ pub const CpuOracleBackend = struct {
             prev_z = cur_z;
         }
 
-        // Render any instances strictly above the final effect barrier.
-        self.drawInstanceBand(out_fb, instances, atlas, upload.image_atlas, prev_z, null);
+        // Render everything strictly above the final effect barrier.
+        self.drawBand(upload, atlas, out_fb, viewport_order, prev_z, null);
     }
 
     fn submitImpl(
@@ -387,7 +443,7 @@ pub const CpuOracleBackend = struct {
         out_fb: *cpu_raster.Framebuffer,
     ) void {
         const self: *CpuOracleBackend = @ptrCast(@alignCast(ctx));
-        if (upload.effect_count == 0) {
+        if (upload.effect_count == 0 and upload.viewport_count == 0) {
             cpu_raster.rasterizeWithAtlases(
                 out_fb,
                 upload.instances[0..upload.instance_count],
@@ -398,7 +454,7 @@ pub const CpuOracleBackend = struct {
             );
             return;
         }
-        self.submitWithEffects(upload, atlas, out_fb);
+        self.submitOrdered(upload, atlas, out_fb);
     }
 };
 
@@ -999,4 +1055,75 @@ test "FaultableOracleBackend keeps failing checked submits until unreset loss is
     try std.testing.expectEqual(@as(u32, 1), faultable.reset_state.resets_completed);
     try std.testing.expect(!faultable.reset_state.atlas_invalidated);
     try std.testing.expect(!faultable.reset_state.backdrop_invalidated);
+}
+
+test "viewport surfaces composite between the instances below and above their z_order" {
+    const gpa = std.testing.allocator;
+    const upload = try gpa.create(FrameUpload);
+    defer gpa.destroy(upload);
+    const magenta = theme.Color{ 1, 0, 1, 1 };
+    upload.reset(8, 8, magenta, 1);
+    try upload.pushInstances(&.{
+        .{ .rect = .{ 0, 0, 8, 8 }, .fill_rgba = .{ 0, 1, 0, 1 }, .z_order = 1 },
+        .{ .rect = .{ 0, 0, 8, 2 }, .fill_rgba = .{ 1, 1, 1, 1 }, .z_order = 3 },
+    });
+
+    const dark: [4 * 4 * 4]u8 = @splat(0);
+    const red = [4]u8{ 255, 0, 0, 0 };
+    const place: viewport.ViewportPlacement = .{ .rect = .{ 0, 0, 4, 4 } };
+    // Pushed out of order: red sits under the overlay, then dark covers its left half.
+    try upload.pushViewport(2, .{ .id = 11, .width = 4, .height = 4, .pixels = &dark }, .{ .rect = .{ 0, 0, 2, 4 } });
+    try upload.pushViewport(1, .{ .id = 12, .width = 1, .height = 1, .pixels = &red }, place);
+    // GPU-only surfaces reach the backend but leave the CPU frame alone.
+    try upload.pushViewport(2, .{ .id = 13, .width = 640, .height = 480 }, .{ .rect = .{ 4, 4, 4, 4 } });
+
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    var backdrop: [8 * 8 * 4]u8 = undefined;
+    var fb = cpu_raster.Framebuffer.init(8, 8, &pixels);
+    var oracle: CpuOracleBackend = .{ .backdrop_scratch = &backdrop };
+    // The second pass adds a barrier, which must not change the painter's order.
+    for (0..2) |_| {
+        oracle.backend().submit(upload, null, &fb);
+        const Probe = struct { x: usize, y: usize, want: [4]u8 };
+        for ([_]Probe{
+            .{ .x = 0, .y = 0, .want = .{ 255, 255, 255, 255 } },
+            .{ .x = 1, .y = 3, .want = .{ 0, 0, 0, 255 } },
+            .{ .x = 3, .y = 3, .want = .{ 255, 0, 0, 255 } },
+            .{ .x = 5, .y = 5, .want = .{ 0, 255, 0, 255 } },
+        }) |p| try std.testing.expectEqual(p.want, pixels[(p.y * 8 + p.x) * 4 ..][0..4].*);
+        if (upload.effect_count == 0) try upload.pushCaptureBackdrop(2);
+    }
+    // The capture at z 2 saw both viewports but not the overlay above them.
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, backdrop[0..4].*);
+    try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, backdrop[3 * 4 ..][0..4].*);
+
+    try std.testing.expectEqual(@as(u64, 13), upload.activeViewports()[2].surface.id);
+    upload.reset(8, 8, magenta, 2);
+    try std.testing.expectEqual(@as(usize, 0), upload.activeViewports().len);
+}
+
+test "pushViewport rejects bad surfaces, unordered instances and overflow without queueing" {
+    const gpa = std.testing.allocator;
+    const upload = try gpa.create(FrameUpload);
+    defer gpa.destroy(upload);
+    upload.reset(8, 8, theme.DARK.bg, 1);
+    const surface: viewport.ViewportSurface = .{ .id = 1, .width = 2, .height = 2 };
+    const place: viewport.ViewportPlacement = .{ .rect = .{ 0, 0, 2, 2 } };
+
+    var bad = surface;
+    bad.pixels = &.{ 0, 0, 0, 0 };
+    try std.testing.expectError(error.ShortPixelBuffer, upload.pushViewport(0, bad, place));
+    bad.row_pitch = 4;
+    try std.testing.expectError(error.InvalidRowPitch, upload.pushViewport(0, bad, place));
+    try std.testing.expectError(error.InvalidPlacement, upload.pushViewport(0, surface, .{ .rect = .{ 0, 0, -1, 2 } }));
+    try upload.pushInstances(&.{ .{ .z_order = 5 }, .{ .z_order = 1 } });
+    try std.testing.expectError(error.NonMonotonicZOrder, upload.pushViewport(0, surface, place));
+    try std.testing.expectEqual(@as(usize, 0), upload.activeViewports().len);
+
+    upload.reset(8, 8, theme.DARK.bg, 2);
+    for (0..MAX_VIEWPORTS) |_| try upload.pushViewport(0, surface, place);
+    try std.testing.expectError(error.ViewportQueueFull, upload.pushViewport(0, surface, place));
+    try upload.validateEffects();
+    try upload.pushInstances(&.{ .{ .z_order = 5 }, .{ .z_order = 1 } });
+    try std.testing.expectError(error.NonMonotonicZOrder, upload.validateEffects());
 }
