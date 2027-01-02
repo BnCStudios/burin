@@ -1152,6 +1152,32 @@ static inline void burin_win32_surface_resolve_zband_inline(
     if (out_include_zorder) *out_include_zorder = include_zorder;
 }
 
+/* Legacy WCA_ACCENT_POLICY Acrylic blur tanks drag FPS to ~10 FPS on Windows 11.
+ * Only fall back to WCA when DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE) fails (Windows 10). */
+static inline int burin_win32_should_use_wca_acrylic_fallback_inline(int dwm_hr_failed) {
+    return dwm_hr_failed ? 1 : 0;
+}
+
+/* Solid-tint fallback applies when unfocused, under Battery Saver, with BACKDROP_NONE,
+ * or while dragging a window that fell back to legacy Win10 WCA Acrylic. */
+static inline int burin_win32_should_force_solid_backdrop_inline(
+    int                    is_focused,
+    int                    battery_saver_active,
+    BurinWin32BackdropMode mode,
+    int                    in_size_move,
+    int                    using_wca_acrylic_fallback
+) {
+    return (!is_focused ||
+            battery_saver_active ||
+            mode == BURIN_BACKDROP_NONE ||
+            (in_size_move && using_wca_acrylic_fallback)) ? 1 : 0;
+}
+
+/* Skip periodic WM_TIMER frame/rasterization ticks during active move/resize modal loops. */
+static inline int burin_win32_should_skip_timer_tick_inline(int in_size_move) {
+    return in_size_move ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

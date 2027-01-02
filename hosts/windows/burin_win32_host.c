@@ -401,7 +401,7 @@ static void burin_apply_wca_accent(HWND hwnd, uint32_t accent_state, uint32_t ti
     set_wca(hwnd, &data);
 }
 
-void burin_win32_apply_backdrop(
+static int burin_apply_backdrop_ex(
     HWND                   hwnd,
     BurinWin32BackdropMode mode,
     int                    dark_mode,
@@ -409,7 +409,7 @@ void burin_win32_apply_backdrop(
     uint32_t               acrylic_tint_abgr,
     int                    force_solid_fallback
 ) {
-    if (!hwnd) return;
+    if (!hwnd) return 0;
     burin_win32_set_dark_mode(hwnd, dark_mode);
 
     MARGINS margins = { -1, -1, -1, -1 };
@@ -420,7 +420,7 @@ void burin_win32_apply_backdrop(
         DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &sbt_disable, sizeof(sbt_disable));
         uint32_t solid = solid_tint_abgr != 0 ? solid_tint_abgr : 0xFF141210U;
         burin_apply_wca_accent(hwnd, BURIN_ACCENT_ENABLE_GRADIENT, solid);
-        return;
+        return 0;
     }
 
     int sbt = BURIN_DWMSBT_MAINWINDOW;
@@ -431,17 +431,43 @@ void burin_win32_apply_backdrop(
     }
 
     HRESULT hr = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &sbt, sizeof(sbt));
-    if (FAILED(hr) || mode == BURIN_BACKDROP_ACRYLIC) {
+    if (burin_win32_should_use_wca_acrylic_fallback_inline(FAILED(hr) ? 1 : 0)) {
         uint32_t tint = acrylic_tint_abgr != 0 ? acrylic_tint_abgr : 0xCC16120EU;
         burin_apply_wca_accent(hwnd, BURIN_ACCENT_ENABLE_ACRYLICBLURBEHIND, tint);
+        return 1;
     }
+    return 0;
+}
+
+void burin_win32_apply_backdrop(
+    HWND                   hwnd,
+    BurinWin32BackdropMode mode,
+    int                    dark_mode,
+    uint32_t               solid_tint_abgr,
+    uint32_t               acrylic_tint_abgr,
+    int                    force_solid_fallback
+) {
+    (void)burin_apply_backdrop_ex(
+        hwnd,
+        mode,
+        dark_mode,
+        solid_tint_abgr,
+        acrylic_tint_abgr,
+        force_solid_fallback
+    );
 }
 
 static void burin_refresh_surface_backdrop(BurinWin32SurfaceSlot *slot) {
     if (!slot || !slot->active || !slot->hwnd) return;
-    int use_solid = (!slot->is_focused || g_battery_saver_active || slot->backdrop_mode == BURIN_BACKDROP_NONE) ? 1 : 0;
+    int use_solid = burin_win32_should_force_solid_backdrop_inline(
+        slot->is_focused,
+        g_battery_saver_active,
+        slot->backdrop_mode,
+        slot->in_size_move,
+        slot->using_wca_acrylic_fallback
+    );
     slot->using_solid_fallback = use_solid;
-    burin_win32_apply_backdrop(
+    int used_wca = burin_apply_backdrop_ex(
         slot->hwnd,
         slot->backdrop_mode,
         slot->dark_mode,
@@ -449,6 +475,9 @@ static void burin_refresh_surface_backdrop(BurinWin32SurfaceSlot *slot) {
         slot->acrylic_tint_abgr,
         use_solid
     );
+    if (!use_solid) {
+        slot->using_wca_acrylic_fallback = used_wca;
+    }
     if (g_has_custom_callbacks && g_callbacks.on_backdrop_state) {
         g_callbacks.on_backdrop_state(
             g_user_data,
@@ -1352,7 +1381,31 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
 
+        case WM_ENTERSIZEMOVE:
+            if (slot) {
+                slot->in_size_move = 1;
+                if (slot->using_wca_acrylic_fallback && !slot->using_solid_fallback) {
+                    burin_refresh_surface_backdrop(slot);
+                }
+            }
+            return 0;
+
+        case WM_EXITSIZEMOVE:
+            if (slot) {
+                slot->in_size_move = 0;
+                if (slot->using_wca_acrylic_fallback) {
+                    burin_refresh_surface_backdrop(slot);
+                }
+                slot->is_dirty = 1;
+                burin_win32_sync_surface_timer(slot);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+
         case WM_TIMER:
+            if (slot && burin_win32_should_skip_timer_tick_inline(slot->in_size_move)) {
+                return 0;
+            }
             if (slot && burin_win32_image_atlas_needs_redraw(slot)) {
                 slot->is_dirty = 1;
             }
@@ -1695,6 +1748,8 @@ int burin_win32_create_surface_window_ex(
     slot->acrylic_tint_abgr           = (cfg && cfg->acrylic_tint_abgr != 0) ? cfg->acrylic_tint_abgr : 0xCC16120EU;
     slot->is_focused                  = 0;
     slot->using_solid_fallback        = 0;
+    slot->using_wca_acrylic_fallback  = 0;
+    slot->in_size_move                = 0;
     slot->client_polls_actions        = 0;
     slot->keyboard_actions_enabled    = 0;
     slot->action_focus_explicit       = 0;

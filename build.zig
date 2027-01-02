@@ -989,6 +989,7 @@ pub fn build(b: *std.Build) void {
     });
     win32_c_self_test.root_module.linkLibrary(lib);
     const run_win32_c_self_test = b.addRunArtifact(win32_c_self_test);
+    run_win32_c_self_test.setCwd(b.path("."));
 
     const ios_fb_test_mod = b.createModule(.{
         .target = target,

@@ -2,6 +2,7 @@
  * (compiled with BURIN_TRAY_HEADLESS), and libburin Zig C-ABI tray placement & ActionSurface exports. */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "burin_win32.h"
 
@@ -187,6 +188,96 @@ static int verify_layered_demand_driven_policy(void) {
     return 1;
 }
 
+static int verify_win32_drag_perf_policy(void) {
+    /* 1. Never fall back to legacy WCA Acrylic when DWMWA_SYSTEMBACKDROP_TYPE succeeded. */
+    if (burin_win32_should_use_wca_acrylic_fallback_inline(0) != 0) {
+        fprintf(stderr, "must not apply WCA acrylic fallback when DWM succeeded\n");
+        return 0;
+    }
+    if (burin_win32_should_use_wca_acrylic_fallback_inline(1) != 1) {
+        fprintf(stderr, "must apply WCA acrylic fallback when DWM failed (Win10)\n");
+        return 0;
+    }
+
+    /* 2. Solid fallback during drag only applies to legacy Win10 WCA Acrylic surfaces. */
+    if (burin_win32_should_force_solid_backdrop_inline(1, 0, BURIN_BACKDROP_ACRYLIC, 1, 0) != 0) {
+        fprintf(stderr, "Win11 native DWM acrylic must stay native during drag\n");
+        return 0;
+    }
+    if (burin_win32_should_force_solid_backdrop_inline(1, 0, BURIN_BACKDROP_ACRYLIC, 1, 1) != 1) {
+        fprintf(stderr, "Win10 WCA acrylic fallback must drop to solid tint during drag\n");
+        return 0;
+    }
+    if (burin_win32_should_force_solid_backdrop_inline(1, 0, BURIN_BACKDROP_ACRYLIC, 0, 1) != 0) {
+        fprintf(stderr, "Win10 WCA acrylic fallback must restore after drag ends\n");
+        return 0;
+    }
+    if (burin_win32_should_force_solid_backdrop_inline(0, 0, BURIN_BACKDROP_MICA, 0, 0) != 1 ||
+        burin_win32_should_force_solid_backdrop_inline(1, 1, BURIN_BACKDROP_MICA, 0, 0) != 1 ||
+        burin_win32_should_force_solid_backdrop_inline(1, 0, BURIN_BACKDROP_NONE, 0, 0) != 1)
+    {
+        fprintf(stderr, "unfocused, battery-saver, and NONE backdrops must remain solid\n");
+        return 0;
+    }
+
+    /* 3. Skip periodic WM_TIMER rasterization ticks during WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE. */
+    if (burin_win32_should_skip_timer_tick_inline(0) != 0 ||
+        burin_win32_should_skip_timer_tick_inline(1) != 1)
+    {
+        fprintf(stderr, "WM_TIMER drag gating policy mismatch\n");
+        return 0;
+    }
+
+    /* 4. Source-level regression guard against hosts/windows/burin_win32_host.c. */
+    const char *host_path = "hosts/windows/burin_win32_host.c";
+    FILE *fp = fopen(host_path, "rb");
+    if (!fp) {
+        fprintf(stderr, "unable to open %s for drag-perf regression check\n", host_path);
+        return 0;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    long fsz = ftell(fp);
+    if (fsz <= 0 || fsz > 2 * 1024 * 1024) {
+        fclose(fp);
+        return 0;
+    }
+    rewind(fp);
+    char *buf = (char *)malloc((size_t)fsz + 1U);
+    if (!buf) {
+        fclose(fp);
+        return 0;
+    }
+    size_t nread = fread(buf, 1U, (size_t)fsz, fp);
+    fclose(fp);
+    buf[nread] = '\0';
+
+    int ok = 1;
+    if (strstr(buf, "FAILED(hr) || mode == BURIN_BACKDROP_ACRYLIC") != NULL) {
+        fprintf(stderr, "REGRESSION: burin_win32_host.c calls WCA acrylic even when DWM succeeded\n");
+        ok = 0;
+    }
+    const char *required[] = {
+        "burin_win32_should_use_wca_acrylic_fallback_inline",
+        "burin_win32_should_force_solid_backdrop_inline",
+        "burin_win32_should_skip_timer_tick_inline",
+        "WM_ENTERSIZEMOVE",
+        "WM_EXITSIZEMOVE",
+        "in_size_move",
+        "using_wca_acrylic_fallback",
+    };
+    for (size_t i = 0U; i < sizeof(required) / sizeof(required[0]); ++i) {
+        if (strstr(buf, required[i]) == NULL) {
+            fprintf(stderr, "REGRESSION: burin_win32_host.c missing %s\n", required[i]);
+            ok = 0;
+        }
+    }
+    free(buf);
+    return ok;
+}
+
 int main(void) {
     if (!burin_win32_action_surface_run_self_test()) {
         fprintf(stderr, "FAIL: burin_win32_action_surface_run_self_test()\n");
@@ -203,6 +294,10 @@ int main(void) {
     if (!verify_layered_demand_driven_policy()) {
         fprintf(stderr, "FAIL: verify_layered_demand_driven_policy()\n");
         return 4;
+    }
+    if (!verify_win32_drag_perf_policy()) {
+        fprintf(stderr, "FAIL: verify_win32_drag_perf_policy()\n");
+        return 5;
     }
     return 0;
 }
