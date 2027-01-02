@@ -92,20 +92,38 @@ typedef struct BurinDesktopImageBinding {
     uint32_t                     drawn_generation;
 } BurinDesktopImageBinding;
 
-/* Borrowed straight RGBA8 texels of the bound atlas, or NULL when unbound. */
-static inline const uint8_t *burin_desktop_image_texels(
+static inline int burin_desktop_image_size_valid(uint32_t w, uint32_t h) {
+    return w != 0U && h != 0U && w <= BURIN_IMAGE_ATLAS_MAX_DIM && h <= BURIN_IMAGE_ATLAS_MAX_DIM;
+}
+
+/* Borrowed straight RGBA8 texels of the bound atlas and their live size, or NULL when unbound.
+ * The size changes only together with the generation or the bound handle. */
+static inline const uint8_t *burin_desktop_image_texels_sized(
     const BurinDesktopImageBinding *b,
+    uint32_t                       *out_width,
+    uint32_t                       *out_height,
     uint32_t                       *out_generation
 ) {
+    if (out_width) *out_width = 0U;
+    if (out_height) *out_height = 0U;
     if (out_generation) *out_generation = 0U;
     if (!b || !b->atlas) return NULL;
     uint32_t w = 0U;
     uint32_t h = 0U;
     uint32_t gen = 0U;
     const uint8_t *px = burin_image_atlas_pixels_rgba(b->atlas, &w, &h, &gen);
-    if (!px || w != BURIN_IMAGE_ATLAS_W || h != BURIN_IMAGE_ATLAS_H) return NULL;
+    if (!px || !burin_desktop_image_size_valid(w, h)) return NULL;
+    if (out_width) *out_width = w;
+    if (out_height) *out_height = h;
     if (out_generation) *out_generation = gen;
     return px;
+}
+
+static inline const uint8_t *burin_desktop_image_texels(
+    const BurinDesktopImageBinding *b,
+    uint32_t                       *out_generation
+) {
+    return burin_desktop_image_texels_sized(b, NULL, NULL, out_generation);
 }
 
 /* NULL atlas unbinds. Returns 0 on accept, or -1 with *b unchanged. */
@@ -115,7 +133,7 @@ static inline int burin_desktop_image_bind(BurinDesktopImageBinding *b, const Bu
         uint32_t w = 0U;
         uint32_t h = 0U;
         const uint8_t *px = burin_image_atlas_pixels_rgba(atlas, &w, &h, NULL);
-        if (!px || w != BURIN_IMAGE_ATLAS_W || h != BURIN_IMAGE_ATLAS_H) return -1;
+        if (!px || !burin_desktop_image_size_valid(w, h)) return -1;
     }
     b->atlas = atlas;
     b->epoch += 1U;

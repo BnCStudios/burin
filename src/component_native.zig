@@ -620,7 +620,7 @@ const Frame = struct {
         for (self.assets) |asset| {
             if (!std.mem.eql(u8, asset.src, img.src)) continue;
             var entry = asset.entry;
-            if (!entry.occupied or entry.w == 0 or entry.h == 0 or @as(u32, entry.x) + entry.w > images.IMG_ATLAS_W or @as(u32, entry.y) + entry.h > images.IMG_ATLAS_H) return null;
+            if (!entry.occupied or entry.w == 0 or entry.h == 0 or @as(u32, entry.x) + entry.w > images.MAX_IMAGE_ATLAS_DIM or @as(u32, entry.y) + entry.h > images.MAX_IMAGE_ATLAS_DIM) return null;
             if (img.sprite) |grid| {
                 if (entry.w % grid.columns != 0 or entry.h % grid.rows != 0) return null;
                 entry.w /= grid.columns;

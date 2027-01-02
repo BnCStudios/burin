@@ -1106,7 +1106,7 @@ static int burin_ios_image_slot_select(
     if (!slot || !out_px || !out_w || !out_h || !out_key) return -2;
     uint32_t w = 0U, h = 0U, gen = 0U;
     const uint8_t *px = burin_image_atlas_pixels_rgba(s->image_atlas, &w, &h, &gen);
-    if (!px || w == 0U || h == 0U || w > BURIN_IMAGE_ATLAS_W || h > BURIN_IMAGE_ATLAS_H) return -2;
+    if (!px || w == 0U || h == 0U || w > BURIN_IMAGE_ATLAS_MAX_DIM || h > BURIN_IMAGE_ATLAS_MAX_DIM) return -2;
     *out_px = px;
     *out_w = w;
     *out_h = h;

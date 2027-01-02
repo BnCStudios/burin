@@ -1176,9 +1176,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val binding = renderer.uploadedImageBinding
         val gen = renderer.uploadedImageGen
         var rc = nativeCopyImageAtlasIfChanged(handle, binding, gen, imageAtlasBuffer, imageAtlasMeta)
-        if (rc == -IMAGE_ATLAS_BYTES && imageAtlasBuffer == null) {
+        // Below -1, rc is minus the byte count the live atlas needs. The atlas can grow while bound.
+        if (rc < -1) {
+            val needed = -rc
+            if (needed > MAX_IMAGE_ATLAS_BYTES) return -1
             imageAtlasBuffer = try {
-                ByteBuffer.allocateDirect(IMAGE_ATLAS_BYTES).order(ByteOrder.nativeOrder())
+                ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
             } catch (_: OutOfMemoryError) {
                 return -1
             }
@@ -1748,7 +1751,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         const val LIFECYCLE_TERMINATED = 3
         private const val INSTANCE_STRIDE_BYTES = 128
         private const val MAX_INSTANCE_BUFFER_BYTES = 16384 * INSTANCE_STRIDE_BYTES
-        private const val IMAGE_ATLAS_BYTES = 512 * 512 * 4
+        private const val MAX_IMAGE_ATLAS_BYTES = 4096 * 4096 * 4
 
         /**
          * Binds a Tier 1 native Android View to Burin's stable `burin.node.<actionId>`

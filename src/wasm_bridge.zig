@@ -146,11 +146,12 @@ pub fn describeGlyphAtlas(ga: *const atlas_mod.GlyphAtlas) AtlasTextureDescripto
 }
 
 pub fn describeImageAtlas(ia: *const image_atlas_mod.ImageAtlas) AtlasTextureDescriptor {
+    const px = ia.texels();
     return .{
-        .ptr = &ia.pixels,
-        .byte_len = @intCast(ia.pixels.len),
-        .width = image_atlas_mod.IMG_ATLAS_W,
-        .height = image_atlas_mod.IMG_ATLAS_H,
+        .ptr = px.ptr,
+        .byte_len = @intCast(px.len),
+        .width = ia.width,
+        .height = ia.height,
         .channels = 4,
         .generation = ia.generation,
     };
@@ -1140,6 +1141,25 @@ test "arc stroke and halo glow pixel parity at (50,32) and (54,32)" {
 
     const bg_off: usize = (2 * 64 + 2) * 4;
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, pixels[bg_off..][0..4]);
+}
+
+test "describeImageAtlas follows a growing atlas" {
+    const gpa = std.testing.allocator;
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    try ia.initGrowable(gpa);
+    defer ia.deinit();
+    const first = describeImageAtlas(ia);
+    try std.testing.expectEqual([3]u32{ 512, 512, 512 * 512 * 4 }, .{ first.width, first.height, first.byte_len });
+
+    const src = try image_atlas_mod.test_support.coordinateImage(gpa, 700, 90);
+    defer gpa.free(src);
+    const entry = try ia.uploadRgba(700, 90, src);
+    const grown = describeImageAtlas(ia);
+    try std.testing.expectEqual([3]u32{ 1024, 512, 1024 * 512 * 4 }, .{ grown.width, grown.height, grown.byte_len });
+    try std.testing.expect(grown.generation != first.generation);
+    const off = (@as(usize, entry.y) * grown.width + entry.x) * 4;
+    try std.testing.expectEqualSlices(u8, src[0 .. 700 * 4], grown.ptr[off..][0 .. 700 * 4]);
 }
 
 test "wasm_bridge rasterizeTileRgbaWithAtlases matches full-frame CPU raster for multicolor image spanning tiles" {

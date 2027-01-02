@@ -495,11 +495,60 @@ static void test_shared_atlas_and_raw_frames(void) {
     CHECK(burin_linux_destroy_surface_window(10U) == BURIN_LINUX_OK);
 }
 
+/* An atlas that grows while bound keeps drawing: old regions, new regions, and after reset. */
+static void test_bound_atlas_grows(void) {
+    memset(&g_wl, 0, sizeof(g_wl));
+    memset(&g_wl_api, 0, sizeof(g_wl_api));
+    LinuxSurfaceSlot *slot = make_surface(11U, 16U, 8U);
+    BurinImageAtlasHandle *a = burin_image_atlas_create();
+    CHECK(a != NULL);
+    uint8_t red[IMG * IMG * 4U];
+    fill_image(red, 220U, 30U, 10U, 255U);
+    BurinInstance list[2] = { image_instance(upload(a, red)) };
+    CHECK(burin_linux_set_surface_image_atlas(11U, a) == BURIN_LINUX_OK);
+
+    enum { SHOT_W = 1200, SHOT_H = 700 };
+    const size_t bytes = (size_t)SHOT_W * SHOT_H * 4U;
+    uint8_t *shot = (uint8_t *)malloc(bytes);
+    CHECK(shot != NULL);
+    for (size_t i = 0; i < bytes; i += 4U) memcpy(shot + i, (uint8_t[4]){ 5U, 160U, 90U, 255U }, 4U);
+    BurinImageRegion region;
+    CHECK(burin_image_atlas_upload_rgba(a, SHOT_W, SHOT_H, shot, bytes, &region) == 0);
+    free(shot);
+    list[1] = image_instance(region);
+    list[1].rect[0] = 8.0f;
+    list[1].rect[2] = 8.0f;
+    list[1].rect[3] = 8.0f;
+    CHECK(burin_linux_set_surface_instances(11, list, 2) == 0);
+    CHECK(burin_desktop_image_stale(&slot->image_atlas));
+    uint32_t w = 0U, h = 0U;
+    CHECK(burin_desktop_image_texels_sized(&slot->image_atlas, &w, &h, NULL) != NULL);
+    CHECK(w == 2048U && h == 1024U);
+    uint8_t *got = host_draw(slot);
+    CHECK(pixel_is(got, 16U, 1U, 1U, 10U, 30U, 220U, 255U));
+    CHECK(pixel_is(got, 16U, 12U, 4U, 90U, 160U, 5U, 255U));
+    CHECK(!burin_desktop_image_stale(&slot->image_atlas));
+    free(got);
+
+    /* A grown atlas can be bound afresh. */
+    CHECK(burin_linux_set_surface_image_atlas(11U, a) == BURIN_LINUX_OK);
+    burin_image_atlas_reset(a);
+    CHECK(burin_desktop_image_stale(&slot->image_atlas));
+    (void)upload(a, red);
+    CHECK(burin_linux_set_surface_instances(11, list, 1) == 0);
+    got = host_draw(slot);
+    CHECK(pixel_is(got, 16U, 1U, 1U, 10U, 30U, 220U, 255U));
+    free(got);
+    CHECK(burin_linux_destroy_surface_window(11U) == BURIN_LINUX_OK);
+    burin_image_atlas_destroy(a);
+}
+
 int main(void) {
     test_bind_mutate_rebind_unbind_free();
     test_destroy_surface_while_bound();
     test_redraw_pass_presents_after_atlas_only_change();
     test_shared_atlas_and_raw_frames();
-    printf("burin-wayland-image-test: PASS (bind, mutate, rebind, resize, unbind, free, shared atlas, raw frames)\n");
+    test_bound_atlas_grows();
+    printf("burin-wayland-image-test: PASS (bind, mutate, rebind, resize, unbind, free, shared atlas, raw frames, growth)\n");
     return 0;
 }

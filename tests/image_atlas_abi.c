@@ -1,6 +1,7 @@
 /* Exercise the public header against the linked native Zig library. */
 #include "burin.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -47,7 +48,28 @@ int main(void) {
     CHECK(burin_rasterize_instances_bgra_premul_with_atlases(&image, 1, NULL, images, out, 8, 8, 2, 0, 0, 0, 0));
     CHECK(!memcmp(out + sample, premul, 4));
 
+    /* A screenshot grows the texture. The first region keeps its coordinates and its texel. */
+    enum { SHOT_W = 1664, SHOT_H = 936 };
+    const size_t shot_len = (size_t)SHOT_W * SHOT_H * 4;
+    uint8_t *shot = malloc(shot_len);
+    CHECK(shot);
+    for (size_t i = 0; i < shot_len; ++i) shot[i] = (uint8_t)(i * 31 / 7);
+    BurinImageRegion large = {0};
+    CHECK(burin_image_atlas_upload_rgba(images, SHOT_W, SHOT_H, shot, shot_len - 1, &large) == -3);
+    CHECK(burin_image_atlas_upload_rgba(images, BURIN_IMAGE_ATLAS_MAX_DIM + 1, 1, shot, shot_len, &large) == -2);
+    CHECK(burin_image_atlas_upload_rgba(images, SHOT_W, SHOT_H, shot, shot_len, &large) == 0);
+    CHECK(large.w == SHOT_W && large.h == SHOT_H);
+    pixels = burin_image_atlas_pixels_rgba(images, &width, &height, &uploaded);
+    CHECK(pixels && width == 2048 && height == 1024 && uploaded != after);
+    const uint8_t first[] = {200, 100, 40, 128};
+    CHECK(!memcmp(pixels + ((size_t)region.y * width + region.x) * 4, first, 4));
+    for (size_t y = 0; y < SHOT_H; ++y)
+        CHECK(!memcmp(pixels + ((large.y + y) * width + large.x) * 4, shot + y * SHOT_W * 4, (size_t)SHOT_W * 4));
+    free(shot);
+
     burin_image_atlas_reset(images);
+    CHECK(burin_image_atlas_pixels_rgba(images, &width, &height, NULL));
+    CHECK(width == BURIN_IMAGE_ATLAS_W && height == BURIN_IMAGE_ATLAS_H);
     pixels = burin_image_atlas_pixels_rgba(images, NULL, NULL, &after);
     CHECK(after != uploaded && pixels && !memcmp(pixels + offset, source, 4));
     CHECK(burin_rasterize_instances_rgba_with_atlases(&image, 1, NULL, images, out, 8, 8, 2, 0, 0, 0, 0));

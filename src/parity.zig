@@ -182,27 +182,28 @@ fn porterDuffOverStraightF64(dst: [4]f64, src: [4]f64, cov: f64) [4]f64 {
 }
 
 fn sampleImageAtlasBilinearF64(ia: *const image_atlas_mod.ImageAtlas, u: f64, v: f64) [4]f64 {
-    const max_x: f64 = @floatFromInt(image_atlas_mod.IMG_ATLAS_W - 1);
-    const max_y: f64 = @floatFromInt(image_atlas_mod.IMG_ATLAS_H - 1);
+    const max_x: f64 = @floatFromInt(ia.width - 1);
+    const max_y: f64 = @floatFromInt(ia.height - 1);
     const px = std.math.clamp(u - 0.5, 0.0, max_x);
     const py = std.math.clamp(v - 0.5, 0.0, max_y);
     const x0: usize = @intFromFloat(@floor(px));
     const y0: usize = @intFromFloat(@floor(py));
-    const x1: usize = @min(x0 + 1, image_atlas_mod.IMG_ATLAS_W - 1);
-    const y1: usize = @min(y0 + 1, image_atlas_mod.IMG_ATLAS_H - 1);
+    const x1: usize = @min(x0 + 1, ia.width - 1);
+    const y1: usize = @min(y0 + 1, ia.height - 1);
     const wx = px - @as(f64, @floatFromInt(x0));
     const wy = py - @as(f64, @floatFromInt(y0));
-    const w: usize = image_atlas_mod.IMG_ATLAS_W;
+    const w: usize = ia.width;
+    const px8 = ia.texels();
     const o00 = (y0 * w + x0) * 4;
     const o10 = (y0 * w + x1) * 4;
     const o01 = (y1 * w + x0) * 4;
     const o11 = (y1 * w + x1) * 4;
     var out: [4]f64 = undefined;
     for (0..4) |c| {
-        const c00: f64 = @floatFromInt(ia.pixels[o00 + c]);
-        const c10: f64 = @floatFromInt(ia.pixels[o10 + c]);
-        const c01: f64 = @floatFromInt(ia.pixels[o01 + c]);
-        const c11: f64 = @floatFromInt(ia.pixels[o11 + c]);
+        const c00: f64 = @floatFromInt(px8[o00 + c]);
+        const c10: f64 = @floatFromInt(px8[o10 + c]);
+        const c01: f64 = @floatFromInt(px8[o01 + c]);
+        const c11: f64 = @floatFromInt(px8[o11 + c]);
         const top = c00 + (c10 - c00) * wx;
         const bot = c01 + (c11 - c01) * wx;
         out[c] = (top + (bot - top) * wy) / 255.0;
@@ -1251,6 +1252,29 @@ test "continuous reference scales clipped rounded geometry and blend counts" {
         try std.testing.expectEqualSlices(u8, &expected, &actual);
         try std.testing.expectEqualSlices(BlendOps, &expected_ops, &actual_ops);
     }
+}
+
+test "continuous reference matches the CPU raster on a grown atlas" {
+    const gpa = std.testing.allocator;
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    try ia.initGrowable(gpa);
+    defer ia.deinit();
+    const src = try image_atlas_mod.test_support.coordinateImage(gpa, 640, 600);
+    defer gpa.free(src);
+    const entry = try ia.uploadRgba(640, 600, src);
+    var quad = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 16, 8 }, entry, .stretch);
+    // One texel per pixel from the far corner, beyond the first 512x512 texels.
+    quad.uv = .{ quad.uv[2] - 16, quad.uv[3] - 8, quad.uv[2], quad.uv[3] };
+    const inst = quad.toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+    var expected: [16 * 8 * 4]u8 = undefined;
+    for (0..8) |y| @memcpy(expected[y * 64 ..][0..64], src[((592 + y) * 640 + 624) * 4 ..][0..64]);
+    var pixels: [expected.len]u8 = undefined;
+    var fb = cpu_raster.Framebuffer.init(16, 8, &pixels);
+    try rasterizeContinuousPremulRef(&fb, &.{inst}, @splat(0), ia);
+    try std.testing.expectEqualSlices(u8, &expected, &pixels);
+    cpu_raster.rasterizeWithAtlases(&fb, &.{inst}, @splat(0), null, ia, null);
+    try std.testing.expectEqualSlices(u8, &expected, &pixels);
 }
 
 test "continuous reference isolates magnified sprite taps and preserves raw filtering" {

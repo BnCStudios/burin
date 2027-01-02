@@ -545,6 +545,22 @@ static int test_image_atlas_binding(void) {
     slots[0].uploaded = 0U;
     BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == 1);
 
+    /* A bound atlas that grows reports its live size, and earlier regions still draw. */
+    slots[0].uploaded = 1U;
+    enum { SHOT_W = 1200, SHOT_H = 700 };
+    const size_t shot_len = (size_t)SHOT_W * SHOT_H * 4U;
+    uint8_t *shot = malloc(shot_len);
+    BURIN_CHECK(shot != NULL);
+    memset(shot, 0x5AU, shot_len);
+    BurinImageRegion rs = {0};
+    BURIN_CHECK(burin_image_atlas_upload_rgba(b, SHOT_W, SHOT_H, shot, shot_len, &rs) == 0);
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == 1);
+    BURIN_CHECK(uw == 2048U && uh == 1024U);
+    BURIN_CHECK(memcmp(upx + ((size_t)(rs.y + SHOT_H - 1U) * uw + rs.x) * 4U, shot, SHOT_W * 4U) == 0);
+    free(shot);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(ios_bgra_at(s, 32U, 32U, px) == 0 && ios_near(px, opaque_green));
+
     /* Unbind selects the empty texture; caller-owned atlases may then be destroyed. */
     BURIN_CHECK(burin_ios_session_set_image_atlas(s, NULL) == 0);
     BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == -1);
