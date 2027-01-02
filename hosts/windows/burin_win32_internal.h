@@ -330,6 +330,8 @@ typedef struct BurinWin32SurfaceSlot {
     uint32_t                acrylic_tint_abgr;
     int                     is_focused;
     int                     using_solid_fallback;
+    int                     using_wca_acrylic_fallback;
+    int                     in_size_move;
     int                     in_frame_callback;
     int                     pending_destroy;
     int                     pending_reposition;
